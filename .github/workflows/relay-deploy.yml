@@ -113,7 +113,7 @@ jobs:
           ref: ${{ needs.changes.outputs.sha }}
       # Pinned to a commit (master as of 2026-10-30, node24 runtime); the
       # newest tag (1.5, 2024) still runs on node20. Dependabot bumps this.
-      - uses: superfly/flyctl-actions/setup-flyctl@98172f70657cb3e15db199af139be99bd3e61200
+      - uses: superfly/flyctl-actions/setup-flyctl@bbcd1a56a152a17ba6a0f72011ea586b7364cbaa
       - name: deploy
         # relay/Dockerfile COPYs package.json/server.ts relative to the build
         # context, so run from the relay directory (context = relay/).
