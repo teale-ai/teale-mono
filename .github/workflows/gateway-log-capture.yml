@@ -11,7 +11,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       # Same pin as gateway-deploy.yml (master as of 2026-10-30, node24).
-      - uses: superfly/flyctl-actions/setup-flyctl@98172f70657cb3e15db199af139be99bd3e61200
+      - uses: superfly/flyctl-actions/setup-flyctl@bbcd1a56a152a17ba6a0f72011ea586b7364cbaa
       - name: capture gateway logs
         env:
           FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
