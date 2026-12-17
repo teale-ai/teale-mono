@@ -55,6 +55,8 @@ bytes, even count.
 | `busy` | another audio job is running (one at a time) |
 | `cancelled` | reply to `audioCancel` for the running job |
 | `encryption_required` | an `audioRequest` arrived on an unencrypted relay session |
+| `not_authorized` | an `audioRequest` arrived on a session the trusted gateway did not open and authenticate (a direct link, another peer) |
+| `timeout` | the job ran past 120 s; it was cancelled and the slot freed |
 | `internal` | the runner failed |
 
 `audioCancel` for a request id that is not running (finished, unknown, or
@@ -67,20 +69,37 @@ another peer's) is ignored: no reply.
 2. The gateway starts Teale's Noise handshake on that session
    (`Noise_IK_25519_ChaChaPoly_BLAKE2s`, `mac-app/Sources/WANKit/Noise/`): the
    first `relayData.data` is `0x01 ‖ message1`. The responder static key is
-   the Mac's key-agreement key (its `wgPublicKey`).
+   the Mac's key-agreement key: the `wgPublicKey` the Mac already publishes in
+   its relay `register`.
 3. The Mac completes the handshake and AUTHENTICATES the initiator: the static
-   key revealed in message 1 must be the `wgPublicKey` the relay registry
-   lists for the initiating node ID, or a key in the Mac's configured trust
-   list (`TEALE_RELAY_TRUSTED_WG_KEYS`, comma-separated 64-hex X25519 public
-   keys, or the user default `teale.relay.trustedWGKeys`). Otherwise it sends
-   nothing and closes the session.
-4. The Mac replies `0x02 ‖ message2`; the session is now encrypted.
+   key revealed in message 1 must be in the Mac's configured trust list
+   (`TEALE_RELAY_TRUSTED_WG_KEYS`, comma-separated 64-hex X25519 public keys,
+   or the user default `teale.relay.trustedWGKeys`): the gateway's Noise key.
+   Otherwise it sends no reply and the session stays as it was (unencrypted,
+   no audio).
+4. The Mac replies `0x02 ‖ message2`; the session is now encrypted. While the
+   handshake runs, the Mac's other sends on that session wait, and a second
+   initiation is dropped.
 5. If the Whisper model is loaded, the Mac's FIRST encrypted message is
-   `audioHello`. If the model loads later, the Mac sends `audioHello` on each
-   encrypted session then.
+   `audioHello` (sent inside the handshake, before any waiting send). If the
+   model loads later, the Mac sends `audioHello` on each authenticated session
+   then.
 6. Every later `relayData.data` in either direction is ONE encrypted JSON
    object: `[8-byte little-endian counter][ChaCha20-Poly1305 ciphertext + 16-byte tag]`,
    empty associated data (`NoiseSession.encrypt`). No length prefix.
+
+Audio is served ONLY on such a session (the gateway's key, the gateway's
+handshake). On a direct link or any other session an `audioRequest` gets
+`not_authorized` and never reaches Whisper.
+
+The Mac keeps one relay session per node (existing behaviour): a new
+`relayOpen` from the gateway with another session id ends the old session,
+and a job running on it stops without a reply (there is nowhere to send one).
+Send the next audio job after the previous result, or on the same session.
+
+An established session never re-handshakes (a Noise_IK message 1 can be
+replayed); a stray `0x01` is dropped like any undecryptable packet, and a
+gateway that lost its keys opens a fresh session.
 
 The Rust node already carries a Noise implementation (`node/src/pin/noise.rs`).
 
@@ -158,6 +177,7 @@ AudioTranscribeTests.testDecodeWireDoesNotChangeOtherMessages passed
 AudioTranscribeTests.testDisconnectMatchesTheJobsConnection passed
 AudioTranscribeTests.testDisconnectStopsJobWithoutReply passed
 AudioTranscribeTests.testEncodeEveryAudioMessageExactly passed
+AudioTranscribeTests.testJobTimeoutFreesTheSlot passed
 AudioTranscribeTests.testLimits passed
 AudioTranscribeTests.testLogsCarryNoAudioOrTranscript passed
 AudioTranscribeTests.testRefusalsReplyWithAudioError passed
@@ -166,10 +186,13 @@ AudioTranscribeTests.testSecondRequestWhileRunningIsBusy passed
 AudioTranscribeTests.testTrustedRelayKeysComeFromConfiguration passed
 AudioTranscribeTests.testWANManagerAdvertisesOnlyWhileReceiverInstalled passed
 AudioTranscribeTests.testWANManagerWithoutModelRepliesModelUnavailable passed
+RelayAudioSessionTests.testAudioOnUnauthenticatedSessionNeverRuns passed
 RelayAudioSessionTests.testAudioOnUnencryptedPathIsRefused passed
+RelayAudioSessionTests.testClosedSessionIsReleased passed
 RelayAudioSessionTests.testDecodeFailureLogsNoPreview passed
 RelayAudioSessionTests.testFullSizeSegmentOverEncryptedSession passed
 RelayAudioSessionTests.testGatewayHandshakeThenAudioHelloThenEncryptedJob passed
+RelayAudioSessionTests.testSendsWaitForTheResponderHandshake passed
 RelayAudioSessionTests.testStrayHandshakePacketDoesNotBreakEstablishedSession passed
 RelayAudioSessionTests.testUntrustedInitiatorIsRefused passed
 WhisperRunnerTests.testConfigurationIsOffUnlessSwitchedOn passed
@@ -186,7 +209,8 @@ What they cover: the exact JSON of every message (encode, decode, and the
 `invalid_request`; `pt-BR` `unsupported_language`); result with the same
 request id; busy; cancel (reply `cancelled`, job stops, no result after);
 cancel from another peer or for an unknown id ignored; disconnect (job stops,
-nothing sent; only the job's own connection stops it); logs never carry the
+nothing sent; only the job's own connection stops it); a job that never
+returns times out (`timeout`) and frees the slot; logs never carry the
 audio, base64 or transcript; no model loaded gives `model_unavailable`; the
 advert appears only while a receiver is installed; trusted keys come from
 configuration.
@@ -196,7 +220,10 @@ initiator standing in for the gateway, with throwaway `WANNodeIdentity` keys
 made at test time (nothing committed): handshake, then `audioHello` as the
 first encrypted message, then an encrypted `audioRequest` answered by an
 encrypted `audioResult`; an untrusted initiator key gets no reply and the
-session closes; audio on the plaintext path is refused with
+session is left as it was; a send issued during the handshake leaves
+encrypted, after `audioHello`; audio on an unauthenticated session never
+runs; a closed session is released (no reference cycle); audio on the
+plaintext path is refused with
 `encryption_required` and never delivered, while non-audio plaintext still is;
 the Mac never sends audio unencrypted; decode failures on both paths log only
 the length and the error kind; a stray or replayed `0x01` on an established
@@ -208,7 +235,7 @@ Whole package, to check nothing else moved:
 
 ```
 $ swift test --build-system native
-	 Executed 234 tests, with 4 tests skipped and 0 failures (0 unexpected) in 2.686 (2.707) seconds
+	 Executed 238 tests, with 4 tests skipped and 0 failures (0 unexpected) in 3.363 (3.383) seconds
 ```
 
 (The 4 skipped are the real-model tests of 3.6, which need the environment below.)
@@ -248,31 +275,31 @@ $ env TEALE_AUDIO_E2E_PCM=$SCRATCH/luciana-16k-s16le.raw \
       TEALE_WHISPER_MODEL_FOLDER=$SCRATCH/models/argmaxinc/whisperkit-coreml/openai_whisper-large-v3-v20240930_turbo \
       TEALE_WHISPER_DOWNLOAD_BASE=$SCRATCH \
       swift test --build-system native --filter WhisperEndToEndTests
-Test Case '-[WhisperRunnerTests.WhisperEndToEndTests testCancelRealJob]' passed (5.608 seconds).
-Test Case '-[WhisperRunnerTests.WhisperEndToEndTests testDisconnectRealJob]' passed (1.025 seconds).
-Test Case '-[WhisperRunnerTests.WhisperEndToEndTests testFullSizeSegment]' passed (6.181 seconds).
-Test Case '-[WhisperRunnerTests.WhisperEndToEndTests testPortugueseClipEndToEndOverEncryptedRelaySession]' passed (1.281 seconds).
-	 Executed 4 tests, with 0 failures (0 unexpected) in 14.095 (14.096) seconds
-E2E model load: 4512 ms (variant openai_whisper-large-v3-v20240930_turbo, compute gpu)
-[WAN] relay session DA07948A with 6862c2af407b6e41... encrypted (Noise_IK responder)
-[WAN] Audio: sent audioHello to 6862c2af407b6e41...
-E2E first encrypted message from the Mac: {"audioHello":{"maxCost":0,"languages":["pt","en"],"capability":"audio.transcribe.v1","model":"whisper-large-v3-turbo"}}
-[Audio] requestId=f3f231a1-54fd-413a-900b-c0b493a8e022 bytes=201456 code=started
-[Audio] requestId=f3f231a1-54fd-413a-900b-c0b493a8e022 bytes=201456 duration_ms=618 code=ok language=pt
+Test Case '-[WhisperRunnerTests.WhisperEndToEndTests testCancelRealJob]' passed (2.227 seconds).
+Test Case '-[WhisperRunnerTests.WhisperEndToEndTests testDisconnectRealJob]' passed (1.026 seconds).
+Test Case '-[WhisperRunnerTests.WhisperEndToEndTests testFullSizeSegment]' passed (5.755 seconds).
+Test Case '-[WhisperRunnerTests.WhisperEndToEndTests testPortugueseClipEndToEndOverEncryptedRelaySession]' passed (1.201 seconds).
+	 Executed 4 tests, with 0 failures (0 unexpected) in 10.209 (10.209) seconds
+E2E model load: 1004 ms (variant openai_whisper-large-v3-v20240930_turbo, compute gpu)
+[WAN] relay session 84E4B6B0 with 0472f2405754c6b3... encrypted (Noise_IK responder)
+[WAN] sent audioHello on session 84E4B6B0
+E2E first encrypted message from the Mac: {"audioHello":{"model":"whisper-large-v3-turbo","capability":"audio.transcribe.v1","maxCost":0,"languages":["pt","en"]}}
+[Audio] requestId=b8bb1483-0c80-49b0-b64c-8652b17b1689 bytes=201456 code=started
+[Audio] requestId=b8bb1483-0c80-49b0-b64c-8652b17b1689 bytes=201456 duration_ms=597 code=ok language=pt
 E2E request pcm_bytes=201456 audio_s=6.30 request_json_bytes=292475 encrypted_bytes=292499
-E2E audioResult in 621 ms (realtime factor 0.099)
-E2E reply JSON: {"audioResult":{"language":"pt","text":"Bom dia. Eu gostaria de saber o horário de funcionamento da loja amanhã. Muito obrigado.","requestId":"f3f231a1-54fd-413a-900b-c0b493a8e022"}}
-E2E language=pt given: audioResult in 650 ms
-[Audio] requestId=7973897d-aca6-4f4e-920e-d8e463e39930 bytes=960000 duration_ms=6150 code=ok language=pt
-E2E full-size pcm_bytes=960000 audio_s=30.00: audioResult in 6175 ms (realtime factor 0.206)
+E2E audioResult in 648 ms (realtime factor 0.103)
+E2E reply JSON: {"audioResult":{"requestId":"b8bb1483-0c80-49b0-b64c-8652b17b1689","text":"Bom dia. Eu gostaria de saber o horário de funcionamento da loja amanhã. Muito obrigado.","language":"pt"}}
+E2E language=pt given: audioResult in 544 ms
+[Audio] requestId=f0deeb90-c22c-4a5e-a2c5-ee5c38b2b533 bytes=960000 duration_ms=5726 code=ok language=pt
+E2E full-size pcm_bytes=960000 audio_s=30.00: audioResult in 5752 ms (realtime factor 0.192)
 E2E full-size language=pt text=Olá, boa tarde. Estou mandando esta mensagem de voz para confirmar o pedido de amanhã. Precisamos de 20 caixas de papel, 10 canetas azuis e 3 pastas de arquivo. A entrega pode ser feita depois das 2 horas da tarde, no endereço de sempre. Se houver algum problema com o estoque, por favor me avise ainda hoje. Também gostaria de saber se o pagamento pode ser feito por transferência bancária.
-[Audio] requestId=2cc66b07-bc15-4d96-af9e-583f83fe9c17 bytes=201456 code=started
-[Audio] requestId=ffdf2654-af54-4657-af28-32808d436796 bytes=201456 duration_ms=0 code=busy running=2cc66b07-bc15-4d96-af9e-583f83fe9c17
-[Audio] requestId=2cc66b07-bc15-4d96-af9e-583f83fe9c17 bytes=201456 code=cancelled reason=audioCancel
-[Audio] requestId=2cc66b07-bc15-4d96-af9e-583f83fe9c17 bytes=201456 duration_ms=10 code=stopped
-E2E cancel: busy for the second request; audioError cancelled; job stopped and slot free 36 ms after audioCancel
-[Audio] requestId=912343a0-c668-4f79-bc53-39169ca66308 bytes=201456 code=cancelled reason=disconnect
-E2E disconnect: job stopped 1024 ms after the peer left; nothing sent
+[Audio] requestId=8bc527cc-1b84-48ef-bc67-f8f9fe914bef bytes=201456 code=started
+[Audio] requestId=73fd2241-8429-4aed-ac3f-c1170cc88a90 bytes=201456 duration_ms=0 code=busy running=8bc527cc-1b84-48ef-bc67-f8f9fe914bef
+[Audio] requestId=8bc527cc-1b84-48ef-bc67-f8f9fe914bef bytes=201456 code=cancelled reason=audioCancel
+[Audio] requestId=8bc527cc-1b84-48ef-bc67-f8f9fe914bef bytes=201456 duration_ms=9 code=stopped
+E2E cancel: busy for the second request; audioError cancelled; job stopped and slot free 170 ms after audioCancel
+[Audio] requestId=9aeb00f5-34c9-41c6-8bfb-870b8bd78749 bytes=201456 code=cancelled reason=disconnect
+E2E disconnect: job stopped 1025 ms after the peer left; nothing sent
 ```
 
 The main test runs the whole Mac path on one relay session: a local Noise_IK
@@ -287,9 +314,10 @@ last 1.44 s, "Muito obrigado pela atenção e tenha um ótimo dia", were cut by
 the 960,000-byte trim.)
 
 Timings: the very first load on this Mac compiled the Core ML models in
-22.5 s (macOS caches that); later loads 4.2 to 4.5 s, including a one-second
+22.5 s (macOS caches that); later loads 1.0 to 4.5 s, including a one-second
 warm-up inference the runner does before it advertises (without it the first
-request paid ~7 s). Warm: 6.3 s of speech in 0.62 s; 30 s in 6.2 s.
+request paid ~7 s). Warm: 6.3 s of speech in 0.55 to 0.75 s; 30 s in 5.8 to
+6.4 s (several runs).
 
 ## 4. Rollout on a supply Mac
 
@@ -303,11 +331,37 @@ request paid ~7 s). Warm: 6.3 s of speech in 0.62 s; 30 s in 6.2 s.
    only then advertises. To pre-stage instead, copy the folder and set
    `TEALE_WHISPER_MODEL_FOLDER`. Optional `TEALE_WHISPER_COMPUTE=ane` runs it
    on the Neural Engine instead of the GPU.
-4. Trust the gateway's Noise key: either register the gateway's X25519 key as
-   `wgPublicKey` in its relay `register` (the Mac then matches it from
-   discovery), or set `TEALE_RELAY_TRUSTED_WG_KEYS` / `defaults write
-   com.teale.app teale.relay.trustedWGKeys <hex>` on each Mac. Without one of
-   them the Mac refuses the handshake and no audio flows.
+4. Trust the gateway's Noise key on each Mac: `defaults write com.teale.app
+   teale.relay.trustedWGKeys <64-hex X25519 public key>` (or
+   `TEALE_RELAY_TRUSTED_WG_KEYS`; comma-separated for several gateways).
+   Without it the Mac answers no handshake and serves no audio.
 5. Gateway side: open the relay session as today, send `0x01 ‖ message1`, wait
    for `0x02 ‖ message2`, read `audioHello`, then send one encrypted
    `audioRequest` at a time.
+
+## 5. Independent read before READY
+
+A separate reviewer read the first two commits (code only). Its findings and
+what changed in `2518ce6`:
+
+1. Audio was servable on direct links, and the relay check accepted any node
+   whose registered key matched its own node ID. Now audio is served only on
+   a relay session the configured gateway key opened; otherwise
+   `not_authorized`.
+2. `AppState.initializeAsync` runs at app start and on every window open, so
+   the Whisper loader ran twice. It now runs once; the receiver state in
+   `WANManager` is behind a lock.
+3. A new relay session from the same node ends the old one and its job
+   (existing one-session-per-node behaviour): documented in section 2, not
+   changed.
+4. The responder hook captured the connection strongly (a cycle per session).
+   It now captures weakly and the hooks are cleared on close; a test checks
+   the session is released.
+5. A send during the responder handshake could leave in plaintext and a
+   second initiation could race. Sends now wait for the handshake, a second
+   initiation is dropped, and `audioHello` is sent inside the handshake.
+6. A failed key check closed the whole session. It now just sends no reply.
+
+Also added: a 120 s job timeout, so a runner that never returns cannot hold
+the one-job slot.
+
