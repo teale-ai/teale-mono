@@ -48,6 +48,99 @@ public enum ClusterMessage: Codable, Sendable {
     case socksOpenResult(SocksOpenResultPayload)
     case socksData(SocksDataPayload)
     case socksClose(SocksClosePayload)
+
+    // Speech-to-text (capability `audio.transcribe.v1`), one job per segment.
+    // The associated values are LABELED, so the synthesized Codable writes
+    // the fields directly under the case key, with NO `_0` wrapper (the
+    // Emperor's wire format; the Rust decoder accepts either shape):
+    //   {"audioHello":{"capability":"audio.transcribe.v1","model":"whisper-large-v3-turbo","languages":["pt","en"],"maxCost":0}}
+    //   {"audioRequest":{"requestId":"<uuid>","model":"whisper-large-v3-turbo","language":"auto","pcm":"<base64>"}}
+    //   {"audioResult":{"requestId":"<uuid>","text":"…","language":"pt"}}
+    //   {"audioError":{"requestId":"<uuid>","code":"busy"}}
+    //   {"audioCancel":{"requestId":"<uuid>"}}
+    // `pcm` is base64 of mono 16 kHz signed 16-bit little-endian PCM, at most
+    // `AudioTranscribeV1.maxPCMBytes` decoded bytes. Audio rides only an
+    // encrypted (Noise) WAN session, and only the Whisper runner serves it.
+    case audioHello(capability: String, model: String, languages: [String], maxCost: Int)
+    case audioRequest(requestId: String, model: String, language: String, pcm: String)
+    case audioResult(requestId: String, text: String, language: String)
+    case audioError(requestId: String, code: String)
+    case audioCancel(requestId: String)
+}
+
+// MARK: - Wire Decoding
+
+extension ClusterMessage {
+    /// The hello a node sends once its Whisper model is loaded, after the
+    /// encrypted session is up.
+    public static var audioHelloV1: ClusterMessage {
+        .audioHello(
+            capability: AudioTranscribeV1.capability,
+            model: AudioTranscribeV1.model,
+            languages: AudioTranscribeV1.languages,
+            maxCost: 0
+        )
+    }
+
+    /// True for the five audio cases.
+    public var isAudio: Bool {
+        switch self {
+        case .audioHello, .audioRequest, .audioResult, .audioError, .audioCancel: return true
+        default: return false
+        }
+    }
+
+    /// Audio case keys; their payload may also arrive wrapped in `_0`.
+    static let audioCaseKeys: Set<String> = ["audioHello", "audioRequest", "audioResult", "audioError", "audioCancel"]
+
+    /// Decode a message received from a peer. Same as the default decoding,
+    /// plus one tolerance: an audio message whose payload is wrapped in `_0`
+    /// (the Swift default for unlabeled cases, which the Rust encoder emits
+    /// for the older cases) is accepted too. Only a message that fails the
+    /// default decoding is re-read, so every other message costs nothing.
+    public static func decodeWire(_ data: Data, decoder: JSONDecoder = JSONDecoder()) throws -> ClusterMessage {
+        do {
+            return try decoder.decode(ClusterMessage.self, from: data)
+        } catch {
+            guard
+                let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                object.count == 1,
+                let entry = object.first,
+                audioCaseKeys.contains(entry.key),
+                let wrapper = entry.value as? [String: Any],
+                wrapper.count == 1,
+                let payload = wrapper["_0"] as? [String: Any],
+                let flat = try? JSONSerialization.data(withJSONObject: [entry.key: payload])
+            else { throw error }
+            return try decoder.decode(ClusterMessage.self, from: flat)
+        }
+    }
+}
+
+// MARK: - Audio Error Codes
+
+/// Short codes carried by `ClusterMessage.audioError`.
+public enum AudioErrorCode {
+    /// `pcm` is not base64, is empty, or has an odd byte count.
+    public static let invalidAudio = "invalid_audio"
+    /// `pcm` decodes to more than `AudioTranscribeV1.maxPCMBytes` bytes.
+    public static let tooLarge = "too_large"
+    /// `model` is not `whisper-large-v3-turbo`.
+    public static let unsupportedModel = "unsupported_model"
+    /// `requestId` is not a UUID.
+    public static let invalidRequest = "invalid_request"
+    /// `language` is neither `auto` nor a language code Whisper knows.
+    public static let unsupportedLanguage = "unsupported_language"
+    /// The Whisper model is not loaded on this node.
+    public static let modelUnavailable = "model_unavailable"
+    /// Another audio job is running; this node runs one at a time.
+    public static let busy = "busy"
+    /// The job was stopped by `audioCancel`.
+    public static let cancelled = "cancelled"
+    /// The request arrived on an unencrypted (legacy plaintext) relay session.
+    public static let encryptionRequired = "encryption_required"
+    /// The runner failed.
+    public static let `internal` = "internal"
 }
 
 // MARK: - PIN Exit-Node Stream Payloads
@@ -196,6 +289,9 @@ public struct HeartbeatPayload: Codable, Sendable {
     public var queueDepth: Int
     public var organizationID: String?  // Optional for backward compat
     public var ownerUserID: UUID?
+    /// Audio capabilities served right now (`audio.transcribe.v1` while the
+    /// Whisper model is loaded). Additive: omitted from the JSON when nil.
+    public var audioCapabilities: [AudioCapabilityAdvert]?
 
     public init(
         deviceID: UUID,
@@ -206,8 +302,10 @@ public struct HeartbeatPayload: Codable, Sendable {
         isGenerating: Bool = false,
         queueDepth: Int = 0,
         organizationID: String? = nil,
-        ownerUserID: UUID? = nil
+        ownerUserID: UUID? = nil,
+        audioCapabilities: [AudioCapabilityAdvert]? = nil
     ) {
+        self.audioCapabilities = audioCapabilities
         self.deviceID = deviceID
         self.timestamp = timestamp
         self.thermalLevel = thermalLevel

@@ -21,6 +21,8 @@ let package = Package(
         .package(url: "https://github.com/hummingbird-project/hummingbird", from: "2.0.0"),
         .package(url: "https://github.com/apple/swift-http-types.git", from: "1.0.0"),
         .package(url: "https://github.com/p2p-org/solana-swift", from: "5.0.0"),
+        // Whisper speech-to-text (audio.transcribe.v1) on Core ML, inside the app.
+        .package(url: "https://github.com/argmaxinc/WhisperKit", .upToNextMinor(from: "0.14.1")),
     ],
     targets: [
         // MARK: - SharedTypes
@@ -103,6 +105,15 @@ let package = Package(
                 "HardwareProfile",
                 "ClusterKit",
                 "PrivacyFilterKit",
+            ]
+        ),
+
+        // MARK: - WhisperRunner (audio.transcribe.v1 on WhisperKit, in-app)
+        .target(
+            name: "WhisperRunner",
+            dependencies: [
+                "WANKit",
+                .product(name: "WhisperKit", package: "WhisperKit"),
             ]
         ),
 
@@ -213,6 +224,7 @@ let package = Package(
                 "ChatKit",
                 "CompilerKit",
                 "GatewayKit",
+                "WhisperRunner",
             ]
         ),
 
@@ -331,6 +343,10 @@ let package = Package(
         .testTarget(
             name: "WANKitTests",
             dependencies: ["WANKit"]
+        ),
+        .testTarget(
+            name: "WhisperRunnerTests",
+            dependencies: ["WhisperRunner", "WANKit", "ClusterKit"]
         ),
         .testTarget(
             name: "PrivacyFilterKitTests",
