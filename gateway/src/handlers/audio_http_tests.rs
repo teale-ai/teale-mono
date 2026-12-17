@@ -33,7 +33,7 @@ impl AudioPeer for Peer {
     async fn transcribe(&self, w: AdmittedPcm<'_>) -> Result<Segment, Failure> {
         assert!(w.task == TASK && w.model == MODEL && w.max_cost == 0);
         assert!(matches!(w.lifetime.has_changed(), Ok(false)));
-        assert!(!w.pcm.is_empty() && w.pcm.len() % 2 == 0 && w.pcm.len() <= 960_000);
+        assert!(!w.pcm.is_empty() && w.pcm.len().is_multiple_of(2) && w.pcm.len() <= 960_000);
         let index = self.calls.fetch_add(1, Ordering::SeqCst);
         self.samples.fetch_add(w.pcm.len() / 2, Ordering::SeqCst);
         self.active.fetch_add(1, Ordering::SeqCst);

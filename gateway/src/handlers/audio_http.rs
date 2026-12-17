@@ -182,7 +182,7 @@ async fn handle(mut req: Request, permit: Permit) -> Result<Response, Failure> {
             if chunk.len() > permit.length - ogg.len() { return Err(Failure::Invalid); }
             ogg.extend_from_slice(&chunk);
             frames += 1;
-            if frames % 32 == 0 { tokio::task::yield_now().await; }
+            if frames.is_multiple_of(32) { tokio::task::yield_now().await; }
         }
         if ogg.len() != permit.length { return Err(Failure::Invalid); }
         grant.check()?;
@@ -213,7 +213,7 @@ struct Note { text: String, language: Option<String>, peer_no_speech: bool }
 impl Note {
     async fn submit(&mut self, pcm: &[u8], grant: &AudioGrant, lifetime: &watch::Receiver<()>) -> Result<(), Failure> {
         grant.check()?;
-        if pcm.is_empty() || pcm.len() > 960_000 || pcm.len() % 2 != 0 {
+        if pcm.is_empty() || pcm.len() > 960_000 || !pcm.len().is_multiple_of(2) {
             return Err(Failure::Invalid);
         }
         if !media::speech(pcm)? { return Ok(()); }
