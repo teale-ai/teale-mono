@@ -164,6 +164,24 @@ check "syllables: status ok, language en, cost 0" \
 check "syllables: the mock Mac got the PCM the harness decodes with the same flags (sha256 ${syllables_sha:0:16})" \
     grep -q "$syllables_sha" "$work/http-syllables.json"
 
+echo "== 5b. HTTP jobs: the Emperor's synthetic test fixtures (gateway/tests/fixtures/teale-audio)"
+fixtures=/src/gateway/tests/fixtures/teale-audio
+if ls "$fixtures"/*.ogg >/dev/null 2>&1; then
+    for f in "$fixtures"/*.ogg; do
+        name=$(basename "$f" .ogg)
+        before=$(grep -c 'audioRequest' "$work/mac.log" || true)
+        read -r code secs < <(post "$f" "$work/http-$name.json")
+        sent=$(( $(grep -c 'audioRequest' "$work/mac.log" || true) - before ))
+        echo "$name.ogg ($(stat -c %s "$f") bytes): HTTP $code in ${secs} s, $sent window(s) to the Mac: $(head -c 160 "$work/http-$name.json")"
+        check "$name: HTTP 200 status ok" grep -q '"status":"ok"' "$work/http-$name.json"
+        if [ "$name" = synthetic-121 ]; then long_windows=$sent; fi
+    done
+    # 121 s in 16 s windows: 8, as the Emperor's long-note test expects.
+    check "synthetic-121: 8 windows reached the Mac" test "${long_windows:-0}" = 8
+else
+    echo "no fixtures at $fixtures; skipped"
+fi
+
 echo "== 6. HTTP job: the steady tone"
 requests_before=$(grep -c 'audioRequest' "$work/mac.log" || true)
 read -r code secs < <(post "$work/tone-48k-mono.ogg" "$work/http-tone.json")
