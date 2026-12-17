@@ -201,7 +201,8 @@ async fn main() -> anyhow::Result<()> {
     let protected = Router::new()
         .route(
             "/v1/chat/completions",
-            post(handlers::chat::chat_completions),
+            post(handlers::chat::chat_completions)
+                .route_layer(middleware::from_fn(handlers::audio_http::inference)),
         )
         .route("/v1/responses", post(handlers::responses::responses))
         .route("/v1/messages", post(handlers::messages::messages))
@@ -406,6 +407,7 @@ async fn main() -> anyhow::Result<()> {
             state.clone(),
             auth::require_bearer,
         ));
+    let protected = handlers::audio_relay::attach(protected, &state);
 
     // Public routes — no auth. SSE stream does bearer check in-handler.
     let public = Router::new()

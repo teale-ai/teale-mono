@@ -5,6 +5,8 @@ pub mod admin;
 pub mod admin_providers;
 pub mod anchors;
 pub mod auth;
+pub mod audio_http;
+pub mod audio_relay;
 pub mod centralized;
 pub mod chat;
 pub mod completions;

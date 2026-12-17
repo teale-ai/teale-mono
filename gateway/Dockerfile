@@ -21,7 +21,7 @@ RUN cargo build --release -p teale-gateway
 FROM debian:bookworm-slim AS runtime
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    ca-certificates curl \
+    ca-certificates curl ffmpeg util-linux \
     && rm -rf /var/lib/apt/lists/*
 
 RUN useradd -r -u 10001 teale && mkdir -p /data && chown teale:teale /data
