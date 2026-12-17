@@ -3,7 +3,7 @@
 #
 #   gateway/dev/env.sh image     build the dev image (toolchain + libopus)
 #   gateway/dev/env.sh build     locked release build; prints the binary's sha256
-#   gateway/dev/env.sh decoder   the audio-decode feature's tests (synthetic tone)
+#   gateway/dev/env.sh ffmpeg    ffmpeg under prlimit decodes a synthetic Ogg Opus tone
 #   gateway/dev/env.sh harness   one audio job, offline: gateway + mock relay + mock Mac
 #   gateway/dev/env.sh shell     an interactive shell in the same container
 #
@@ -49,15 +49,14 @@ build)
         ./teale-gateway-linux-x86_64 --help | head -n 3
     '
     ;;
-decoder)
-    run "$IMAGE" cargo test --locked -j "$JOBS" -p teale-gateway --features audio-decode \
-        --lib audio_decode -- --nocapture
+ffmpeg)
+    run --network none -e SECONDS_OF_TONE="${SECONDS_OF_TONE:-5}" "$IMAGE" bash gateway/dev/ffmpeg-check.sh
     ;;
 harness)
-    # The gateway binary is built with the default features (the deployable
-    # one); the harness feeds it a synthetic tone decoded by the audio-decode
-    # feature's own example, then checks what the mock Mac received.
-    run --network none -e JOBS="$JOBS" "$IMAGE" bash gateway/dev/harness/run.sh
+    # Offline: a synthetic tone, ffmpeg under prlimit, the gateway's relay
+    # client and audio dispatcher, a mock relay and a mock Mac receiver.
+    run --network none -e JOBS="$JOBS" -e SECONDS_OF_TONE="${SECONDS_OF_TONE:-5}" \
+        "$IMAGE" bash gateway/dev/harness/run.sh
     ;;
 shell)
     run -it "$IMAGE" bash

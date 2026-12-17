@@ -12,16 +12,18 @@ FROM rust:1.95.0@sha256:f49565f188ee00bc2a18dd418183f2c5f23ef7d6e691890517ed341a
 
 # build-essential + pkg-config: the C toolchain and linker that Cargo's build
 #   scripts (ring, rusqlite's bundled SQLite, audiopus_sys) need.
-# libopus-dev + libogg-dev: the system Opus decoder the audio-decode feature
-#   links through pkg-config (no CMake build of a bundled copy).
-# opus-tools + sox: opusenc and a tone synthesiser, to make synthetic Ogg Opus
-#   fixtures (never real speech).
+# libopus-dev + libogg-dev: the system Opus and Ogg libraries, for any crate
+#   that binds them through pkg-config.
+# ffmpeg + util-linux: /usr/bin/ffmpeg and /usr/bin/prlimit. The Emperor's
+#   upload handler decodes Ogg Opus by running ffmpeg under prlimit, to
+#   16 kHz mono s16le; gateway/dev/ffmpeg-check.sh proves it on a synthetic
+#   tone (never real speech).
 # python3: the offline end-to-end harness's mock relay and mock Mac receiver.
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
         build-essential pkg-config \
         libopus-dev libogg-dev \
-        opus-tools sox \
+        ffmpeg util-linux \
         python3 \
     && rm -rf /var/lib/apt/lists/*
 
