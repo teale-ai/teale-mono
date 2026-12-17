@@ -30,8 +30,8 @@ WIRE {"audioError":{"requestId":"6f9619ff-8b86-d011-b42d-00c04fc964ff","code":"b
 WIRE {"audioCancel":{"requestId":"6f9619ff-8b86-d011-b42d-00c04fc964ff"}}
 ```
 
-Field types: `requestId` string (a UUID; the gateway sends it lower-case; the
-Mac echoes it byte for byte), `model` string, `language` string (`auto` or a
+Field types: `requestId` string (a canonical lower-case UUID; any other form
+is refused with `invalid_request_id`; the Mac echoes it byte for byte), `model` string, `language` string (`auto` or a
 code), `pcm` string (standard base64 with padding), `text` string, `code`
 string, `capability` string, `languages` array of strings, `maxCost` integer.
 
@@ -46,7 +46,7 @@ bytes, even count.
 
 | code | when |
 |---|---|
-| `invalid_request` | `requestId` is not a UUID |
+| `invalid_request_id` | `requestId` is not a UUID in canonical lower-case form (the reply carries it lower-cased) |
 | `unsupported_model` | `model` is not `whisper-large-v3-turbo` |
 | `unsupported_language` | `language` is neither `auto` nor a 2-3 letter code Whisper knows |
 | `too_large` | `pcm` decodes (or would decode) to more than 960,000 bytes |
@@ -56,7 +56,7 @@ bytes, even count.
 | `cancelled` | reply to `audioCancel` for the running job |
 | `encryption_required` | an `audioRequest` arrived on an unencrypted relay session |
 | `not_authorized` | an `audioRequest` arrived on a session the trusted gateway did not open and authenticate (a direct link, another peer) |
-| `timeout` | the job ran past 120 s; it was cancelled and the slot freed |
+| `timeout` | the job ran past 120 s; it was cancelled (the slot frees when the runner has returned) |
 | `internal` | the runner failed |
 
 `audioCancel` for a request id that is not running (finished, unknown, or
@@ -87,6 +87,15 @@ another peer's) is ignored: no reply.
 6. Every later `relayData.data` in either direction is ONE encrypted JSON
    object: `[8-byte little-endian counter][ChaCha20-Poly1305 ciphertext + 16-byte tag]`,
    empty associated data (`NoiseSession.encrypt`). No length prefix.
+
+The Mac subscribes the session's listener BEFORE the handshake can send
+`audioHello`, and a session keeps messages that arrive before any listener
+(up to 16) for its first one: a request sent right after `audioHello` is
+never lost.
+
+One job at a time, strictly: the runner stays owned by its request until it
+has returned, also after `audioCancel`, a disconnect or a timeout (a request
+meanwhile gets `busy`); each request gets exactly one reply.
 
 Audio is served ONLY on such a session (the gateway's key, the gateway's
 handshake). On a direct link or any other session an `audioRequest` gets
@@ -365,3 +374,42 @@ what changed in `2518ce6`:
 Also added: a 120 s job timeout, so a runner that never returns cannot hold
 the one-job slot.
 
+## 6. Round 2 (Codex read r1 at da58681e: BLOCK, 2 MAJOR, 2 MINOR, 1 NOTE)
+
+Fixed in 055c0ed. The read's repros are `Tests/WANKitTests/AudioRound2Tests.swift`;
+the same file run in a checkout of da58681e and at 055c0ed:
+
+```
+at da58681e: swift test --build-system native --filter AudioRound2Tests
+Test Case '-[WANKitTests.AudioRound2Tests testAudioTestsPrintNoPayloads]' failed
+Test Case '-[WANKitTests.AudioRound2Tests testFirstRequestAfterHelloBeforeListenerIsDelivered]' failed
+Test Case '-[WANKitTests.AudioRound2Tests testTimedOutRunnerKeepsTheSlotAndRetryIsNotErased]' failed
+Test Case '-[WANKitTests.AudioRound2Tests testUpperCaseRequestIdIsRefusedInLowerCase]' failed
+	 Executed 4 tests, with 24 failures (0 unexpected)
+
+at 055c0ed:
+Test Case '-[WANKitTests.AudioRound2Tests testAudioTestsPrintNoPayloads]' passed
+Test Case '-[WANKitTests.AudioRound2Tests testFirstRequestAfterHelloBeforeListenerIsDelivered]' passed
+Test Case '-[WANKitTests.AudioRound2Tests testTimedOutRunnerKeepsTheSlotAndRetryIsNotErased]' passed
+Test Case '-[WANKitTests.AudioRound2Tests testUpperCaseRequestIdIsRefusedInLowerCase]' passed
+```
+
+1. MAJOR, first request after audioHello lost: listener subscribed before the
+   responder is configured; pre-listener messages kept for the first
+   subscriber. Test: testFirstRequestAfterHelloBeforeListenerIsDelivered.
+2. MAJOR, timeout and retry: completions matched by an internal attempt
+   number; the runner stays owned until it returns; one reply per attempt.
+   Test: testTimedOutRunnerKeepsTheSlotAndRetryIsNotErased.
+3. MINOR, request id case: refused with `invalid_request_id`, echoed
+   lower-cased (an off-spec sender learns on its first request; nothing the
+   Mac sends is upper-case). Test: testUpperCaseRequestIdIsRefusedInLowerCase.
+4. MINOR, payload prints in tests: removed, also from assertion messages.
+   Test: testAudioTestsPrintNoPayloads.
+5. NOTE: the lock in `setAudioReceiver` moved into a synchronous helper; the
+   two "unavailable from asynchronous contexts" warnings of da58681e are gone.
+
+At 055c0ed: `swift build --build-system native` exit 0; `swift test
+--build-system native` 242 tests, 4 skipped (the real-model ones), 0
+failures; the real-model suite 4 of 4: model load 3.6 s, 6.3 s clip in
+0.69 s (language pt, 15 words), 30 s segment in 6.0 s (pt, 70 words),
+cancel frees the slot in 36 ms, disconnect stops the job in 1.0 s.
