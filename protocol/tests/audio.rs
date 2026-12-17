@@ -88,6 +88,16 @@ fn audio_capability_is_read_from_registration_and_heartbeat() {
     assert!(!audio::heartbeat_advertised(&heartbeat(json!({"heartbeat": {"_0": {"loadedModels": []}}}))));
     assert!(!audio::heartbeat_advertised(&heartbeat(json!({"hello": {"_0": {"audioCapabilities": advert}}}))));
     assert!(!audio::heartbeat_advertised(b"not json"));
+    // What the dispatcher skips while a job waits, and what it never skips.
+    assert!(audio::heartbeat(&heartbeat(json!({"heartbeat": {"_0": {"loadedModels": []}}}))) == Some(false));
+    for line in EXAMPLES.lines() {
+        assert!(audio::heartbeat(line.as_bytes()).is_none());
+    }
+    assert!(audio::names_reply(EXAMPLES.lines().nth(2).unwrap().as_bytes()));
+    assert!(audio::names_reply(EXAMPLES.lines().nth(3).unwrap().as_bytes()));
+    assert!(audio::names_reply(br#"{"audioResult":{"requestId":"x"}}"#));
+    assert!(!audio::names_reply(EXAMPLES.lines().next().unwrap().as_bytes()));
+    assert!(!audio::names_reply(br#"{"modelQuery":{}}"#) && !audio::names_reply(b"\xff"));
 }
 
 #[test]

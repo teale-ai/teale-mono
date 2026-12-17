@@ -35,15 +35,20 @@ async fn register_mac(registry: &Arc<Registry>, relay: &RelayHandle, audio: bool
     inbound(registry, relay, IncomingRelayMessage::DiscoverResponse { peers }).await;
 }
 
-/// A Mac-shaped WAN heartbeat (Swift's `_0` wrapper), on a chat session.
-async fn heartbeat_mac(registry: &Arc<Registry>, relay: &RelayHandle, audio: bool) {
+/// A Mac-shaped WAN heartbeat message (Swift's `_0` wrapper).
+fn mac_heartbeat_json(audio: bool) -> Vec<u8> {
     let mut payload = serde_json::json!({"deviceID": "5B1F3C2E-8D7A-4E59-9C61-2A4B7D8E9F10",
         "timestamp": 787_000_000.0, "thermalLevel": "nominal", "throttleLevel": 100,
         "loadedModels": [], "isGenerating": false, "queueDepth": 0});
     if audio {
         payload["audioCapabilities"] = whisper_advert();
     }
-    let message = serde_json::to_vec(&serde_json::json!({"heartbeat": {"_0": payload}})).unwrap();
+    serde_json::to_vec(&serde_json::json!({"heartbeat": {"_0": payload}})).unwrap()
+}
+
+/// A Mac-shaped WAN heartbeat on a chat session.
+async fn heartbeat_mac(registry: &Arc<Registry>, relay: &RelayHandle, audio: bool) {
+    let message = mac_heartbeat_json(audio);
     inbound(registry, relay, IncomingRelayMessage::RelayData(RelayDataPayload {
         from_node_id: PEER.into(), to_node_id: relay.node_id().into(),
         session_id: "0d9c1f4e-7b2a-4c3d-9e8f-1a2b3c4d5e6f".into(), data: STANDARD.encode(message).into(),
@@ -139,11 +144,15 @@ fn audio_frames_match_supplier_transport_vectors() {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Case {
     Success, Refused(ErrorCode), WrongReady, WrongSender, WrongDestination, WrongSession,
     WrongPin, ShortHandshake, PlainHello, Billed, WrongId, Revoke, DropCaller,
     Timeout, Close, RelayLoss, Truncated, Oversized, Replay, DuplicateField, Flood,
+    // The Mac's 15 s heartbeat loop writes on every connected peer, the
+    // gateway's audio session included: one lands mid-job, with or without
+    // the audio advert.
+    HeartbeatMidJob, WithdrawMidJob,
 }
 
 struct Peer<'a> {
@@ -239,7 +248,19 @@ impl Peer<'_> {
         if case == Case::DuplicateField {
             json = String::from_utf8(json).unwrap().replace("\"language\":", "\"language\":\"pt\",\"language\":").into_bytes();
         }
+        // Sealed in send order: the counters must run 1, 2, 3, ...
+        let before: Vec<Vec<u8>> = match case {
+            Case::HeartbeatMidJob => {
+                let other = Frame::AudioResult { request_id: "3f8e2a71-5c4d-4b6e-9a1f-7d2c8b0e4a95".into(),
+                    text: "Outro.".into(), language: Language::Pt }.encode().unwrap();
+                vec![noise.encrypt(&mac_heartbeat_json(true)), noise.encrypt(&other),
+                    noise.encrypt(br#"{"modelQuery":{"_0":{"requestID":"x"}}}"#)]
+            }
+            Case::WithdrawMidJob => vec![noise.encrypt(&mac_heartbeat_json(false))],
+            _ => vec![],
+        };
         let mut data = noise.encrypt(&json);
+        let behind = (case == Case::HeartbeatMidJob).then(|| noise.encrypt(&mac_heartbeat_json(true)));
         match case {
             Case::Revoke => { revoke.send(()).unwrap(); }
             Case::DropCaller => { caller.send(()).unwrap(); }
@@ -256,7 +277,17 @@ impl Peer<'_> {
                     Case::Oversized => data.resize(MAX_REPLY + 25, 0),
                     _ => {}
                 }
+                for packet in &before {
+                    // Arrive spread in time, as they would from the Mac (the
+                    // inbox holds 2 unread packets; a burst of 3 fails the job).
+                    self.data(packet, self.address()).await;
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
                 self.data(&data, address).await;
+                if let Some(behind) = &behind {
+                    // Already queued when the gateway takes the reply.
+                    self.data(behind, self.address()).await;
+                }
                 if case == Case::WrongSession { self.inbound(IncomingRelayMessage::RelayClose(self.address())).await; }
                 if case == Case::Flood {
                     self.data(&data, self.address()).await;
@@ -264,7 +295,7 @@ impl Peer<'_> {
                 }
             }
         }
-        if !matches!(case, Case::Success | Case::Refused(_)) {
+        if !matches!(case, Case::Success | Case::Refused(_) | Case::HeartbeatMidJob) {
             let cancel = self.packet().await;
             let json = noise.decrypt(&cancel).unwrap();
             assert!(matches!(Frame::decode(&json, MAX_REPLY), Ok(Frame::AudioCancel { request_id: id }) if id == request_id));
@@ -280,7 +311,8 @@ async fn exchange_and_cleanup_over_existing_relay_events() {
     let cases = [Case::Success, Case::DuplicateField, Case::WrongReady, Case::WrongSender, Case::WrongDestination,
         Case::WrongSession, Case::WrongPin, Case::ShortHandshake, Case::PlainHello, Case::Billed,
         Case::WrongId, Case::Revoke, Case::DropCaller, Case::Timeout, Case::Close, Case::RelayLoss,
-        Case::Truncated, Case::Oversized, Case::Replay, Case::Flood].into_iter()
+        Case::Truncated, Case::Oversized, Case::Replay, Case::Flood,
+        Case::HeartbeatMidJob, Case::WithdrawMidJob].into_iter()
         .chain(ErrorCode::ALL.map(Case::Refused));
     for case in cases {
         let registry = Registry::new(ReliabilityConfig::default());
@@ -302,8 +334,12 @@ async fn exchange_and_cleanup_over_existing_relay_events() {
         };
         let mut peer = Peer { relay: &relay, registry: &registry, out, id: String::new() };
         let (result, ()) = tokio::join!(job, peer.simulate(case, sender, abort));
-        if case == Case::Success {
+        if matches!(case, Case::Success | Case::HeartbeatMidJob) {
             assert!(matches!(result, Ok(t) if t.text == "Olá." && t.language == Language::Pt));
+        } else if case == Case::WithdrawMidJob {
+            // The heartbeat withdrew Whisper: the job's result is not used.
+            assert!(matches!(result, Err(Failure::Unavailable)));
+            assert!(registry.audio_transcribe_supply(PEER).is_none());
         } else if let Case::Refused(code) = case {
             assert!(matches!(result, Err(failure) if failure == code.failure()), "{}", code.as_str());
             // No code removes the node: it stays in the pool for a later job.

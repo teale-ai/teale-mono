@@ -134,14 +134,28 @@ pub fn advertised(payload: &serde_json::Value) -> bool {
     })
 }
 
-/// `advertised` for a raw `heartbeat` or `heartbeatAck` cluster message,
-/// with or without Swift's `_0` wrapper. Anything else: false.
+/// For a raw `heartbeat` or `heartbeatAck` cluster message (one key, its
+/// payload with or without Swift's `_0` wrapper): Some(`advertised`).
+/// Anything else, an audio frame included: None.
+pub fn heartbeat(raw: &[u8]) -> Option<bool> {
+    let message = serde_json::from_slice::<serde_json::Value>(raw).ok()?;
+    let object = message.as_object().filter(|o| o.len() == 1)?;
+    let payload = object.get("heartbeat").or_else(|| object.get("heartbeatAck"))?;
+    let payload = payload.get("_0").unwrap_or(payload);
+    payload.is_object().then(|| advertised(payload))
+}
+
+/// True when `raw` is a JSON object keyed `audioResult` or `audioError`,
+/// valid or not: a reply-shaped message, never skipped as unrelated.
+pub fn names_reply(raw: &[u8]) -> bool {
+    serde_json::from_slice::<serde_json::Value>(raw).ok().is_some_and(|message| {
+        message.get("audioResult").is_some() || message.get("audioError").is_some()
+    })
+}
+
+/// `heartbeat`, with anything else read as no advert.
 pub fn heartbeat_advertised(raw: &[u8]) -> bool {
-    let Ok(message) = serde_json::from_slice::<serde_json::Value>(raw) else {
-        return false;
-    };
-    ["heartbeat", "heartbeatAck"].iter().find_map(|key| message.get(*key))
-        .is_some_and(|p| advertised(p.get("_0").unwrap_or(p)))
+    heartbeat(raw).unwrap_or(false)
 }
 
 pub fn valid_pcm(len: usize) -> bool {

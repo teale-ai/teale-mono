@@ -143,14 +143,23 @@ impl Session<'_> {
         let json = frame.encode().map_err(|_| Failure::Invalid)?;
         Ok(self.cipher.as_mut().ok_or(Failure::Unavailable)?.encrypt(&json))
     }
-    async fn read(&mut self, packets: &mut mpsc::Receiver<Vec<u8>>, limit: usize, counter: u64)
-        -> Result<Frame, Failure> {
-        let packet = packets.recv().await.ok_or(Failure::Unavailable)?;
+    /// `packet` decrypted; it must carry `counter`.
+    fn unseal(&mut self, packet: &[u8], limit: usize, counter: u64) -> Result<Vec<u8>, Failure> {
         if packet.len() > limit + NOISE_OVERHEAD || !packet.starts_with(&counter.to_le_bytes()) {
             return Err(Failure::Invalid);
         }
-        let plain = self.cipher.as_mut().ok_or(Failure::Unavailable)?
-            .decrypt(&packet).map_err(|_| Failure::Invalid)?;
+        self.cipher.as_mut().ok_or(Failure::Unavailable)?
+            .decrypt(packet).map_err(|_| Failure::Invalid)
+    }
+    /// The next packet, which must carry `counter`, decrypted.
+    async fn open(&mut self, packets: &mut mpsc::Receiver<Vec<u8>>, limit: usize, counter: u64)
+        -> Result<Vec<u8>, Failure> {
+        let packet = packets.recv().await.ok_or(Failure::Unavailable)?;
+        self.unseal(&packet, limit, counter)
+    }
+    async fn read(&mut self, packets: &mut mpsc::Receiver<Vec<u8>>, limit: usize, counter: u64)
+        -> Result<Frame, Failure> {
+        let plain = self.open(packets, limit, counter).await?;
         Frame::decode(&plain, limit).map_err(|_| Failure::Invalid)
     }
 }
@@ -232,6 +241,25 @@ impl<'a> AudioDispatcher<'a> {
         Ok(())
     }
 
+    /// One decrypted packet while job `id` waits: Some for that request's
+    /// audioResult or audioError (the reply); None for anything else (a
+    /// heartbeat, whose audio advert is applied at once, any other message
+    /// type, another request id), which the caller skips. A malformed
+    /// audioResult or audioError is Invalid.
+    fn reply_for(&self, plain: &[u8], id: &str) -> Result<Option<Frame>, Failure> {
+        if let Some(advertised) = audio::heartbeat(plain) {
+            self.registry.set_audio_transcribe(self.peer, advertised);
+            return Ok(None);
+        }
+        match Frame::decode(plain, audio::MAX_REPLY) {
+            Ok(frame) if matches!(&frame, Frame::AudioResult { request_id, .. }
+                | Frame::AudioError { request_id, .. } if request_id == id) => Ok(Some(frame)),
+            Ok(_) => Ok(None),
+            Err(_) if audio::names_reply(plain) => Err(Failure::Invalid),
+            Err(_) => Ok(None),
+        }
+    }
+
     async fn exchange(
         &self,
         session: &mut Session<'_>,
@@ -268,14 +296,32 @@ impl<'a> AudioDispatcher<'a> {
         }
         let id = id.to_string();
         session.outstanding = Some(id.clone());
-        let response = session.read(packets, audio::MAX_REPLY, 1).await?;
+        // The Mac counts this session among its connected peers, so its
+        // heartbeat loop (and any other sender of its) writes here too,
+        // encrypted, in counter order. Only this request's audioResult or
+        // audioError is the reply; anything else is skipped, and the job's
+        // own timeout bounds the wait.
+        let mut counter = 1;
+        let response = loop {
+            let plain = session.open(packets, audio::MAX_REPLY, counter).await?;
+            counter += 1;
+            if let Some(frame) = self.reply_for(&plain, &id)? {
+                break frame;
+            }
+        };
         let slot = self.relay.audio.lock();
         if !slot.as_ref().is_some_and(|s| s.id == session.id && s.failure.is_some()) {
             return Err(Failure::Unavailable);
         }
         self.live(window, deadline)?;
-        if !packets.is_empty() {
-            return Err(Failure::Invalid);
+        // Packets already queued behind the reply follow the same rule; a
+        // second reply, or one that fails its counter or decryption, is not.
+        while let Ok(packet) = packets.try_recv() {
+            let plain = session.unseal(&packet, audio::MAX_REPLY, counter)?;
+            counter += 1;
+            if self.reply_for(&plain, &id)?.is_some() {
+                return Err(Failure::Invalid);
+            }
         }
         let result = match response {
             Frame::AudioResult { request_id, text, language } if request_id == id => Ok(Transcript { text, language }),
