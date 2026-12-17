@@ -4,7 +4,7 @@ use crate::{config::{ReliabilityConfig, SchedulerConfig}, registry::Registry,
     relay_client::RelayHandle, scheduler::Scheduler};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use std::sync::Arc;
-use teale_protocol::{audio::{Failure, Frame, Language, MODEL, TASK, MAX_REPLY, MAX_REQUEST},
+use teale_protocol::{audio::{ErrorCode, Failure, Frame, Language, MODEL, TASK, MAX_REPLY, MAX_REQUEST},
     IncomingRelayMessage, RelayDataPayload, RelaySessionPayload};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio_tungstenite::tungstenite::Message;
@@ -12,6 +12,111 @@ use x25519_dalek::{PublicKey, StaticSecret};
 
 const FIXTURES: &str = include_str!("../../protocol/tests/fixtures/audio_relay_v1.jsonl");
 const PEER: &str = "synthetic-supplier-id";
+
+/// What the Mac (PR 419) lists under `audioCapabilities`.
+fn whisper_advert() -> serde_json::Value {
+    serde_json::json!([{"capability": TASK, "model": MODEL, "languages": ["pt", "en"]}])
+}
+
+async fn inbound(registry: &Arc<Registry>, relay: &RelayHandle, message: IncomingRelayMessage) {
+    handle_incoming(message, registry, &relay.sessions, &relay.ready_waiters, 60,
+        &Default::default(), &Default::default(), &Default::default(), relay,
+        &Default::default()).await;
+}
+
+/// A Mac-shaped relay registration: NO chat models in `loadedModels`;
+/// Whisper only under `audioCapabilities` (omitted when `audio` is false).
+async fn register_mac(registry: &Arc<Registry>, relay: &RelayHandle, audio: bool) {
+    let mut capabilities = serde_json::to_value(caps(&[])).unwrap();
+    if audio {
+        capabilities["audioCapabilities"] = whisper_advert();
+    }
+    let peers = vec![serde_json::json!({"nodeID": PEER, "displayName": "Mac Studio", "capabilities": capabilities})];
+    inbound(registry, relay, IncomingRelayMessage::DiscoverResponse { peers }).await;
+}
+
+/// A Mac-shaped WAN heartbeat (Swift's `_0` wrapper), on a chat session.
+async fn heartbeat_mac(registry: &Arc<Registry>, relay: &RelayHandle, audio: bool) {
+    let mut payload = serde_json::json!({"deviceID": "5B1F3C2E-8D7A-4E59-9C61-2A4B7D8E9F10",
+        "timestamp": 787_000_000.0, "thermalLevel": "nominal", "throttleLevel": 100,
+        "loadedModels": [], "isGenerating": false, "queueDepth": 0});
+    if audio {
+        payload["audioCapabilities"] = whisper_advert();
+    }
+    let message = serde_json::to_vec(&serde_json::json!({"heartbeat": {"_0": payload}})).unwrap();
+    inbound(registry, relay, IncomingRelayMessage::RelayData(RelayDataPayload {
+        from_node_id: PEER.into(), to_node_id: relay.node_id().into(),
+        session_id: "0d9c1f4e-7b2a-4c3d-9e8f-1a2b3c4d5e6f".into(), data: STANDARD.encode(message).into(),
+    })).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn mac_registration_without_chat_models_is_audio_supply_only() {
+    let registry = Registry::new(ReliabilityConfig::default());
+    let scheduler = Scheduler::new(SchedulerConfig::default());
+    let (relay, mut out) = relay_with_outbox(&Default::default());
+    register_mac(&registry, &relay, true).await;
+    let devices = registry.snapshot_devices();
+    assert!(devices.len() == 1 && devices[0].capabilities.loaded_models.is_empty());
+    // Chat and completion routing never pick it, and Whisper is no chat model.
+    for model in ["teale/auto", MODEL] {
+        for supply in [registry.eligible_devices(model), registry.eligible_supply(model, true)] {
+            assert!(supply.is_empty());
+            assert!(scheduler.pick(&supply, model, &[], &registry, None).is_none());
+        }
+        assert!(registry.loaded_count(model) == 0);
+    }
+    assert!(registry.supplying_device_count() == 0);
+    // Audio dispatch picks it: the job opens a relay session to the Mac.
+    assert!(registry.audio_transcribe_supply(PEER).is_some());
+    let identity = StaticSecret::from([11;32]);
+    let dispatcher = AudioDispatcher::new(&registry, &scheduler, &relay, PEER,
+        PublicKey::from(&StaticSecret::from([22;32])), &identity).unwrap();
+    let (_sender, lifetime) = watch::channel(());
+    let window = AuthorizedWindow::from_admission(TASK, "teale/audio-auto", 0, &[0;2], lifetime).unwrap();
+    let mut job = Box::pin(dispatcher.transcribe(window));
+    tokio::select! {
+        _ = &mut job => panic!("expected a pending relay open"),
+        event = out.recv() => {
+            let open: serde_json::Value = serde_json::from_str(event.unwrap().to_text().unwrap()).unwrap();
+            assert!(open["relayOpen"]["toNodeID"] == PEER);
+        }
+    }
+    assert!(registry.in_flight(PEER) == 1);
+    drop(job);
+    assert!(out.recv().await.unwrap().to_text().unwrap().contains("relayClose"));
+    assert!(registry.in_flight(PEER) == 0 && relay.audio.lock().is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn heartbeat_without_audio_capability_withdraws_audio_supply() {
+    let registry = Registry::new(ReliabilityConfig::default());
+    let scheduler = Scheduler::new(SchedulerConfig::default());
+    let (relay, mut out) = relay_with_outbox(&Default::default());
+    let identity = StaticSecret::from([11;32]);
+    let dispatcher = AudioDispatcher::new(&registry, &scheduler, &relay, PEER,
+        PublicKey::from(&StaticSecret::from([22;32])), &identity).unwrap();
+    let (_sender, lifetime) = watch::channel(());
+    let window = || AuthorizedWindow::from_admission(TASK, "teale/audio-auto", 0, &[0;2], lifetime.clone()).unwrap();
+    register_mac(&registry, &relay, true).await;
+    heartbeat_mac(&registry, &relay, true).await;
+    assert!(registry.audio_transcribe_supply(PEER).is_some());
+    // The Mac unloads Whisper: its next heartbeat omits audioCapabilities.
+    heartbeat_mac(&registry, &relay, false).await;
+    assert!(registry.audio_transcribe_supply(PEER).is_none());
+    assert!(matches!(dispatcher.transcribe(window()).await, Err(Failure::Unavailable)));
+    assert!(out.try_recv().is_err() && registry.in_flight(PEER) == 0 && relay.audio.lock().is_none());
+    // Still a live, registered node, and still no chat supply.
+    assert!(registry.device_count() == 1 && registry.eligible_devices(MODEL).is_empty());
+    // A later heartbeat that advertises it again restores it; a registration
+    // without it withdraws it the same way.
+    heartbeat_mac(&registry, &relay, true).await;
+    assert!(registry.audio_transcribe_supply(PEER).is_some());
+    register_mac(&registry, &relay, false).await;
+    assert!(registry.audio_transcribe_supply(PEER).is_none());
+    assert!(matches!(dispatcher.transcribe(window()).await, Err(Failure::Unavailable)));
+    assert!(out.try_recv().is_err());
+}
 
 #[test]
 fn audio_frames_match_supplier_transport_vectors() {
@@ -36,7 +141,7 @@ fn audio_frames_match_supplier_transport_vectors() {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Case {
-    Success, NoSpeech, WrongReady, WrongSender, WrongDestination, WrongSession,
+    Success, Refused(ErrorCode), WrongReady, WrongSender, WrongDestination, WrongSession,
     WrongPin, ShortHandshake, PlainHello, Billed, WrongId, Revoke, DropCaller,
     Timeout, Close, RelayLoss, Truncated, Oversized, Replay, DuplicateField, Flood,
 }
@@ -121,12 +226,16 @@ impl Peer<'_> {
             let suffix = if id.ends_with('0') { "1" } else { "0" };
             id.replace_range(35.., suffix);
         }
-        let result = if case == Case::NoSpeech {
-            Frame::AudioError { request_id: id, code: Failure::NoSpeech }
+        let result = if let Case::Refused(code) = case {
+            Frame::AudioError { request_id: id, code }
         } else {
             Frame::AudioResult { request_id: id, text: "Olá.".into(), language: Language::Pt }
         };
         let mut json = result.encode().unwrap();
+        if case == Case::Refused(ErrorCode::Unknown) {
+            // A code this gateway has never heard of, not the word "unknown".
+            json = String::from_utf8(json).unwrap().replace("\"unknown\"", "\"gpu_on_fire\"").into_bytes();
+        }
         if case == Case::DuplicateField {
             json = String::from_utf8(json).unwrap().replace("\"language\":", "\"language\":\"pt\",\"language\":").into_bytes();
         }
@@ -155,7 +264,7 @@ impl Peer<'_> {
                 }
             }
         }
-        if !matches!(case, Case::Success | Case::NoSpeech) {
+        if !matches!(case, Case::Success | Case::Refused(_)) {
             let cancel = self.packet().await;
             let json = noise.decrypt(&cancel).unwrap();
             assert!(matches!(Frame::decode(&json, MAX_REPLY), Ok(Frame::AudioCancel { request_id: id }) if id == request_id));
@@ -166,14 +275,18 @@ impl Peer<'_> {
 
 #[tokio::test(start_paused = true)]
 async fn exchange_and_cleanup_over_existing_relay_events() {
-    for case in [Case::Success, Case::NoSpeech, Case::DuplicateField, Case::WrongReady, Case::WrongSender, Case::WrongDestination,
+    // One Refused case per receiver code (the 12 of PR 419 plus a code this
+    // gateway does not know).
+    let cases = [Case::Success, Case::DuplicateField, Case::WrongReady, Case::WrongSender, Case::WrongDestination,
         Case::WrongSession, Case::WrongPin, Case::ShortHandshake, Case::PlainHello, Case::Billed,
         Case::WrongId, Case::Revoke, Case::DropCaller, Case::Timeout, Case::Close, Case::RelayLoss,
-        Case::Truncated, Case::Oversized, Case::Replay, Case::Flood] {
+        Case::Truncated, Case::Oversized, Case::Replay, Case::Flood].into_iter()
+        .chain(ErrorCode::ALL.map(Case::Refused));
+    for case in cases {
         let registry = Registry::new(ReliabilityConfig::default());
-        registry.upsert_device(PEER.into(), "test".into(), caps(&[MODEL]));
         let scheduler = Scheduler::new(SchedulerConfig::default());
         let (relay, out) = relay_with_outbox(&Default::default());
+        register_mac(&registry, &relay, true).await;
         let identity = StaticSecret::from([11;32]);
         let dispatcher = AudioDispatcher::new(&registry, &scheduler, &relay, PEER,
             PublicKey::from(&StaticSecret::from([22;32])), &identity).unwrap();
@@ -191,8 +304,10 @@ async fn exchange_and_cleanup_over_existing_relay_events() {
         let (result, ()) = tokio::join!(job, peer.simulate(case, sender, abort));
         if case == Case::Success {
             assert!(matches!(result, Ok(t) if t.text == "Olá." && t.language == Language::Pt));
-        } else if case == Case::NoSpeech {
-            assert!(matches!(result, Err(Failure::NoSpeech)));
+        } else if let Case::Refused(code) = case {
+            assert!(matches!(result, Err(failure) if failure == code.failure()), "{}", code.as_str());
+            // No code removes the node: it stays in the pool for a later job.
+            assert!(registry.audio_transcribe_supply(PEER).is_some(), "{}", code.as_str());
         } else {
             assert!(result.is_err());
         }
@@ -214,13 +329,21 @@ async fn admission_and_identity_gates_precede_relay_open() {
     let supplier = PublicKey::from(&StaticSecret::from([22;32]));
     let dispatcher = AudioDispatcher::new(&registry, &scheduler, &relay, PEER, supplier, &identity).unwrap();
     let window = || AuthorizedWindow::from_admission(TASK,"teale/audio-auto",0,&[0;2],live.clone()).unwrap();
-    registry.upsert_device("other-id".into(), PEER.into(), caps(&[MODEL]));
+    // Audio supply, but not the pinned node id.
+    registry.upsert_device("other-id".into(), PEER.into(), caps(&[]));
+    registry.set_audio_transcribe("other-id", true);
     assert!(dispatcher.transcribe(window()).await.is_err());
+    // The pinned node with a chat model only, or with Whisper only in
+    // loadedModels: neither advertises the audio capability.
     registry.upsert_device(PEER.into(), "test".into(), caps(&["chat"]));
     assert!(dispatcher.transcribe(window()).await.is_err());
-    registry.upsert_device_with_tier(PEER.into(), "test".into(), caps(&[MODEL]), false, true);
-    assert!(dispatcher.transcribe(window()).await.is_err());
     registry.upsert_device(PEER.into(), "test".into(), caps(&[MODEL]));
+    assert!(dispatcher.transcribe(window()).await.is_err());
+    // Advertised, but probation, or departed.
+    registry.upsert_device_with_tier(PEER.into(), "test".into(), caps(&[]), false, true);
+    registry.set_audio_transcribe(PEER, true);
+    assert!(dispatcher.transcribe(window()).await.is_err());
+    registry.upsert_device(PEER.into(), "test".into(), caps(&[]));
     registry.mark_departed(PEER);
     assert!(dispatcher.transcribe(window()).await.is_err());
     drop(tx);
@@ -231,9 +354,9 @@ async fn admission_and_identity_gates_precede_relay_open() {
 #[tokio::test(start_paused = true)]
 async fn dropped_open_releases_waiter_and_single_flight_slot() {
     let registry = Registry::new(ReliabilityConfig::default());
-    registry.upsert_device(PEER.into(), "test".into(), caps(&[MODEL]));
     let scheduler = Scheduler::new(SchedulerConfig::default());
     let (relay, mut out) = relay_with_outbox(&Default::default());
+    register_mac(&registry, &relay, true).await;
     let identity = StaticSecret::from([11;32]);
     let dispatcher = AudioDispatcher::new(&registry, &scheduler, &relay, PEER,
         PublicKey::from(&StaticSecret::from([22;32])), &identity).unwrap();

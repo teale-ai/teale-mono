@@ -40,6 +40,57 @@ fn rejects_wrong_shape_duplicates_unknown_fields_and_truncation() {
 }
 
 #[test]
+fn every_receiver_error_code_decodes_to_a_defined_failure() {
+    use audio::{ErrorCode as C, Failure as F};
+    // PR 419's AudioErrorCode at fd80aa93, word for word, and its failure.
+    let receiver = [
+        ("invalid_audio", C::InvalidAudio, F::Invalid), ("too_large", C::TooLarge, F::Invalid),
+        ("unsupported_model", C::UnsupportedModel, F::Invalid),
+        ("invalid_request_id", C::InvalidRequestId, F::Invalid),
+        ("unsupported_language", C::UnsupportedLanguage, F::Invalid),
+        ("model_unavailable", C::ModelUnavailable, F::Unavailable), ("busy", C::Busy, F::Unavailable),
+        ("cancelled", C::Cancelled, F::Cancelled), ("encryption_required", C::EncryptionRequired, F::Invalid),
+        ("not_authorized", C::NotAuthorized, F::Invalid), ("timeout", C::Timeout, F::Unavailable),
+        ("internal", C::Internal, F::Unavailable),
+        // Codes this gateway does not know: one generic failure.
+        ("no_speech", C::Unknown, F::Unavailable), ("", C::Unknown, F::Unavailable),
+    ];
+    let id = "9f2c4e1a-3b5d-4c7e-8a9f-0b1c2d3e4f50";
+    for (word, code, failure) in receiver {
+        let line = format!("{{\"audioError\":{{\"requestId\":\"{id}\",\"code\":\"{word}\"}}}}");
+        let Ok(Frame::AudioError { request_id, code: decoded }) = Frame::decode(line.as_bytes(), MAX_REPLY)
+            else { panic!("{word} did not decode") };
+        assert!(request_id == id && decoded == code && decoded.failure() == failure, "{word}");
+        if code != C::Unknown {
+            assert!(code.as_str() == word);
+        }
+    }
+    assert!(C::ALL.len() == 13 && C::ALL.iter().filter(|c| **c != C::Unknown).count() == 12);
+    // A non-string code is still an invalid frame, not a failure code.
+    assert!(Frame::decode(format!("{{\"audioError\":{{\"requestId\":\"{id}\",\"code\":7}}}}").as_bytes(), MAX_REPLY).is_err());
+}
+
+#[test]
+fn audio_capability_is_read_from_registration_and_heartbeat() {
+    use serde_json::json;
+    let advert = json!([{"capability": "audio.transcribe.v1", "model": "whisper-large-v3-turbo", "languages": ["pt", "en"]}]);
+    let registration = json!({"loadedModels": [], "isAvailable": true, "audioCapabilities": advert});
+    assert!(audio::advertised(&registration));
+    for no in [json!({"loadedModels": ["whisper-large-v3-turbo"]}), json!({"audioCapabilities": null}),
+        json!({"audioCapabilities": []}), json!({"audioCapabilities": {"capability": "audio.transcribe.v1"}}),
+        json!({"audioCapabilities": [{"capability": "audio.transcribe.v1", "model": "other"}]}),
+        json!({"audioCapabilities": [{"capability": "chat", "model": "whisper-large-v3-turbo"}]})] {
+        assert!(!audio::advertised(&no));
+    }
+    let heartbeat = |payload: serde_json::Value| serde_json::to_vec(&payload).unwrap();
+    assert!(audio::heartbeat_advertised(&heartbeat(json!({"heartbeat": {"_0": {"audioCapabilities": advert}}}))));
+    assert!(audio::heartbeat_advertised(&heartbeat(json!({"heartbeatAck": {"audioCapabilities": advert}}))));
+    assert!(!audio::heartbeat_advertised(&heartbeat(json!({"heartbeat": {"_0": {"loadedModels": []}}}))));
+    assert!(!audio::heartbeat_advertised(&heartbeat(json!({"hello": {"_0": {"audioCapabilities": advert}}}))));
+    assert!(!audio::heartbeat_advertised(b"not json"));
+}
+
+#[test]
 fn pcm_and_frame_limits() {
     let id = Uuid::parse_str("00000000-0000-4000-8000-000000000001").unwrap();
     for len in [0, 1, 3, MAX_PCM+1, MAX_PCM+2] {

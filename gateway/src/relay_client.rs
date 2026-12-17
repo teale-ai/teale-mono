@@ -592,6 +592,9 @@ async fn handle_incoming(
                     employee,
                     probation,
                 );
+                // Audio rides `audioCapabilities`, never `loadedModels`.
+                registry
+                    .set_audio_transcribe(node_id, teale_protocol::audio::advertised(caps_json));
             }
             update_eligible_gauges(registry);
         }
@@ -625,6 +628,17 @@ async fn handle_incoming(
                 debug!("relayData: unparseable ClusterMessage");
                 return;
             };
+            if matches!(
+                msg,
+                ClusterMessage::Heartbeat(_) | ClusterMessage::HeartbeatAck(_)
+            ) {
+                // Every heartbeat restates the audio capability: one without
+                // it withdraws the node from audio dispatch at once.
+                registry.set_audio_transcribe(
+                    &d.from_node_id,
+                    teale_protocol::audio::heartbeat_advertised(&raw),
+                );
+            }
             dispatch_cluster(
                 msg,
                 sessions,

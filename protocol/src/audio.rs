@@ -51,12 +51,101 @@ pub enum Frame {
         text: String,
         language: Language,
     },
-    AudioError { request_id: String, code: Failure },
+    AudioError { request_id: String, code: ErrorCode },
     AudioCancel { request_id: String },
 }
 
+/// The receiver's `audioError` codes (the Mac's `AudioErrorCode`). A code
+/// outside this list decodes as `Unknown`; its text is never kept.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ErrorCode {
+    InvalidAudio,
+    TooLarge,
+    UnsupportedModel,
+    InvalidRequestId,
+    UnsupportedLanguage,
+    ModelUnavailable,
+    Busy,
+    Cancelled,
+    EncryptionRequired,
+    NotAuthorized,
+    Timeout,
+    Internal,
+    #[serde(other)]
+    Unknown,
+}
+
+impl ErrorCode {
+    pub const ALL: [ErrorCode; 13] = [
+        Self::InvalidAudio, Self::TooLarge, Self::UnsupportedModel, Self::InvalidRequestId,
+        Self::UnsupportedLanguage, Self::ModelUnavailable, Self::Busy, Self::Cancelled,
+        Self::EncryptionRequired, Self::NotAuthorized, Self::Timeout, Self::Internal, Self::Unknown,
+    ];
+
+    /// The caller's failure. No code quarantines or removes the node.
+    /// - `Invalid`, never retried: the request itself (`invalid_audio`,
+    ///   `too_large`, `unsupported_model`, `invalid_request_id`,
+    ///   `unsupported_language`) or this gateway's session (`encryption_required`,
+    ///   `not_authorized`) is refused, and any node would refuse it again.
+    /// - `Unavailable`, may be retried later or on another node: the node's
+    ///   own state (`busy`, `model_unavailable`, `timeout`, `internal`) or a
+    ///   code this gateway does not know.
+    /// - `Cancelled`: the job was stopped by an `audioCancel`.
+    pub fn failure(self) -> Failure {
+        match self {
+            Self::InvalidAudio | Self::TooLarge | Self::UnsupportedModel | Self::InvalidRequestId
+            | Self::UnsupportedLanguage | Self::EncryptionRequired | Self::NotAuthorized => Failure::Invalid,
+            Self::ModelUnavailable | Self::Busy | Self::Timeout | Self::Internal | Self::Unknown => Failure::Unavailable,
+            Self::Cancelled => Failure::Cancelled,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::InvalidAudio => "invalid_audio",
+            Self::TooLarge => "too_large",
+            Self::UnsupportedModel => "unsupported_model",
+            Self::InvalidRequestId => "invalid_request_id",
+            Self::UnsupportedLanguage => "unsupported_language",
+            Self::ModelUnavailable => "model_unavailable",
+            Self::Busy => "busy",
+            Self::Cancelled => "cancelled",
+            Self::EncryptionRequired => "encryption_required",
+            Self::NotAuthorized => "not_authorized",
+            Self::Timeout => "timeout",
+            Self::Internal => "internal",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+/// True when a registration `capabilities` object or a heartbeat payload
+/// lists this capability served by `MODEL` under `audioCapabilities`
+/// (the Mac's `AudioCapabilityAdvert`). Absent, null or malformed: false.
+/// Whisper is advertised only here, never in `loadedModels`.
+pub fn advertised(payload: &serde_json::Value) -> bool {
+    use serde_json::Value;
+    payload.get("audioCapabilities").and_then(Value::as_array).is_some_and(|adverts| {
+        adverts.iter().any(|a| {
+            a.get("capability").and_then(Value::as_str) == Some(TASK)
+                && a.get("model").and_then(Value::as_str) == Some(MODEL)
+        })
+    })
+}
+
+/// `advertised` for a raw `heartbeat` or `heartbeatAck` cluster message,
+/// with or without Swift's `_0` wrapper. Anything else: false.
+pub fn heartbeat_advertised(raw: &[u8]) -> bool {
+    let Ok(message) = serde_json::from_slice::<serde_json::Value>(raw) else {
+        return false;
+    };
+    ["heartbeat", "heartbeatAck"].iter().find_map(|key| message.get(*key))
+        .is_some_and(|p| advertised(p.get("_0").unwrap_or(p)))
+}
+
 pub fn valid_pcm(len: usize) -> bool {
-    (2..=MAX_PCM).contains(&len) && len % 2 == 0
+    (2..=MAX_PCM).contains(&len) && len.is_multiple_of(2)
 }
 
 fn valid_id(id: &str) -> bool {

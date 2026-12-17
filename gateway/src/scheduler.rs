@@ -197,11 +197,19 @@ impl Scheduler {
         fast_lane.choose(&mut rng).map(|(_, _, _, d)| *d)
     }
 
-    /// Recheck a loaded supplier while the caller holds one registry slot.
-    pub(crate) fn permits_reserved_model(&self, d: &DeviceState, model: &str, registry: &Registry) -> bool {
-        let other_requests = registry.in_flight(&d.node_id).saturating_sub(1);
-        d.is_eligible_for(model, self.cfg.max_queue_depth) == Eligibility::Loaded
-            && d.capabilities.on_ac_power != Some(false)
+    /// Load gate for an audio supplier from `Registry::audio_transcribe_supply`
+    /// (Whisper is never in `loaded_models`, so `pick` cannot be used).
+    /// `reserved`: the caller already holds one registry slot on it.
+    pub(crate) fn permits_audio(
+        &self,
+        d: &DeviceState,
+        registry: &Registry,
+        reserved: bool,
+    ) -> bool {
+        let other_requests = registry
+            .in_flight(&d.node_id)
+            .saturating_sub(u32::from(reserved));
+        d.live.queue_depth < self.cfg.max_queue_depth
             && other_requests < self.cfg.max_queue_depth
             && self.score(d, true, other_requests) > 0.0
     }

@@ -204,6 +204,11 @@ pub struct Registry {
     reliability: ReliabilityConfig,
     /// Forensic ring of heavy-hold decisions (tags only, never raw keys).
     heavy_events: parking_lot::Mutex<std::collections::VecDeque<HeavyEvent>>,
+    /// Nodes whose latest registration or heartbeat advertised
+    /// `audio.transcribe.v1` (Whisper) under `audioCapabilities`. Kept
+    /// apart from `capabilities.loaded_models`, so an audio-only node is
+    /// never chat supply and Whisper never enters the model index.
+    audio_transcribe: DashMap<String, ()>,
 }
 
 /// Per-node live load, split by request weight (#247).
@@ -264,7 +269,39 @@ impl Registry {
             convo_affinity: DashMap::new(),
             reliability,
             heavy_events: parking_lot::Mutex::new(std::collections::VecDeque::new()),
+            audio_transcribe: DashMap::new(),
         })
+    }
+
+    /// Record whether `node_id`'s latest registration or heartbeat
+    /// advertised `audio.transcribe.v1` under `audioCapabilities`. Ignored
+    /// for a node the registry does not hold.
+    pub(crate) fn set_audio_transcribe(&self, node_id: &str, advertised: bool) {
+        if advertised && self.devices.contains_key(node_id) {
+            self.audio_transcribe.insert(node_id.to_string(), ());
+        } else {
+            self.audio_transcribe.remove(node_id);
+        }
+    }
+
+    /// `node_id` when it may take an audio job now: it advertises the audio
+    /// capability and passes the default lane's health gates (fleet, not
+    /// probation, not employee, fresh heartbeat, not departed, quarantined,
+    /// critical or unavailable). Never consults `loaded_models`.
+    pub(crate) fn audio_transcribe_supply(&self, node_id: &str) -> Option<DeviceState> {
+        if !self.audio_transcribe.contains_key(node_id) {
+            return None;
+        }
+        let d = self.devices.get(node_id)?;
+        let healthy = !d.employee
+            && !d.probation
+            && !d.heartbeat_is_stale(self.reliability.heartbeat_stale_seconds)
+            && !d.is_departed()
+            && !d.is_quarantined()
+            && d.live.thermal_level != ThermalLevel::Critical
+            && d.capabilities.is_available
+            && d.capabilities.on_ac_power != Some(false);
+        healthy.then(|| d.clone())
     }
 
     /// A copy of the forensic ring, oldest first.
@@ -775,6 +812,7 @@ impl Registry {
 
     pub fn remove_device(&self, node_id: &str) {
         self.devices.remove(node_id);
+        self.audio_transcribe.remove(node_id);
         let idx = self.model_to_devices.read();
         for mut entry in idx.iter_mut() {
             entry.remove(node_id);

@@ -2,7 +2,7 @@
 //! No HTTP registration, credential lookup, model fallback or relay listener.
 use base64::{engine::general_purpose::STANDARD, Engine};
 use std::time::Duration;
-use teale_protocol::audio::{self, Failure, Frame, Language, MODEL, TASK};
+use teale_protocol::audio::{self, Failure, Frame, Language, TASK};
 use teale_protocol::RelayDataPayload;
 use tokio::sync::{mpsc, oneshot, watch};
 use uuid::Uuid;
@@ -183,20 +183,21 @@ impl<'a> AudioDispatcher<'a> {
         Ok(Self { registry, scheduler, relay, peer, pin: pinned_wg_key, identity: local_wg_key })
     }
 
-    fn candidates(&self) -> Vec<crate::registry::DeviceState> {
-        self.registry.eligible_devices(MODEL).into_iter().filter(|d| {
-            d.node_id == self.peer && !d.is_departed() && d.capabilities.on_ac_power != Some(false)
-                && d.capabilities.loaded_models.iter().any(|m| m == MODEL)
-        }).collect()
+    /// The pinned peer advertises the audio capability (`audioCapabilities`
+    /// on its latest registration or heartbeat, never `loadedModels`), is
+    /// healthy, and has load room. `reserved`: this job holds one slot.
+    fn available(&self, reserved: bool) -> bool {
+        self.registry.audio_transcribe_supply(self.peer)
+            .is_some_and(|d| self.scheduler.permits_audio(&d, self.registry, reserved))
     }
 
     pub async fn transcribe(&self, window: AuthorizedWindow<'_>) -> Result<Transcript, Failure> {
         let deadline = tokio::time::Instant::now() + TIMEOUT;
-        let candidates = self.candidates();
+        let available = self.available(false);
         if !matches!(window.lifetime.has_changed(), Ok(false)) {
             return Err(Failure::Cancelled);
         }
-        if self.scheduler.pick(&candidates, MODEL, &[], self.registry, None).is_none() {
+        if !available {
             return Err(Failure::Unavailable);
         }
         let id = Uuid::new_v4().to_string();
@@ -225,9 +226,7 @@ impl<'a> AudioDispatcher<'a> {
         if !matches!(window.lifetime.has_changed(), Ok(false)) {
             return Err(Failure::Cancelled);
         }
-        if tokio::time::Instant::now() >= deadline || !self.candidates().iter().any(|d| {
-            self.scheduler.permits_reserved_model(d, MODEL, self.registry)
-        }) {
+        if tokio::time::Instant::now() >= deadline || !self.available(true) {
             return Err(Failure::Unavailable);
         }
         Ok(())
@@ -280,7 +279,11 @@ impl<'a> AudioDispatcher<'a> {
         }
         let result = match response {
             Frame::AudioResult { request_id, text, language } if request_id == id => Ok(Transcript { text, language }),
-            Frame::AudioError { request_id, code } if request_id == id => Err(code),
+            Frame::AudioError { request_id, code } if request_id == id => {
+                // The code is one fixed word; no audio or transcript is logged.
+                tracing::warn!(node = self.peer, code = code.as_str(), "audio job refused by supplier");
+                Err(code.failure())
+            }
             _ => return Err(Failure::Invalid),
         };
         session.outstanding = None;
