@@ -52,7 +52,7 @@ public enum ClusterMessage: Codable, Sendable {
     // Speech-to-text (capability `audio.transcribe.v1`), one job per segment.
     // The associated values are LABELED, so the synthesized Codable writes
     // the fields directly under the case key, with NO `_0` wrapper (the
-    // Emperor's wire format; the Rust decoder accepts either shape):
+    // agreed audio wire format; the Rust decoder accepts either shape):
     //   {"audioHello":{"capability":"audio.transcribe.v1","model":"whisper-large-v3-turbo","languages":["pt","en"],"maxCost":0}}
     //   {"audioRequest":{"requestId":"<uuid>","model":"whisper-large-v3-turbo","language":"auto","pcm":"<base64>"}}
     //   {"audioResult":{"requestId":"<uuid>","text":"…","language":"pt"}}

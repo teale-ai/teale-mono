@@ -281,13 +281,10 @@ public actor RelayPeerConnection {
         if let session = noiseSession {
             // E2E encrypted: decrypt before decoding. Log failures - a silent
             // drop here makes a healthy-looking lane drop all inbound data.
+            // An established session never re-handshakes (a Noise_IK message 1
+            // can be replayed); a peer that lost its keys redials with a fresh
+            // session.
             guard let decrypted = try? session.decrypt(data) else {
-                if data.first == 0x01 {
-                    // The initiator restarted its handshake on this session.
-                    noiseSession = nil
-                    await respondToInitiation(data)
-                    return
-                }
                 Self.log("RelayPeerConnection: failed to decrypt \(data.count) bytes for session \(sessionID.prefix(8))... - dropping")
                 return
             }

@@ -45,6 +45,9 @@ public actor AudioTranscribeReceiver {
     private struct Job {
         let requestId: String
         let peer: String
+        /// The connection the request came on; a disconnect matches on it, so
+        /// the end of an older session cannot stop a newer session's job.
+        let connection: String
         let byteCount: Int
         let task: Task<Void, Never>
         /// Set when the job was stopped by audioCancel or a disconnect; its
@@ -69,10 +72,10 @@ public actor AudioTranscribeReceiver {
     /// Handle one audio message from `peer`. Returns as soon as the job is
     /// started (or refused): the transcription runs in its own task, so the
     /// caller's message loop keeps reading (and can deliver an audioCancel).
-    public func handle(_ message: ClusterMessage, fromPeer peer: String, reply: @escaping Reply) async {
+    public func handle(_ message: ClusterMessage, fromPeer peer: String, connection: String? = nil, reply: @escaping Reply) async {
         switch message {
         case .audioRequest(let requestId, let model, let language, let pcm):
-            await startJob(requestId: requestId, model: model, language: language, pcm: pcm, peer: peer, reply: reply)
+            await startJob(requestId: requestId, model: model, language: language, pcm: pcm, peer: peer, connection: connection ?? peer, reply: reply)
         case .audioCancel(let requestId):
             await cancelJob(requestId: requestId, peer: peer, reply: reply)
         default:
@@ -81,10 +84,11 @@ public actor AudioTranscribeReceiver {
         }
     }
 
-    /// The peer's connection ended: stop its running job (no reply: the
-    /// connection is gone).
-    public func peerDisconnected(_ peer: String) {
-        guard var current = job, current.peer == peer, !current.stopped else { return }
+    /// A connection ended: stop the job that came on it (no reply: the
+    /// connection is gone). `connection` defaults to the peer id, matching
+    /// `handle(_:fromPeer:)` calls made without one.
+    public func peerDisconnected(_ peer: String, connection: String? = nil) {
+        guard var current = job, current.peer == peer, current.connection == (connection ?? peer), !current.stopped else { return }
         current.stopped = true
         job = current
         current.task.cancel()
@@ -117,7 +121,7 @@ public actor AudioTranscribeReceiver {
 
     // MARK: Jobs
 
-    private func startJob(requestId: String, model: String, language: String, pcm: String, peer: String, reply: @escaping Reply) async {
+    private func startJob(requestId: String, model: String, language: String, pcm: String, peer: String, connection: String, reply: @escaping Reply) async {
         let audio: Data
         switch Self.validate(requestId: requestId, model: model, language: language, pcm: pcm) {
         case .failure(let refusal):
@@ -151,7 +155,7 @@ public actor AudioTranscribeReceiver {
             }
             await self?.finishJob(requestId: requestId, started: started, outcome: outcome, reply: reply)
         }
-        job = Job(requestId: requestId, peer: peer, byteCount: byteCount, task: task)
+        job = Job(requestId: requestId, peer: peer, connection: connection, byteCount: byteCount, task: task)
     }
 
     private func finishJob(requestId: String, started: Date, outcome: Result<AudioTranscription, Error>, reply: Reply) async {

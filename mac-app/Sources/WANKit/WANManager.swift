@@ -369,15 +369,24 @@ public final class WANManager: @unchecked Sendable {
             wanLog("Audio: dropped audio message on unencrypted relay session from \(peerNodeID.prefix(16))...")
             return
         }
-        await handleAudioMessage(message, fromPeer: peerNodeID) { reply in
+        await handleAudioMessage(message, fromPeer: peerNodeID, connection: Self.audioConnectionKey(connection)) { reply in
             try? await connection.send(reply)
         }
     }
 
+    /// Identifies one transport connection object (a relay session or a
+    /// direct link) for the audio receiver's disconnect matching.
+    static func audioConnectionKey(_ connection: WANTransportConnection) -> String {
+        switch connection {
+        case .direct(let c): return "\(ObjectIdentifier(c))"
+        case .relayed(let c): return "\(ObjectIdentifier(c))"
+        }
+    }
+
     /// Route one audio message from a peer. Audio goes ONLY to the receiver.
-    func handleAudioMessage(_ message: ClusterMessage, fromPeer peerNodeID: String, reply: @escaping AudioTranscribeReceiver.Reply) async {
+    func handleAudioMessage(_ message: ClusterMessage, fromPeer peerNodeID: String, connection: String? = nil, reply: @escaping AudioTranscribeReceiver.Reply) async {
         if let receiver = audioReceiver {
-            await receiver.handle(message, fromPeer: peerNodeID, reply: reply)
+            await receiver.handle(message, fromPeer: peerNodeID, connection: connection, reply: reply)
             return
         }
         // No Whisper model loaded: refuse requests; nothing runs to cancel.
@@ -787,8 +796,9 @@ public final class WANManager: @unchecked Sendable {
             }
             // Connection ended — attempt reconnect after a delay
             guard let self else { return }
-            // Stop this peer's running audio job: no one is left to answer.
-            await self.audioReceiver?.peerDisconnected(nodeID)
+            // Stop the audio job that came on this connection: no one is left
+            // to answer.
+            await self.audioReceiver?.peerDisconnected(nodeID, connection: Self.audioConnectionKey(peer.connection))
             if self.listeningConnections[nodeID] == objectID {
                 self.listeningConnections[nodeID] = nil
             }

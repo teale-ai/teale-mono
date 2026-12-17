@@ -149,6 +149,34 @@ final class WhisperEndToEndTests: XCTestCase {
         print("E2E language=pt given: audioResult in \(ms(t1)) ms")
     }
 
+    /// A full-size segment (960,000 bytes, 30.0 s) when
+    /// TEALE_AUDIO_E2E_PCM_LONG names one.
+    func testFullSizeSegment() async throws {
+        guard let path = ProcessInfo.processInfo.environment["TEALE_AUDIO_E2E_PCM_LONG"] else {
+            throw XCTSkip("set TEALE_AUDIO_E2E_PCM_LONG to run the full-size segment")
+        }
+        let r = try await runner()
+        let pcm = try Data(contentsOf: URL(fileURLWithPath: path))
+        XCTAssertEqual(pcm.count, AudioTranscribeV1.maxPCMBytes)
+        let receiver = AudioTranscribeReceiver(transcriber: r)
+        let replies = Collected()
+        let requestId = UUID().uuidString.lowercased()
+        let t0 = Date()
+        await receiver.handle(.audioRequest(requestId: requestId, model: "whisper-large-v3-turbo", language: "auto", pcm: pcm.base64EncodedString()),
+                              fromPeer: "gateway-test") { await replies.append($0) }
+        let got = await waitFor(replies, count: 1, timeout: 180)
+        let elapsed = ms(t0)
+        guard case .audioResult(let rid, let text, let language)? = got.first else { return XCTFail("expected audioResult, got \(got)") }
+        XCTAssertEqual(rid, requestId)
+        XCTAssertEqual(language, "pt")
+        let folded = text.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: nil)
+        for word in ["boa tarde", "pedido", "caixas", "canetas", "entrega", "estoque", "pagamento"] {
+            XCTAssertTrue(folded.contains(word), "missing \(word)")
+        }
+        print("E2E full-size pcm_bytes=\(pcm.count) audio_s=30.00: audioResult in \(elapsed) ms (realtime factor \(String(format: "%.3f", Double(elapsed) / 30_000)))")
+        print("E2E full-size language=\(language) text=\(text)")
+    }
+
     /// audioCancel on a running real-model job: audioError cancelled at once,
     /// a second request meanwhile gets busy, no audioResult, the slot frees.
     func testCancelRealJob() async throws {

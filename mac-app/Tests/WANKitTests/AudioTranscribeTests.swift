@@ -253,6 +253,24 @@ final class AudioTranscribeTests: XCTestCase {
         XCTAssertEqual(next, rid2)
     }
 
+    /// The end of an OLDER connection from the same node does not stop a job
+    /// that came on a newer one; the end of its own connection does.
+    func testDisconnectMatchesTheJobsConnection() async {
+        let receiver = AudioTranscribeReceiver(transcriber: StubTranscriber(delayNanos: 5_000_000_000), log: { _ in })
+        await receiver.handle(.audioRequest(requestId: rid, model: model, language: "auto", pcm: pcm4), fromPeer: "gw", connection: "session-B") { _ in }
+        await receiver.peerDisconnected("gw", connection: "session-A")
+        let stillRunning = await receiver.runningRequestId
+        XCTAssertEqual(stillRunning, rid)
+        await receiver.peerDisconnected("gw", connection: "session-B")
+        let started = Date()
+        var running = await receiver.runningRequestId
+        while running != nil && Date().timeIntervalSince(started) < 2 {
+            try? await Task.sleep(nanoseconds: 10_000_000)
+            running = await receiver.runningRequestId
+        }
+        XCTAssertNil(running)
+    }
+
     func testLogsCarryNoAudioOrTranscript() async {
         let lines = LogLines()
         let secret = "frase secreta de teste"
@@ -441,6 +459,74 @@ final class RelayAudioSessionTests: XCTestCase {
         }
         XCTAssertEqual(requestId, rid); XCTAssertEqual(text, "olá, tudo bem"); XCTAssertEqual(language, "pt")
         XCTAssertFalse(String(decoding: resultJSON, as: UTF8.self).contains("_0"))
+    }
+
+    /// A full-size segment (960,000 PCM bytes = 30 s) crosses the encrypted
+    /// relay session, and the relayData frame that carries it fits the Mac's
+    /// 4 MiB WebSocket message limit.
+    func testFullSizeSegmentOverEncryptedSession() async throws {
+        let mac = WANNodeIdentity()
+        let gateway = GatewayStandIn()
+        let wire = RelayWire()
+        let connection = makeConnection(mac: mac, gatewayNodeID: gateway.nodeID, wire: wire)
+        let manager = WANManager()
+        manager.trustedRelayStaticKeys = [gateway.staticKeyHex]
+        await manager.setAudioReceiver(AudioTranscribeReceiver(transcriber: StubTranscriber(), log: { _ in }))
+        await manager.configureRelayResponder(connection)
+        let session = try await gateway.handshake(with: connection, macIdentity: mac, wire: wire)
+
+        let pcm = Data((0..<960_000).map { UInt8(truncatingIfNeeded: $0 &* 31) })
+        let requestJSON = try JSONEncoder().encode(ClusterMessage.audioRequest(requestId: rid, model: model, language: "auto", pcm: pcm.base64EncodedString()))
+        let encrypted = try session.encrypt(requestJSON)
+        let frame = try JSONEncoder().encode(RelayMessage.relayData(RelayMessage.RelayDataPayload(
+            fromNodeID: gateway.nodeID, toNodeID: mac.nodeID, sessionID: UUID().uuidString, data: encrypted)))
+        print("FULLSIZE pcm_bytes=\(pcm.count) request_json_bytes=\(requestJSON.count) encrypted_bytes=\(encrypted.count) relay_frame_bytes=\(frame.count)")
+        XCTAssertGreaterThan(frame.count, 1024 * 1024, "over URLSession's default 1 MiB")
+        XCTAssertLessThan(frame.count, 4 * 1024 * 1024, "within the raised 4 MiB limit")
+
+        let stream = await connection.incomingMessages
+        let pump = Task {
+            for await message in stream {
+                await manager.handleAudioMessage(message, on: .relayed(connection), fromPeer: gateway.nodeID)
+            }
+        }
+        defer { pump.cancel() }
+        await connection.receiveRelayedClusterMessage(encrypted)
+        let sent = await waitForSent(wire, count: 3)
+        XCTAssertEqual(sent.count, 3)
+        guard sent.count == 3, case .audioResult(let requestId, _, _) = try ClusterMessage.decodeWire(try session.decrypt(sent[2])) else {
+            return XCTFail("expected audioResult")
+        }
+        XCTAssertEqual(requestId, rid)
+    }
+
+    /// A stray or replayed 0x01 packet on an established session is dropped;
+    /// the session keeps its keys and keeps working.
+    func testStrayHandshakePacketDoesNotBreakEstablishedSession() async throws {
+        let mac = WANNodeIdentity()
+        let gateway = GatewayStandIn()
+        let wire = RelayWire()
+        let connection = makeConnection(mac: mac, gatewayNodeID: gateway.nodeID, wire: wire)
+        let manager = WANManager()
+        manager.trustedRelayStaticKeys = [gateway.staticKeyHex]
+        await manager.configureRelayResponder(connection)
+        let session = try await gateway.handshake(with: connection, macIdentity: mac, wire: wire)
+
+        // Replay of the gateway's own message 1 shape, and garbage.
+        let (replayed, _) = try NoiseHandshake.initiatorBegin(localStatic: gateway.identity.keyAgreementPrivateKey, remoteStaticPublic: mac.keyAgreementPublicKey)
+        await connection.receiveRelayedClusterMessage(Data([0x01]) + replayed)
+        await connection.receiveRelayedClusterMessage(Data([0x01, 0x02, 0x03]))
+        let after = await wire.count
+        XCTAssertEqual(after, 1, "no second handshake reply")
+
+        let stream = await connection.incomingMessages
+        let reader = Task { () -> ClusterMessage? in
+            for await message in stream { return message }
+            return nil
+        }
+        await connection.receiveRelayedClusterMessage(try session.encrypt(try JSONEncoder().encode(ClusterMessage.audioCancel(requestId: rid))))
+        guard case .audioCancel(let requestId)? = await reader.value else { return XCTFail("the session no longer decrypts") }
+        XCTAssertEqual(requestId, rid)
     }
 
     /// An initiator whose static key is neither configured nor registered for
