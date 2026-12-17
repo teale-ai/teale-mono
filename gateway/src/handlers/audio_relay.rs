@@ -107,6 +107,7 @@ fn configured_grant(raw: &[u8], state: &AppState) -> anyhow::Result<Arc<AudioGra
     let (revoke, lifetime) = watch::channel(());
     let grant = Arc::new(AudioGrant {
         verifier,
+        scope: "audio-transcription".into(),
         task: TASK.into(),
         model: "teale/audio-auto".into(),
         max_cost: 0,

@@ -82,6 +82,8 @@ pub(super) async fn check_ogg(mut data: &[u8]) -> Result<(), Failure> {
     let mut serial = None;
     let mut pending = false;
     let mut packets = 0usize;
+    let mut packet_size = 0usize;
+    let mut tags = Vec::new();
     let mut since_yield = 0;
     while !data.is_empty() {
         let header = data.get(..27).ok_or(Failure::Invalid)?;
@@ -108,7 +110,21 @@ pub(super) async fn check_ogg(mut data: &[u8]) -> Result<(), Failure> {
             return Err(Failure::Invalid);
         }
         if sequence == 1 && !payload.starts_with(b"OpusTags") { return Err(Failure::Invalid); }
-        packets += laces.iter().filter(|&&n| n < 255).count();
+        let mut pos = 0;
+        for &lace in laces {
+            let next = pos + usize::from(lace);
+            packet_size += usize::from(lace);
+            if packets == 1 {
+                if packet_size > 64 * 1024 { return Err(Failure::Invalid); }
+                tags.extend_from_slice(&payload[pos..next]);
+            }
+            if lace < 255 {
+                if packet_size == 0 || (packets == 1 && !valid_tags(&tags)) { return Err(Failure::Invalid); }
+                packets += 1;
+                packet_size = 0;
+            }
+            pos = next;
+        }
         pending = laces.last() == Some(&255);
         if flags & 4 != 0 {
             return if end == data.len() && !pending && packets > 2 { Ok(()) } else { Err(Failure::Invalid) };
@@ -119,6 +135,23 @@ pub(super) async fn check_ogg(mut data: &[u8]) -> Result<(), Failure> {
         if since_yield >= 65536 { tokio::task::yield_now().await; since_yield = 0; }
     }
     Err(Failure::Invalid)
+}
+
+fn valid_tags(packet: &[u8]) -> bool {
+    fn length(data: &mut &[u8]) -> Option<usize> {
+        let (value, rest) = data.split_at_checked(4)?;
+        *data = rest;
+        Some(u32::from_le_bytes(value.try_into().ok()?) as usize)
+    }
+    fn field(data: &mut &[u8]) -> Option<()> {
+        let size = length(data)?;
+        *data = data.get(size..)?;
+        Some(())
+    }
+    let Some(mut data) = packet.strip_prefix(b"OpusTags") else { return false; };
+    if field(&mut data).is_none() { return false; }
+    let Some(count) = length(&mut data) else { return false; };
+    count <= data.len() / 4 && (0..count).all(|_| field(&mut data).is_some())
 }
 
 struct DecoderChild {

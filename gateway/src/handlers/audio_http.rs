@@ -29,6 +29,7 @@ const MAX_NOTE_TIME: Duration = Duration::from_secs(1740);
 // after revocation so the same credential cannot fall through to legacy chat.
 pub(crate) struct AudioGrant {
     pub verifier: [u8; 32],
+    pub scope: String,
     pub task: String,
     pub model: String,
     pub max_cost: u64,
@@ -95,7 +96,8 @@ impl AudioGrant {
     }
 
     fn check(&self) -> Result<(), Failure> {
-        if self.task != TASK || self.model != MODEL || self.expires <= Instant::now()
+        if self.scope != "audio-transcription" || self.task != TASK || self.model != MODEL
+            || self.expires <= Instant::now()
             || !matches!(self.lifetime.has_changed(), Ok(false)) {
             return Err(Failure::Denied);
         }

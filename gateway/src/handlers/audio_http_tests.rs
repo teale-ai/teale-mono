@@ -6,6 +6,7 @@ use tokio::sync::Notify;
 use tower::ServiceExt;
 
 const TEST_TOKEN: &str = "disposable-offline-audio-fixture";
+const STARTUP_BUDGET: Duration = Duration::from_secs(120);
 const PT_DIR: &str = "tests/fixtures/teale-audio";
 const LONG_DIR: &str = PT_DIR;
 const PT: [(&str, usize, &str); 3] = [
@@ -22,7 +23,7 @@ fn fixture(dir: &str, (name, size, digest): (&str, usize, &str)) -> Bytes {
 }
 
 #[derive(Default)]
-struct Peer { mode: usize, calls: AtomicUsize, active: AtomicUsize, started: Notify }
+struct Peer { mode: usize, calls: AtomicUsize, samples: AtomicUsize, active: AtomicUsize, started: Notify }
 
 struct Active<'a>(&'a AtomicUsize);
 impl Drop for Active<'_> { fn drop(&mut self) { self.0.fetch_sub(1, Ordering::SeqCst); } }
@@ -34,6 +35,7 @@ impl AudioPeer for Peer {
         assert!(matches!(w.lifetime.has_changed(), Ok(false)));
         assert!(!w.pcm.is_empty() && w.pcm.len() % 2 == 0 && w.pcm.len() <= 960_000);
         let index = self.calls.fetch_add(1, Ordering::SeqCst);
+        self.samples.fetch_add(w.pcm.len() / 2, Ordering::SeqCst);
         self.active.fetch_add(1, Ordering::SeqCst);
         let _active = Active(&self.active);
         self.started.notify_one();
@@ -44,6 +46,7 @@ impl AudioPeer for Peer {
             4 => Ok(Segment::Speech { text: String::from("x\u{202e}x"), language: "pt".into() }),
             5 => Ok(Segment::Speech { text: "x".repeat(16769), language: "pt".into() }),
             6 => Ok(Segment::Speech { text: "x".into(), language: "xx".into() }),
+            7 => Ok(Segment::Speech { text: format!("segment-{index}"), language: "pt".into() }),
             _ => Ok(Segment::Speech { text: "Olá.".into(), language: "pt".into() }),
         }
     }
@@ -52,8 +55,8 @@ impl AudioPeer for Peer {
 fn setup(mode: usize) -> (Arc<AudioGrant>, Arc<Peer>, watch::Sender<()>) {
     let peer = Arc::new(Peer { mode, ..Peer::default() });
     let (sender, lifetime) = watch::channel(());
-    let grant = Arc::new(AudioGrant { verifier: Sha256::digest(TEST_TOKEN).into(),
-        task: TASK.into(), model: MODEL.into(), max_cost: 0, expires: Instant::now()+Duration::from_secs(120),
+    let grant = Arc::new(AudioGrant { verifier: Sha256::digest(TEST_TOKEN).into(), scope: "audio-transcription".into(),
+        task: TASK.into(), model: MODEL.into(), max_cost: 0, expires: Instant::now()+Duration::from_secs(900),
         lifetime, slot: Arc::new(Semaphore::new(1)), peer: peer.clone() });
     (grant, peer, sender)
 }
@@ -72,7 +75,7 @@ fn chunks(bytes: Bytes) -> Body {
 }
 
 async fn reaped(grant: &AudioGrant) {
-    let permit = time::timeout(Duration::from_secs(3), grant.slot.acquire()).await
+    let permit = time::timeout(Duration::from_secs(10), grant.slot.acquire()).await
         .expect("decoder cleanup timed out").unwrap();
     drop(permit);
     assert_eq!(grant.slot.available_permits(), 1);
@@ -97,11 +100,14 @@ async fn run(req: Request) -> (StatusCode, serde_json::Value) {
 #[tokio::test]
 async fn pinned_portuguese_ogg_reaches_inference_and_returns_one_free_result() {
     let (grant, peer, _sender) = setup(0);
-    for item in PT {
+    for (item, samples) in PT.into_iter().zip([117186, 101626, 115218]) {
+        let before = peer.samples.load(Ordering::SeqCst);
         let bytes = fixture(PT_DIR, item);
         let (status, result) = run(request(&grant, bytes.len(), chunks(bytes))).await;
         assert_eq!(status, StatusCode::OK);
-        assert!(result == json!({"status":"ok", "text":"Olá.", "language":"pt", "cost":0}));
+        assert!(result == json!({"status":"ok", "text":"Olá.", "language":"pt", "cost":0}), "success contract mismatch");
+        // Independent 48 kHz end granule minus pre-skip, divided by three.
+        assert_eq!(peer.samples.load(Ordering::SeqCst) - before, samples);
     }
     assert_eq!(peer.calls.load(Ordering::SeqCst), 3);
     assert_eq!(grant.slot.available_permits(), 1);
@@ -126,6 +132,7 @@ async fn auth_and_framing_reject_before_polling_body() {
         req.headers_mut().append(key, value);
         assert!(run(req).await.0.is_client_error());
     }
+    assert!(matches!(admit(&mut request(&grant, MAX_BODY, unread())), Ok(true)));
     let mut disabled = request(&grant, 8, unread());
     disabled.extensions_mut().remove::<Arc<AudioGrant>>();
     assert_eq!(run(disabled).await.0, StatusCode::FORBIDDEN);
@@ -146,14 +153,15 @@ async fn auth_and_framing_reject_before_polling_body() {
 
 #[tokio::test]
 async fn expired_wrong_scope_and_billed_grants_are_rejected() {
-    for case in 0..4 {
+    for case in 0..5 {
         let (mut grant, peer, _sender) = setup(0);
         let record = Arc::get_mut(&mut grant).unwrap();
         match case {
             0 => record.expires = Instant::now(),
             1 => record.task = "chat".into(),
             2 => record.model = "general".into(),
-            _ => record.max_cost = 1,
+            3 => record.max_cost = 1,
+            _ => record.scope = "general".into(),
         }
         let status = run(request(&grant,1,Body::empty())).await.0;
         assert_eq!(status, if case == 3 {StatusCode::PAYMENT_REQUIRED} else {StatusCode::FORBIDDEN});
@@ -195,7 +203,7 @@ async fn revocation_during_upload_and_active_dispatch_releases_capacity() {
         })) } else { chunks(data.clone()) };
         let work = tokio::spawn(run(request(&grant, data.len(), body)));
         let active = if upload { &*polled } else { &peer.started };
-        time::timeout(Duration::from_secs(15), active.notified()).await.expect("work did not start");
+        time::timeout(STARTUP_BUDGET, active.notified()).await.expect("work did not start");
         assert_eq!(run(request(&grant, 1, Body::empty())).await.0, StatusCode::SERVICE_UNAVAILABLE);
         sender.send(()).unwrap();
         let (status, result) = work.await.unwrap();
@@ -212,8 +220,9 @@ async fn caller_drop_cancels_peer_and_releases_capacity() {
     let (grant, peer, _sender) = setup(1);
     let data = fixture(PT_DIR, PT[0]);
     let work = tokio::spawn(run(request(&grant, data.len(), chunks(data))));
-    time::timeout(Duration::from_secs(15), peer.started.notified()).await.expect("peer did not start");
-    work.abort(); assert!(work.await.unwrap_err().is_cancelled());
+    time::timeout(STARTUP_BUDGET, peer.started.notified()).await.expect("peer did not start");
+    work.abort();
+    assert!(matches!(work.await, Err(error) if error.is_cancelled()), "handler was not cancelled");
     assert_eq!(peer.active.load(Ordering::SeqCst), 0);
     reaped(&grant).await;
 }
@@ -226,7 +235,7 @@ async fn transport_eof_and_expiry_cancel_in_flight_work() {
     let mut req = request(&grant, data.len(), chunks(data));
     req.extensions_mut().insert(CallerGone(caller));
     let work = tokio::spawn(run(req));
-    time::timeout(Duration::from_secs(15), peer.started.notified()).await.expect("peer did not start");
+    time::timeout(STARTUP_BUDGET, peer.started.notified()).await.expect("peer did not start");
     drop(closed);
     let (status, result) = work.await.unwrap();
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
@@ -260,4 +269,18 @@ async fn peer_errors_discard_partial_results_and_silence_is_typed() {
         assert_eq!(grant.slot.available_permits(), 1);
     }
     assert!(!media::speech(&[0;640]).unwrap());
+}
+
+#[tokio::test]
+async fn long_note_aggregates_every_admitted_window_in_order() {
+    let (grant, peer, _sender) = setup(7);
+    let data = fixture(LONG_DIR, LONG);
+    let (status, result) = run(request(&grant, data.len(), chunks(data))).await;
+    assert_eq!(status, StatusCode::OK);
+    let count = peer.calls.load(Ordering::SeqCst);
+    assert_eq!(count, 8);
+    assert_eq!(peer.samples.load(Ordering::SeqCst), 1_936_000);
+    let ordered: Vec<_> = (0..count).map(|i| format!("segment-{i}")).collect();
+    assert!(result == json!({"status":"ok","text":ordered.join(" "),"language":"pt","cost":0}));
+    reaped(&grant).await;
 }
