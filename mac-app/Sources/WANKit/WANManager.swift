@@ -272,15 +272,30 @@ public final class WANManager: @unchecked Sendable {
     /// Serves `audio.transcribe.v1` jobs (audioRequest/audioCancel). Set only
     /// while the Whisper model is loaded, through `setAudioReceiver(_:)`, which
     /// also advertises the capability. Audio never reaches the chat/LLM path.
-    public private(set) var audioReceiver: AudioTranscribeReceiver?
-    private var localAudioCapabilities: [AudioCapabilityAdvert]?
+    /// Guarded by `audioLock`: written from the loader task, read from the
+    /// connection listeners.
+    public var audioReceiver: AudioTranscribeReceiver? {
+        audioLock.lock(); defer { audioLock.unlock() }
+        return _audioReceiver
+    }
+    private let audioLock = NSLock()
+    private var _audioReceiver: AudioTranscribeReceiver?
+    private var _localAudioCapabilities: [AudioCapabilityAdvert]?
+    private var localAudioCapabilities: [AudioCapabilityAdvert]? {
+        audioLock.lock(); defer { audioLock.unlock() }
+        return _localAudioCapabilities
+    }
 
-    /// Hex X25519 static keys an operator trusts to open an encrypted relay
-    /// session (the gateway's Noise key), besides the `wgPublicKey` the relay
-    /// registry lists for the initiating node. Configuration, never code:
+    /// Hex X25519 static keys trusted to open an encrypted relay session and
+    /// send audio jobs: the gateway's Noise key. Configuration, never code:
     /// `TEALE_RELAY_TRUSTED_WG_KEYS` (comma-separated) or the user default
-    /// `teale.relay.trustedWGKeys`.
-    public var trustedRelayStaticKeys: Set<String> = WANManager.configuredTrustedRelayKeys()
+    /// `teale.relay.trustedWGKeys`. Empty = no encrypted relay sessions are
+    /// accepted, so no audio is served.
+    public var trustedRelayStaticKeys: Set<String> {
+        get { audioLock.lock(); defer { audioLock.unlock() }; return _trustedRelayStaticKeys }
+        set { audioLock.lock(); _trustedRelayStaticKeys = newValue; audioLock.unlock() }
+    }
+    private var _trustedRelayStaticKeys: Set<String> = WANManager.configuredTrustedRelayKeys()
 
     public static func configuredTrustedRelayKeys(
         _ env: [String: String] = ProcessInfo.processInfo.environment,
@@ -298,12 +313,14 @@ public final class WANManager: @unchecked Sendable {
 
     /// Install (model loaded and ready) or remove (nil: unloaded or failed)
     /// the audio receiver, and advertise `audio.transcribe.v1` exactly while a
-    /// receiver is installed: in the relay registration (`NodeCapabilities.
-    /// audioCapabilities`) and in every WAN heartbeat
-    /// (`HeartbeatPayload.audioCapabilities`).
+    /// receiver is installed: `audioHello` on each authenticated relay
+    /// session, and the `audioCapabilities` field of the relay registration
+    /// (`NodeCapabilities`) and of every WAN heartbeat (`HeartbeatPayload`).
     public func setAudioReceiver(_ receiver: AudioTranscribeReceiver?) async {
-        audioReceiver = receiver
-        localAudioCapabilities = receiver == nil ? nil : [AudioTranscribeV1.advert]
+        audioLock.lock()
+        _audioReceiver = receiver
+        _localAudioCapabilities = receiver == nil ? nil : [AudioTranscribeV1.advert]
+        audioLock.unlock()
         guard isEnabled else { return }
         do {
             try await discoveryService?.updateCapabilities(currentCapabilities())
@@ -311,49 +328,38 @@ public final class WANManager: @unchecked Sendable {
             // Keep operating; the next heartbeat still carries the advert.
         }
         // A model that loads after sessions are up announces itself on each
-        // encrypted session now.
+        // authenticated relay session now.
         if receiver != nil {
             for (_, peer) in connectedPeers.snapshot {
-                await sendAudioHelloIfServing(on: peer.connection)
+                guard case .relayed(let relayed) = peer.connection, await relayed.initiatorAuthenticated else { continue }
+                do {
+                    try await peer.connection.send(.audioHelloV1)
+                    wanLog("Audio: sent audioHello to \(peer.peerInfo.nodeID.prefix(16))...")
+                } catch {
+                    wanLog("Audio: audioHello to \(peer.peerInfo.nodeID.prefix(16))... failed (\(type(of: error)))")
+                }
             }
         }
     }
 
-    /// Send `audioHello` on an ENCRYPTED session while the Whisper model is
-    /// loaded. Never on a plaintext relay session.
-    func sendAudioHelloIfServing(on connection: WANTransportConnection) async {
-        guard audioReceiver != nil else { return }
-        if case .relayed(let relayed) = connection, await !relayed.isEncrypted { return }
-        do {
-            try await connection.send(.audioHelloV1)
-            wanLog("Audio: sent audioHello to \(connection.remoteNodeID.prefix(16))...")
-        } catch {
-            wanLog("Audio: audioHello to \(connection.remoteNodeID.prefix(16))... failed (\(type(of: error)))")
-        }
-    }
-
     /// The Mac authenticates the initiator of a relay Noise handshake: its
-    /// static key must be the `wgPublicKey` the relay registry lists for the
-    /// node it claims to be, or a key configured in `trustedRelayStaticKeys`.
-    func isTrustedRelayInitiator(nodeID: String, staticKeyHex: String) async -> Bool {
-        let key = staticKeyHex.lowercased()
-        if trustedRelayStaticKeys.contains(key) { return true }
-        let registered = await discoveryService?.peers.first(where: { $0.nodeID == nodeID })?.wgPublicKey
-            ?? lastKnownPeersByNodeID[nodeID]?.wgPublicKey
-        return registered?.lowercased() == key
+    /// static key must be one of `trustedRelayStaticKeys` (the gateway's).
+    func isTrustedRelayInitiator(nodeID: String, staticKeyHex: String) -> Bool {
+        trustedRelayStaticKeys.contains(staticKeyHex.lowercased())
     }
 
     /// Accept Noise handshakes the remote side starts on a relay session it
-    /// opened (the gateway initiates), and announce audio once encrypted.
+    /// opened (the gateway initiates). The first encrypted message is
+    /// `audioHello` while the Whisper model is loaded.
     func configureRelayResponder(_ connection: RelayPeerConnection) async {
         await connection.configureResponder(
             check: { [weak self] nodeID, remoteStatic in
                 guard let self else { return false }
                 let hex = remoteStatic.rawRepresentation.map { String(format: "%02x", $0) }.joined()
-                return await self.isTrustedRelayInitiator(nodeID: nodeID, staticKeyHex: hex)
+                return self.isTrustedRelayInitiator(nodeID: nodeID, staticKeyHex: hex)
             },
-            onEncrypted: { [weak self] in
-                await self?.sendAudioHelloIfServing(on: .relayed(connection))
+            firstEncryptedMessage: { [weak self] in
+                self?.audioReceiver != nil ? ClusterMessage.audioHelloV1 : nil
             }
         )
     }
@@ -361,12 +367,21 @@ public final class WANManager: @unchecked Sendable {
     /// What this node advertises for audio right now (nil when not serving).
     public var advertisedAudioCapabilities: [AudioCapabilityAdvert]? { localAudioCapabilities }
 
-    /// An audioRequest/audioCancel that arrived on `connection`: served only
-    /// on an encrypted session (RelayPeerConnection already refuses audio on
-    /// the plaintext path; this is the second lock), replies on the same one.
+    /// An audioRequest/audioCancel that arrived on `connection`. Served only
+    /// on a relay session whose Noise handshake the trusted gateway started
+    /// (RelayPeerConnection already refuses audio on the plaintext path);
+    /// anything else gets audioError `not_authorized`. Replies go back on the
+    /// same session.
     func handleAudioMessage(_ message: ClusterMessage, on connection: WANTransportConnection, fromPeer peerNodeID: String) async {
-        if case .relayed(let relayed) = connection, await !relayed.isEncrypted {
-            wanLog("Audio: dropped audio message on unencrypted relay session from \(peerNodeID.prefix(16))...")
+        var authorized = false
+        if case .relayed(let relayed) = connection {
+            authorized = await relayed.initiatorAuthenticated
+        }
+        guard authorized else {
+            wanLog("Audio: refused audio message from \(peerNodeID.prefix(16))... (not an authenticated gateway session)")
+            if case .audioRequest(let requestId, _, _, _) = message {
+                try? await connection.send(.audioError(requestId: requestId, code: AudioErrorCode.notAuthorized))
+            }
             return
         }
         await handleAudioMessage(message, fromPeer: peerNodeID, connection: Self.audioConnectionKey(connection)) { reply in

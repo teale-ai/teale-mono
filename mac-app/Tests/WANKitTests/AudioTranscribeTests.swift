@@ -271,6 +271,22 @@ final class AudioTranscribeTests: XCTestCase {
         XCTAssertNil(running)
     }
 
+    /// A runner that never returns: the job times out with audioError
+    /// `timeout` and the slot is free for the next request.
+    func testJobTimeoutFreesTheSlot() async {
+        let receiver = AudioTranscribeReceiver(transcriber: StubTranscriber(delayNanos: 30_000_000_000), log: { _ in }, jobTimeout: 0.2)
+        let replies = Replies()
+        await receiver.handle(.audioRequest(requestId: rid, model: model, language: "auto", pcm: pcm4), fromPeer: "gw") { await replies.append($0) }
+        let got = await waitFor(replies, count: 1, timeout: 3)
+        guard case .audioError(let requestId, let code)? = got.first else { return XCTFail("expected timeout, got \(got)") }
+        XCTAssertEqual(requestId, rid); XCTAssertEqual(code, "timeout")
+        let running = await receiver.runningRequestId
+        XCTAssertNil(running)
+        await receiver.handle(.audioRequest(requestId: rid2, model: model, language: "auto", pcm: pcm4), fromPeer: "gw") { _ in }
+        let next = await receiver.runningRequestId
+        XCTAssertEqual(next, rid2)
+    }
+
     func testLogsCarryNoAudioOrTranscript() async {
         let lines = LogLines()
         let secret = "frase secreta de teste"
@@ -529,8 +545,8 @@ final class RelayAudioSessionTests: XCTestCase {
         XCTAssertEqual(requestId, rid)
     }
 
-    /// An initiator whose static key is neither configured nor registered for
-    /// the node it claims: no reply, session closed, nothing encrypted.
+    /// An initiator whose static key is not a configured trusted key: no
+    /// reply, nothing encrypted, the session itself left as it was.
     func testUntrustedInitiatorIsRefused() async throws {
         let mac = WANNodeIdentity()
         let gateway = GatewayStandIn()
@@ -546,8 +562,80 @@ final class RelayAudioSessionTests: XCTestCase {
         XCTAssertTrue(sent.isEmpty, "no handshake reply to an untrusted initiator")
         let encrypted = await connection.isEncrypted
         XCTAssertFalse(encrypted)
+        let authenticated = await connection.initiatorAuthenticated
+        XCTAssertFalse(authenticated)
         let closed = await wire.closed
-        XCTAssertTrue(closed)
+        XCTAssertFalse(closed, "the session is not torn down")
+    }
+
+    /// Audio on a session the trusted gateway did not authenticate (here a
+    /// plaintext relay session reaching the manager) never reaches the
+    /// receiver.
+    func testAudioOnUnauthenticatedSessionNeverRuns() async throws {
+        let wire = RelayWire()
+        let connection = makeConnection(mac: WANNodeIdentity(), gatewayNodeID: "some-peer", wire: wire)
+        let manager = WANManager()
+        let receiver = AudioTranscribeReceiver(transcriber: StubTranscriber(delayNanos: 1_000_000_000), log: { _ in })
+        await manager.setAudioReceiver(receiver)
+        await manager.handleAudioMessage(.audioRequest(requestId: rid, model: model, language: "auto", pcm: pcm4), on: .relayed(connection), fromPeer: "some-peer")
+        let running = await receiver.runningRequestId
+        XCTAssertNil(running)
+        let sent = await wire.sent
+        XCTAssertTrue(sent.isEmpty, "nothing audio goes out on a plaintext session")
+    }
+
+    /// A send issued while the responder handshake is in flight waits for
+    /// it: it leaves encrypted, after message 2 and after audioHello.
+    func testSendsWaitForTheResponderHandshake() async throws {
+        let mac = WANNodeIdentity()
+        let gateway = GatewayStandIn()
+        let wire = RelayWire()
+        let connection = RelayPeerConnection(
+            sessionID: UUID().uuidString, remoteNodeID: gateway.nodeID, localIdentity: mac,
+            send: { data in
+                if data.first == 0x02 { try? await Task.sleep(nanoseconds: 300_000_000) }
+                await wire.send(data)
+            }, close: { _ in await wire.close() })
+        let manager = WANManager()
+        manager.trustedRelayStaticKeys = [gateway.staticKeyHex]
+        await manager.setAudioReceiver(AudioTranscribeReceiver(transcriber: StubTranscriber(), log: { _ in }))
+        await manager.configureRelayResponder(connection)
+
+        let (msg1, state) = try NoiseHandshake.initiatorBegin(localStatic: gateway.identity.keyAgreementPrivateKey, remoteStaticPublic: mac.keyAgreementPublicKey)
+        let handshake = Task { await connection.receiveRelayedClusterMessage(Data([0x01]) + msg1) }
+        try await Task.sleep(nanoseconds: 100_000_000)
+        try await connection.send(.heartbeatAck(HeartbeatPayload(deviceID: UUID())))
+        await handshake.value
+
+        let sent = await waitForSent(wire, count: 3)
+        XCTAssertEqual(sent.count, 3)
+        guard sent.count == 3 else { return }
+        XCTAssertEqual(sent[0].first, 0x02)
+        let session = NoiseSession(keys: try NoiseHandshake.initiatorFinish(state: state, message2: Data(sent[0].dropFirst())))
+        guard case .audioHello = try ClusterMessage.decodeWire(try session.decrypt(sent[1])) else { return XCTFail("audioHello must be first") }
+        guard case .heartbeatAck = try ClusterMessage.decodeWire(try session.decrypt(sent[2])) else { return XCTFail("the waiting send must leave encrypted") }
+    }
+
+    /// A cancelled session does not stay alive through its responder hooks.
+    func testClosedSessionIsReleased() async throws {
+        let mac = WANNodeIdentity()
+        let gateway = GatewayStandIn()
+        let wire = RelayWire()
+        let manager = WANManager()
+        manager.trustedRelayStaticKeys = [gateway.staticKeyHex]
+        await manager.setAudioReceiver(AudioTranscribeReceiver(transcriber: StubTranscriber(), log: { _ in }))
+        weak var weakConnection: RelayPeerConnection?
+        do {
+            let connection = makeConnection(mac: mac, gatewayNodeID: gateway.nodeID, wire: wire)
+            weakConnection = connection
+            await manager.configureRelayResponder(connection)
+            _ = try await gateway.handshake(with: connection, macIdentity: mac, wire: wire)
+            await connection.cancel()
+        }
+        for _ in 0..<50 where weakConnection != nil {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertNil(weakConnection)
     }
 
     /// FIX (a): audio on the legacy unencrypted path is refused, never

@@ -50,6 +50,9 @@ public actor AudioTranscribeReceiver {
         let connection: String
         let byteCount: Int
         let task: Task<Void, Never>
+        let reply: Reply
+        /// Frees the slot if the runner never returns.
+        var watchdog: Task<Void, Never>?
         /// Set when the job was stopped by audioCancel or a disconnect; its
         /// completion then sends nothing (the cancel already replied).
         var stopped: Bool = false
@@ -57,11 +60,16 @@ public actor AudioTranscribeReceiver {
 
     private let transcriber: any AudioTranscriber
     private let log: Log
+    private let jobTimeoutNanos: UInt64
     private var job: Job?
 
-    public init(transcriber: any AudioTranscriber, log: Log? = nil) {
+    /// - Parameter jobTimeout: a job still running after this long is
+    ///   cancelled, answered with audioError `timeout`, and its slot freed
+    ///   (a 30 s segment takes ~6 s on an M3 Ultra).
+    public init(transcriber: any AudioTranscriber, log: Log? = nil, jobTimeout: TimeInterval = 120) {
         self.transcriber = transcriber
         self.log = log ?? { line in FileHandle.standardError.write(Data("[Audio] \(line)\n".utf8)) }
+        self.jobTimeoutNanos = UInt64(max(jobTimeout, 0.001) * 1_000_000_000)
     }
 
     /// The request id of the running job, if any.
@@ -155,12 +163,32 @@ public actor AudioTranscribeReceiver {
             }
             await self?.finishJob(requestId: requestId, started: started, outcome: outcome, reply: reply)
         }
-        job = Job(requestId: requestId, peer: peer, connection: connection, byteCount: byteCount, task: task)
+        job = Job(requestId: requestId, peer: peer, connection: connection, byteCount: byteCount, task: task, reply: reply)
+        let timeoutNanos = jobTimeoutNanos
+        job?.watchdog = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: timeoutNanos)
+            guard !Task.isCancelled else { return }
+            await self?.timeOut(requestId: requestId, task: task)
+        }
+    }
+
+    /// The runner did not return in time: cancel it, answer `timeout`, and
+    /// free the slot now (a runner that ignores cancellation finishes in the
+    /// background; its late result is dropped).
+    private func timeOut(requestId: String, task: Task<Void, Never>) async {
+        guard let current = job, current.requestId == requestId, current.task == task else { return }
+        job = nil
+        task.cancel()
+        log("requestId=\(requestId) bytes=\(current.byteCount) code=timeout")
+        if !current.stopped {
+            await current.reply(.audioError(requestId: requestId, code: AudioErrorCode.timeout))
+        }
     }
 
     private func finishJob(requestId: String, started: Date, outcome: Result<AudioTranscription, Error>, reply: Reply) async {
         guard let current = job, current.requestId == requestId else { return }
         job = nil
+        current.watchdog?.cancel()
         let ms = Int(Date().timeIntervalSince(started) * 1000)
         if current.stopped {
             // audioCancel already replied; a disconnect has no one to reply to.

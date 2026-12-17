@@ -85,15 +85,23 @@ public actor RelayPeerConnection {
     /// Noise session for E2E encryption over the relay (nil = plaintext fallback for legacy peers)
     private var noiseSession: NoiseSession?
 
-    /// Responder side: the check run on an initiator's static key, the hook
-    /// run once the encrypted session is up, and a handshake initiation that
-    /// arrived before `configureResponder` was called.
+    /// Responder side: the check run on an initiator's static key, the
+    /// message sent first once the encrypted session is up, and a handshake
+    /// initiation that arrived before `configureResponder` was called.
     private var initiatorCheck: InitiatorCheck?
-    private var onEncrypted: (@Sendable () async -> Void)?
+    private var firstEncryptedMessage: (@Sendable () async -> ClusterMessage?)?
     private var pendingInitiation: Data?
+    /// While a responder handshake runs, `send` waits (so nothing leaves in
+    /// plaintext after message 2, and the first encrypted message is the one
+    /// the handshake sends) and a second initiation is dropped.
+    private var responderHandshakeInFlight = false
+    private var handshakeWaiters: [CheckedContinuation<Void, Never>] = []
 
     /// True once a Noise handshake has completed on this session.
     public var isEncrypted: Bool { noiseSession != nil }
+    /// True when the remote side started this session's Noise handshake and
+    /// its static key passed the responder check (the gateway, authenticated).
+    public private(set) var initiatorAuthenticated = false
     /// Hex of the remote static key a responder handshake authenticated.
     public private(set) var remoteStaticKeyHex: String?
 
@@ -158,11 +166,16 @@ public actor RelayPeerConnection {
 
     /// Accept Noise handshakes the remote side initiates on this session
     /// (the gateway initiates; this node is the responder). `check` runs on
-    /// the initiator's revealed static key BEFORE the reply; `onEncrypted`
-    /// runs once the encrypted session is up (it sends `audioHello`).
-    public func configureResponder(check: @escaping InitiatorCheck, onEncrypted: @escaping @Sendable () async -> Void) async {
+    /// the initiator's revealed static key BEFORE the reply;
+    /// `firstEncryptedMessage` is sent as the first encrypted message (the
+    /// `audioHello` while the Whisper model is loaded; nil sends nothing).
+    public func configureResponder(
+        check: @escaping InitiatorCheck,
+        firstEncryptedMessage: @escaping @Sendable () async -> ClusterMessage?
+    ) async {
+        guard !isClosed else { return }
         initiatorCheck = check
-        self.onEncrypted = onEncrypted
+        self.firstEncryptedMessage = firstEncryptedMessage
         if let initiation = pendingInitiation {
             pendingInitiation = nil
             await respondToInitiation(initiation)
@@ -170,34 +183,65 @@ public actor RelayPeerConnection {
     }
 
     /// Responder half of Noise_IK on this relay session: complete the
-    /// handshake, authenticate the initiator, reply with message 2, then
-    /// switch the session to encrypted.
+    /// handshake, authenticate the initiator, reply with message 2, switch
+    /// the session to encrypted, send the first encrypted message.
     private func respondToInitiation(_ packet: Data) async {
         guard let identity = localIdentity, let check = initiatorCheck else {
             // Not configured yet: keep the newest initiation until it is.
             pendingInitiation = packet
             return
         }
+        guard !responderHandshakeInFlight else {
+            Self.log("relay handshake initiation from \(remoteNodeID.prefix(16))... while one is in progress - dropping")
+            return
+        }
+        responderHandshakeInFlight = true
+        defer { finishResponderHandshake() }
         do {
             let (msg2, keys, remoteStatic) = try NoiseHandshake.responderComplete(
                 localStatic: identity.keyAgreementPrivateKey,
                 message1: Data(packet.dropFirst())
             )
             guard await check(remoteNodeID, remoteStatic) else {
-                Self.log("relay handshake from \(remoteNodeID.prefix(16))... refused: initiator key not trusted for this node; closing session \(sessionID.prefix(8))")
-                await cancel()
+                // No reply: the session stays as it was (unencrypted, no audio).
+                Self.log("relay handshake from \(remoteNodeID.prefix(16))... refused: initiator key not trusted; no reply on session \(sessionID.prefix(8))")
                 return
             }
+            guard !isClosed else { return }
             var reply = Data([0x02])
             reply.append(msg2)
             try await rawSend(reply)
-            noiseSession = NoiseSession(keys: keys)
+            let session = NoiseSession(keys: keys)
+            noiseSession = session
+            initiatorAuthenticated = true
             remoteStaticKeyHex = remoteStatic.rawRepresentation.map { String(format: "%02x", $0) }.joined()
             Self.log("relay session \(sessionID.prefix(8)) with \(remoteNodeID.prefix(16))... encrypted (Noise_IK responder)")
-            await onEncrypted?()
+            if let first = await firstEncryptedMessage?() {
+                do {
+                    try await rawSend(try session.encrypt(try JSONEncoder().encode(first)))
+                    Self.log("sent \(Self.caseName(first)) on session \(sessionID.prefix(8))")
+                } catch {
+                    Self.log("sending \(Self.caseName(first)) on session \(sessionID.prefix(8)) failed (\(Self.errorKind(error)))")
+                }
+            }
         } catch {
             Self.log("relay handshake from \(remoteNodeID.prefix(16))... failed (\(Self.errorKind(error))); session \(sessionID.prefix(8)) stays as it was")
         }
+    }
+
+    private func finishResponderHandshake() {
+        responderHandshakeInFlight = false
+        let waiters = handshakeWaiters
+        handshakeWaiters.removeAll()
+        for waiter in waiters { waiter.resume() }
+    }
+
+    /// Drop the responder hooks (they may hold references back to the owner).
+    private func clearResponderHooks() {
+        initiatorCheck = nil
+        firstEncryptedMessage = nil
+        pendingInitiation = nil
+        finishResponderHandshake()
     }
 
     private var handshakeResponseContinuation: CheckedContinuation<Data, Error>?
@@ -233,6 +277,13 @@ public actor RelayPeerConnection {
         guard !isClosed else {
             throw WANError.peerDisconnected
         }
+        // A responder handshake in progress decides plaintext vs encrypted.
+        while responderHandshakeInFlight {
+            await withCheckedContinuation { handshakeWaiters.append($0) }
+        }
+        guard !isClosed else {
+            throw WANError.peerDisconnected
+        }
 
         let jsonData = try JSONEncoder().encode(message)
 
@@ -253,6 +304,7 @@ public actor RelayPeerConnection {
     public func cancel() async {
         guard !isClosed else { return }
         isClosed = true
+        clearResponderHooks()
         for continuation in subscribers.values {
             continuation.finish()
         }
@@ -328,6 +380,7 @@ public actor RelayPeerConnection {
     func finishLocally() {
         guard !isClosed else { return }
         isClosed = true
+        clearResponderHooks()
         for continuation in subscribers.values {
             continuation.finish()
         }

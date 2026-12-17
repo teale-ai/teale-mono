@@ -2109,12 +2109,18 @@ public final class AppState {
         isUpdatingWANToggle = false
     }
 
+    @ObservationIgnored private var audioTranscribeStarted = false
+
     /// Load the Whisper runner when `TEALE_AUDIO_TRANSCRIBE=1` (or the user
     /// default `teale.audioTranscribe.enabled`) is set. The WAN route serves
     /// and advertises `audio.transcribe.v1` only after the model has loaded;
     /// until then an audioRequest gets audioError `model_unavailable`.
     private func startAudioTranscribeIfConfigured() {
+        // initializeAsync runs more than once (app start and each window
+        // open); load the model once.
+        guard !audioTranscribeStarted else { return }
         guard let config = WhisperKitTranscriber.Configuration.fromEnvironment() else { return }
+        audioTranscribeStarted = true
         let wan = wanManager
         Task.detached(priority: .utility) {
             let runner = WhisperKitTranscriber(configuration: config)

@@ -139,6 +139,11 @@ public enum AudioErrorCode {
     public static let cancelled = "cancelled"
     /// The request arrived on an unencrypted (legacy plaintext) relay session.
     public static let encryptionRequired = "encryption_required"
+    /// The request arrived on a session the trusted gateway did not open
+    /// and authenticate (a direct link, or another peer).
+    public static let notAuthorized = "not_authorized"
+    /// The job ran past the receiver's time limit; the slot was freed.
+    public static let timeout = "timeout"
     /// The runner failed.
     public static let `internal` = "internal"
 }
