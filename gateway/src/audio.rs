@@ -40,7 +40,9 @@ impl<'a> AuthorizedWindow<'a> {
         pcm: &'a [u8],
         lifetime: watch::Receiver<()>,
     ) -> Result<Self, Failure> {
-        if verified_task != TASK || verified_model != "teale/audio-auto" || max_cost != 0
+        if verified_task != TASK
+            || verified_model != "teale/audio-auto"
+            || max_cost != 0
             || !matches!(lifetime.has_changed(), Ok(false))
         {
             return Err(Failure::Unavailable);
@@ -81,7 +83,12 @@ impl Inbox {
 
 impl RelayHandle {
     pub(crate) fn fail_audio(&self, peer: Option<&str>) {
-        if let Some(slot) = self.audio.lock().as_mut().filter(|s| peer.is_none_or(|p| p == s.peer)) {
+        if let Some(slot) = self
+            .audio
+            .lock()
+            .as_mut()
+            .filter(|s| peer.is_none_or(|p| p == s.peer))
+        {
             slot.fail();
         }
     }
@@ -115,8 +122,12 @@ impl RelayHandle {
             return true;
         }
         let cap = audio::MAX_REPLY + NOISE_OVERHEAD;
-        let valid = slot.peer == data.from_node_id && self.node_id() == data.to_node_id
-            && data.data.as_str().filter(|s| s.len() <= cap.div_ceil(3) * 4)
+        let valid = slot.peer == data.from_node_id
+            && self.node_id() == data.to_node_id
+            && data
+                .data
+                .as_str()
+                .filter(|s| s.len() <= cap.div_ceil(3) * 4)
                 .and_then(|s| STANDARD.decode(s).ok())
                 .is_some_and(|p| p.len() <= cap && slot.packets.try_send(p).is_ok());
         if !valid {
@@ -137,28 +148,45 @@ struct Session<'a> {
 
 impl Session<'_> {
     fn send(&self, bytes: &[u8]) -> Result<(), Failure> {
-        self.relay.send_bytes(self.peer, &self.id, bytes).map_err(|_| Failure::Unavailable)
+        self.relay
+            .send_bytes(self.peer, &self.id, bytes)
+            .map_err(|_| Failure::Unavailable)
     }
     fn seal(&mut self, frame: Frame) -> Result<Vec<u8>, Failure> {
         let json = frame.encode().map_err(|_| Failure::Invalid)?;
-        Ok(self.cipher.as_mut().ok_or(Failure::Unavailable)?.encrypt(&json))
+        Ok(self
+            .cipher
+            .as_mut()
+            .ok_or(Failure::Unavailable)?
+            .encrypt(&json))
     }
     /// `packet` decrypted; it must carry `counter`.
     fn unseal(&mut self, packet: &[u8], limit: usize, counter: u64) -> Result<Vec<u8>, Failure> {
         if packet.len() > limit + NOISE_OVERHEAD || !packet.starts_with(&counter.to_le_bytes()) {
             return Err(Failure::Invalid);
         }
-        self.cipher.as_mut().ok_or(Failure::Unavailable)?
-            .decrypt(packet).map_err(|_| Failure::Invalid)
+        self.cipher
+            .as_mut()
+            .ok_or(Failure::Unavailable)?
+            .decrypt(packet)
+            .map_err(|_| Failure::Invalid)
     }
     /// The next packet, which must carry `counter`, decrypted.
-    async fn open(&mut self, packets: &mut mpsc::Receiver<Vec<u8>>, limit: usize, counter: u64)
-        -> Result<Vec<u8>, Failure> {
+    async fn open(
+        &mut self,
+        packets: &mut mpsc::Receiver<Vec<u8>>,
+        limit: usize,
+        counter: u64,
+    ) -> Result<Vec<u8>, Failure> {
         let packet = packets.recv().await.ok_or(Failure::Unavailable)?;
         self.unseal(&packet, limit, counter)
     }
-    async fn read(&mut self, packets: &mut mpsc::Receiver<Vec<u8>>, limit: usize, counter: u64)
-        -> Result<Frame, Failure> {
+    async fn read(
+        &mut self,
+        packets: &mut mpsc::Receiver<Vec<u8>>,
+        limit: usize,
+        counter: u64,
+    ) -> Result<Frame, Failure> {
         let plain = self.open(packets, limit, counter).await?;
         Frame::decode(&plain, limit).map_err(|_| Failure::Invalid)
     }
@@ -186,17 +214,29 @@ impl<'a> AudioDispatcher<'a> {
         pinned_wg_key: PublicKey,
         local_wg_key: &'a StaticSecret,
     ) -> Result<Self, Failure> {
-        if peer.is_empty() || !local_wg_key.diffie_hellman(&pinned_wg_key).was_contributory() {
+        if peer.is_empty()
+            || !local_wg_key
+                .diffie_hellman(&pinned_wg_key)
+                .was_contributory()
+        {
             return Err(Failure::Invalid);
         }
-        Ok(Self { registry, scheduler, relay, peer, pin: pinned_wg_key, identity: local_wg_key })
+        Ok(Self {
+            registry,
+            scheduler,
+            relay,
+            peer,
+            pin: pinned_wg_key,
+            identity: local_wg_key,
+        })
     }
 
     /// The pinned peer advertises the audio capability (`audioCapabilities`
     /// on its latest registration or heartbeat, never `loadedModels`), is
     /// healthy, and has load room. `reserved`: this job holds one slot.
     fn available(&self, reserved: bool) -> bool {
-        self.registry.audio_transcribe_supply(self.peer)
+        self.registry
+            .audio_transcribe_supply(self.peer)
             .is_some_and(|d| self.scheduler.permits_audio(&d, self.registry, reserved))
     }
 
@@ -217,10 +257,21 @@ impl<'a> AudioDispatcher<'a> {
             if slot.is_some() || !self.registry.admit(self.peer, false, None) {
                 return Err(Failure::Unavailable);
             }
-            *slot = Some(Inbox { id: id.clone(), peer: self.peer.into(), packets: tx, failure: Some(failure) });
+            *slot = Some(Inbox {
+                id: id.clone(),
+                peer: self.peer.into(),
+                packets: tx,
+                failure: Some(failure),
+            });
         }
-        let mut session = Session { relay: self.relay, registry: self.registry, peer: self.peer,
-            id, cipher: None, outstanding: None };
+        let mut session = Session {
+            relay: self.relay,
+            registry: self.registry,
+            peer: self.peer,
+            id,
+            cipher: None,
+            outstanding: None,
+        };
         let mut lifetime = window.lifetime.clone();
         tokio::select! {
             biased;
@@ -231,7 +282,11 @@ impl<'a> AudioDispatcher<'a> {
         }
     }
 
-    fn live(&self, window: &AuthorizedWindow<'_>, deadline: tokio::time::Instant) -> Result<(), Failure> {
+    fn live(
+        &self,
+        window: &AuthorizedWindow<'_>,
+        deadline: tokio::time::Instant,
+    ) -> Result<(), Failure> {
         if !matches!(window.lifetime.has_changed(), Ok(false)) {
             return Err(Failure::Cancelled);
         }
@@ -266,7 +321,10 @@ impl<'a> AudioDispatcher<'a> {
         match &frame {
             Frame::AudioHello { .. } => Ok(None),
             Frame::AudioResult { request_id, .. } | Frame::AudioError { request_id, .. }
-                if request_id == id => Ok(Some(frame)),
+                if request_id == id =>
+            {
+                Ok(Some(frame))
+            }
             _ => Err(Failure::Invalid),
         }
     }
@@ -278,10 +336,19 @@ impl<'a> AudioDispatcher<'a> {
         window: &AuthorizedWindow<'_>,
         deadline: tokio::time::Instant,
     ) -> Result<Transcript, Failure> {
-        self.relay.begin_open(self.peer, &session.id).map_err(|_| Failure::Unavailable)?
-            .await.map_err(|_| Failure::Unavailable)?.map_err(|_| Failure::Unavailable)?;
+        self.relay
+            .begin_open(self.peer, &session.id)
+            .map_err(|_| Failure::Unavailable)?
+            .await
+            .map_err(|_| Failure::Unavailable)?
+            .map_err(|_| Failure::Unavailable)?;
         let ephemeral = StaticSecret::from(rand::random::<[u8; 32]>());
-        let (msg1, state) = noise::initiator_begin(self.identity, &self.pin, ephemeral, &noise::timestamp_payload());
+        let (msg1, state) = noise::initiator_begin(
+            self.identity,
+            &self.pin,
+            ephemeral,
+            &noise::timestamp_payload(),
+        );
         let mut handshake = vec![0x01];
         handshake.extend_from_slice(&msg1);
         session.send(&handshake)?;
@@ -291,7 +358,10 @@ impl<'a> AudioDispatcher<'a> {
         }
         let keys = noise::initiator_finish(state, &reply[1..]).map_err(|_| Failure::Invalid)?;
         session.cipher = Some(noise::NoiseSession::new(keys));
-        if !matches!(session.read(packets, audio::MAX_HELLO, 0).await?, Frame::AudioHello { .. }) {
+        if !matches!(
+            session.read(packets, audio::MAX_HELLO, 0).await?,
+            Frame::AudioHello { .. }
+        ) {
             return Err(Failure::Invalid);
         }
         let id = Uuid::new_v4();
@@ -299,7 +369,10 @@ impl<'a> AudioDispatcher<'a> {
         let bytes = session.seal(request)?;
         {
             let slot = self.relay.audio.lock();
-            if !slot.as_ref().is_some_and(|s| s.id == session.id && s.failure.is_some()) {
+            if !slot
+                .as_ref()
+                .is_some_and(|s| s.id == session.id && s.failure.is_some())
+            {
                 return Err(Failure::Unavailable);
             }
             self.live(window, deadline)?;
@@ -321,7 +394,10 @@ impl<'a> AudioDispatcher<'a> {
             }
         };
         let slot = self.relay.audio.lock();
-        if !slot.as_ref().is_some_and(|s| s.id == session.id && s.failure.is_some()) {
+        if !slot
+            .as_ref()
+            .is_some_and(|s| s.id == session.id && s.failure.is_some())
+        {
             return Err(Failure::Unavailable);
         }
         self.live(window, deadline)?;
@@ -335,10 +411,18 @@ impl<'a> AudioDispatcher<'a> {
             }
         }
         let result = match response {
-            Frame::AudioResult { request_id, text, language } if request_id == id => Ok(Transcript { text, language }),
+            Frame::AudioResult {
+                request_id,
+                text,
+                language,
+            } if request_id == id => Ok(Transcript { text, language }),
             Frame::AudioError { request_id, code } if request_id == id => {
                 // The code is one fixed word; no audio or transcript is logged.
-                tracing::warn!(node = self.peer, code = code.as_str(), "audio job refused by supplier");
+                tracing::warn!(
+                    node = self.peer,
+                    code = code.as_str(),
+                    "audio job refused by supplier"
+                );
                 Err(code.failure())
             }
             _ => return Err(Failure::Invalid),

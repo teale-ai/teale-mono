@@ -1,7 +1,16 @@
 use super::*;
-use axum::{body::{to_bytes, Body, Bytes}, http::HeaderValue, middleware, routing::post, Router};
+use axum::{
+    body::{to_bytes, Body, Bytes},
+    http::HeaderValue,
+    middleware,
+    routing::post,
+    Router,
+};
 use futures_util::{future, stream};
-use std::{io, sync::atomic::{AtomicUsize, Ordering}};
+use std::{
+    io,
+    sync::atomic::{AtomicUsize, Ordering},
+};
 use tokio::sync::Notify;
 use tower::ServiceExt;
 
@@ -10,23 +19,53 @@ const STARTUP_BUDGET: Duration = Duration::from_secs(120);
 const PT_DIR: &str = "tests/fixtures/teale-audio";
 const LONG_DIR: &str = PT_DIR;
 const PT: [(&str, usize, &str); 3] = [
-    ("pt-br-1.ogg", 20800, "ff263ebe4a872115042a822d68fdb52ef533848bba9fb911e98c7758b431fb4d"),
-    ("pt-br-2.ogg", 17886, "188646fe5110db8c57d7230d7a6f9364c67e529b1ed317c3298c1d7a4309cf07"),
-    ("pt-br-3.ogg", 20369, "8116f41b36f1e1ce237163f1e60cbc960823c7689de38cbf20bd781dd32285fa"),
+    (
+        "pt-br-1.ogg",
+        20800,
+        "ff263ebe4a872115042a822d68fdb52ef533848bba9fb911e98c7758b431fb4d",
+    ),
+    (
+        "pt-br-2.ogg",
+        17886,
+        "188646fe5110db8c57d7230d7a6f9364c67e529b1ed317c3298c1d7a4309cf07",
+    ),
+    (
+        "pt-br-3.ogg",
+        20369,
+        "8116f41b36f1e1ce237163f1e60cbc960823c7689de38cbf20bd781dd32285fa",
+    ),
 ];
-const LONG: (&str, usize, &str) = ("synthetic-121.ogg", 251953, "d39f0eeadc702e3c929a8fd15004617243c84d297a6bfa76ff85378d86d3f8c4");
+const LONG: (&str, usize, &str) = (
+    "synthetic-121.ogg",
+    251953,
+    "d39f0eeadc702e3c929a8fd15004617243c84d297a6bfa76ff85378d86d3f8c4",
+);
 
 fn fixture(dir: &str, (name, size, digest): (&str, usize, &str)) -> Bytes {
-    let data = std::fs::read(std::path::Path::new(dir).join(name)).expect("missing synthetic fixture");
-    assert!(data.len() == size && format!("{:x}", Sha256::digest(&data)) == digest, "fixture pin mismatch");
+    let data =
+        std::fs::read(std::path::Path::new(dir).join(name)).expect("missing synthetic fixture");
+    assert!(
+        data.len() == size && format!("{:x}", Sha256::digest(&data)) == digest,
+        "fixture pin mismatch"
+    );
     data.into()
 }
 
 #[derive(Default)]
-struct Peer { mode: usize, calls: AtomicUsize, samples: AtomicUsize, active: AtomicUsize, started: Notify }
+struct Peer {
+    mode: usize,
+    calls: AtomicUsize,
+    samples: AtomicUsize,
+    active: AtomicUsize,
+    started: Notify,
+}
 
 struct Active<'a>(&'a AtomicUsize);
-impl Drop for Active<'_> { fn drop(&mut self) { self.0.fetch_sub(1, Ordering::SeqCst); } }
+impl Drop for Active<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
 
 #[async_trait]
 impl AudioPeer for Peer {
@@ -43,40 +82,78 @@ impl AudioPeer for Peer {
             1 => future::pending().await,
             2 if index > 0 => Err(Failure::Unavailable),
             3 => Ok(Segment::NoSpeech),
-            4 => Ok(Segment::Speech { text: String::from("x\u{202e}x"), language: "pt".into() }),
-            5 => Ok(Segment::Speech { text: "x".repeat(16769), language: "pt".into() }),
-            6 => Ok(Segment::Speech { text: "x".into(), language: "xx".into() }),
-            7 => Ok(Segment::Speech { text: format!("segment-{index}"), language: "pt".into() }),
-            _ => Ok(Segment::Speech { text: "Olá.".into(), language: "pt".into() }),
+            4 => Ok(Segment::Speech {
+                text: String::from("x\u{202e}x"),
+                language: "pt".into(),
+            }),
+            5 => Ok(Segment::Speech {
+                text: "x".repeat(16769),
+                language: "pt".into(),
+            }),
+            6 => Ok(Segment::Speech {
+                text: "x".into(),
+                language: "xx".into(),
+            }),
+            7 => Ok(Segment::Speech {
+                text: format!("segment-{index}"),
+                language: "pt".into(),
+            }),
+            _ => Ok(Segment::Speech {
+                text: "Olá.".into(),
+                language: "pt".into(),
+            }),
         }
     }
 }
 
 fn setup(mode: usize) -> (Arc<AudioGrant>, Arc<Peer>, watch::Sender<()>) {
-    let peer = Arc::new(Peer { mode, ..Peer::default() });
+    let peer = Arc::new(Peer {
+        mode,
+        ..Peer::default()
+    });
     let (sender, lifetime) = watch::channel(());
-    let grant = Arc::new(AudioGrant { verifier: Sha256::digest(TEST_TOKEN).into(), scope: "audio-transcription".into(),
-        task: TASK.into(), model: MODEL.into(), max_cost: 0, expires: Instant::now()+Duration::from_secs(900),
-        lifetime, slot: Arc::new(Semaphore::new(1)), peer: peer.clone() });
+    let grant = Arc::new(AudioGrant {
+        verifier: Sha256::digest(TEST_TOKEN).into(),
+        scope: "audio-transcription".into(),
+        task: TASK.into(),
+        model: MODEL.into(),
+        max_cost: 0,
+        expires: Instant::now() + Duration::from_secs(900),
+        lifetime,
+        slot: Arc::new(Semaphore::new(1)),
+        peer: peer.clone(),
+    });
     (grant, peer, sender)
 }
 
 fn request(grant: &Arc<AudioGrant>, length: usize, body: Body) -> Request {
-    Request::builder().uri(INFERENCE).method("POST").header("authorization", format!("Bearer {TEST_TOKEN}"))
-        .header("teale-task", TASK).header("teale-model", MODEL).header("teale-max-cost", "0")
-        .header("content-type", "audio/ogg").header("content-length", length)
-        .extension(grant.clone()).body(body).unwrap()
+    Request::builder()
+        .uri(INFERENCE)
+        .method("POST")
+        .header("authorization", format!("Bearer {TEST_TOKEN}"))
+        .header("teale-task", TASK)
+        .header("teale-model", MODEL)
+        .header("teale-max-cost", "0")
+        .header("content-type", "audio/ogg")
+        .header("content-length", length)
+        .extension(grant.clone())
+        .body(body)
+        .unwrap()
 }
 
 fn chunks(bytes: Bytes) -> Body {
-    let pieces: Vec<_> = (0..bytes.len()).step_by(251).map(|i|
-        Ok::<_, io::Error>(bytes.slice(i..(i+251).min(bytes.len())))).collect();
+    let pieces: Vec<_> = (0..bytes.len())
+        .step_by(251)
+        .map(|i| Ok::<_, io::Error>(bytes.slice(i..(i + 251).min(bytes.len()))))
+        .collect();
     Body::from_stream(stream::iter(pieces))
 }
 
 async fn reaped(grant: &AudioGrant) {
-    let permit = time::timeout(Duration::from_secs(10), grant.slot.acquire()).await
-        .expect("decoder cleanup timed out").unwrap();
+    let permit = time::timeout(Duration::from_secs(10), grant.slot.acquire())
+        .await
+        .expect("decoder cleanup timed out")
+        .unwrap();
     drop(permit);
     assert_eq!(grant.slot.available_permits(), 1);
 }
@@ -90,7 +167,9 @@ async fn run(req: Request) -> (StatusCode, serde_json::Value) {
     }
     let route = post(|Json(_): Json<serde_json::Value>| async { Json(json!({"legacy": true})) })
         .route_layer(middleware::from_fn(inference));
-    let app = Router::new().route(INFERENCE, route).layer(middleware::from_fn(auth));
+    let app = Router::new()
+        .route(INFERENCE, route)
+        .layer(middleware::from_fn(auth));
     let resp = app.oneshot(req).await.unwrap();
     let status = resp.status();
     let bytes = to_bytes(resp.into_body(), 4 << 20).await.unwrap();
@@ -105,7 +184,10 @@ async fn pinned_portuguese_ogg_reaches_inference_and_returns_one_free_result() {
         let bytes = fixture(PT_DIR, item);
         let (status, result) = run(request(&grant, bytes.len(), chunks(bytes))).await;
         assert_eq!(status, StatusCode::OK);
-        assert!(result == json!({"status":"ok", "text":"Olá.", "language":"pt", "cost":0}), "success contract mismatch");
+        assert!(
+            result == json!({"status":"ok", "text":"Olá.", "language":"pt", "cost":0}),
+            "success contract mismatch"
+        );
         // Independent 48 kHz end granule minus pre-skip, divided by three.
         assert_eq!(peer.samples.load(Ordering::SeqCst) - before, samples);
     }
@@ -116,34 +198,73 @@ async fn pinned_portuguese_ogg_reaches_inference_and_returns_one_free_result() {
 #[tokio::test]
 async fn auth_and_framing_reject_before_polling_body() {
     let (grant, peer, _sender) = setup(0);
-    let unread = || Body::from_stream(stream::poll_fn(|_| -> std::task::Poll<Option<Result<Bytes, io::Error>>> {
-        panic!("denied body polled")
-    }));
-    for (key, value) in [("authorization", "Bearer general"), ("teale-task", "chat"), ("teale-model","other"),
-        ("teale-max-cost","1"), ("content-type","audio/wav"), ("content-length","67108865"), ("content-length","+1"),
-        ("content-length","0"), ("transfer-encoding","chunked"), ("content-encoding","gzip"), ("x-api-key","other")] {
+    let unread = || {
+        Body::from_stream(stream::poll_fn(
+            |_| -> std::task::Poll<Option<Result<Bytes, io::Error>>> {
+                panic!("denied body polled")
+            },
+        ))
+    };
+    for (key, value) in [
+        ("authorization", "Bearer general"),
+        ("teale-task", "chat"),
+        ("teale-model", "other"),
+        ("teale-max-cost", "1"),
+        ("content-type", "audio/wav"),
+        ("content-length", "67108865"),
+        ("content-length", "+1"),
+        ("content-length", "0"),
+        ("transfer-encoding", "chunked"),
+        ("content-encoding", "gzip"),
+        ("x-api-key", "other"),
+    ] {
         let mut req = request(&grant, 8, unread());
-        req.headers_mut().insert(key, HeaderValue::from_static(value));
+        req.headers_mut()
+            .insert(key, HeaderValue::from_static(value));
         assert!(run(req).await.0.is_client_error());
     }
-    for key in ["authorization", "teale-task", "teale-model", "teale-max-cost", "content-type", "content-length"] {
+    for key in [
+        "authorization",
+        "teale-task",
+        "teale-model",
+        "teale-max-cost",
+        "content-type",
+        "content-length",
+    ] {
         let mut req = request(&grant, 8, unread());
         let value = req.headers()[key].clone();
         req.headers_mut().append(key, value);
         assert!(run(req).await.0.is_client_error());
     }
-    assert!(matches!(admit(&mut request(&grant, MAX_BODY, unread())), Ok(true)));
+    assert!(matches!(
+        admit(&mut request(&grant, MAX_BODY, unread())),
+        Ok(true)
+    ));
     let mut disabled = request(&grant, 8, unread());
     disabled.extensions_mut().remove::<Arc<AudioGrant>>();
     assert_eq!(run(disabled).await.0, StatusCode::FORBIDDEN);
-    for key in ["authorization","x-api-key"] {
-        let val = if key == "authorization" { format!("Bearer {TEST_TOKEN}") } else {TEST_TOKEN.to_string()};
-        let req = Request::builder().uri(INFERENCE).method("POST").header(key,val).header("content-type","application/json")
-            .extension(grant.clone()).body(unread()).unwrap();
+    for key in ["authorization", "x-api-key"] {
+        let val = if key == "authorization" {
+            format!("Bearer {TEST_TOKEN}")
+        } else {
+            TEST_TOKEN.to_string()
+        };
+        let req = Request::builder()
+            .uri(INFERENCE)
+            .method("POST")
+            .header(key, val)
+            .header("content-type", "application/json")
+            .extension(grant.clone())
+            .body(unread())
+            .unwrap();
         assert_eq!(run(req).await.0, StatusCode::FORBIDDEN);
     }
-    let legacy = Request::builder().method("POST").uri(INFERENCE).header("content-type", "application/json")
-        .body(Body::from("{}")).unwrap();
+    let legacy = Request::builder()
+        .method("POST")
+        .uri(INFERENCE)
+        .header("content-type", "application/json")
+        .body(Body::from("{}"))
+        .unwrap();
     assert!(run(legacy).await.1 == json!({"legacy":true}));
     let mut req = request(&grant, 8, unread());
     *req.uri_mut() = "/v1/responses".parse().unwrap();
@@ -163,8 +284,15 @@ async fn expired_wrong_scope_and_billed_grants_are_rejected() {
             3 => record.max_cost = 1,
             _ => record.scope = "general".into(),
         }
-        let status = run(request(&grant,1,Body::empty())).await.0;
-        assert_eq!(status, if case == 3 {StatusCode::PAYMENT_REQUIRED} else {StatusCode::FORBIDDEN});
+        let status = run(request(&grant, 1, Body::empty())).await.0;
+        assert_eq!(
+            status,
+            if case == 3 {
+                StatusCode::PAYMENT_REQUIRED
+            } else {
+                StatusCode::FORBIDDEN
+            }
+        );
         assert_eq!(peer.calls.load(Ordering::SeqCst), 0);
     }
 }
@@ -175,12 +303,21 @@ async fn malformation_truncation_and_read_errors_never_dispatch() {
     let data = fixture(PT_DIR, PT[0]);
     let mut corrupt = data.to_vec();
     *corrupt.last_mut().unwrap() ^= 1;
-    let mut chained = data.to_vec(); chained.extend_from_slice(&data);
+    let mut chained = data.to_vec();
+    chained.extend_from_slice(&data);
     for (length, body) in [
-        (data.len()+1, chunks(data.clone())), (data.len()-1, chunks(data.clone())),
-        (data.len()-1, chunks(data.slice(..data.len()-1))), (corrupt.len(), Body::from(corrupt)),
-        (chained.len(), Body::from(chained)), (4, Body::from("OggS")),
-        (8, Body::from_stream(stream::iter([Err::<Bytes,_>(io::Error::other("unreadable"))]))),
+        (data.len() + 1, chunks(data.clone())),
+        (data.len() - 1, chunks(data.clone())),
+        (data.len() - 1, chunks(data.slice(..data.len() - 1))),
+        (corrupt.len(), Body::from(corrupt)),
+        (chained.len(), Body::from(chained)),
+        (4, Body::from("OggS")),
+        (
+            8,
+            Body::from_stream(stream::iter([Err::<Bytes, _>(io::Error::other(
+                "unreadable",
+            ))])),
+        ),
     ] {
         let (status, result) = run(request(&grant, length, body)).await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
@@ -197,21 +334,33 @@ async fn revocation_during_upload_and_active_dispatch_releases_capacity() {
         let data = fixture(PT_DIR, PT[0]);
         let polled = Arc::new(Notify::new());
         let notify = polled.clone();
-        let body = if upload { Body::from_stream(stream::poll_fn(move |_| {
-            notify.notify_one();
-            std::task::Poll::Pending::<Option<Result<Bytes,io::Error>>>
-        })) } else { chunks(data.clone()) };
+        let body = if upload {
+            Body::from_stream(stream::poll_fn(move |_| {
+                notify.notify_one();
+                std::task::Poll::Pending::<Option<Result<Bytes, io::Error>>>
+            }))
+        } else {
+            chunks(data.clone())
+        };
         let work = tokio::spawn(run(request(&grant, data.len(), body)));
         let active = if upload { &*polled } else { &peer.started };
-        time::timeout(STARTUP_BUDGET, active.notified()).await.expect("work did not start");
-        assert_eq!(run(request(&grant, 1, Body::empty())).await.0, StatusCode::SERVICE_UNAVAILABLE);
+        time::timeout(STARTUP_BUDGET, active.notified())
+            .await
+            .expect("work did not start");
+        assert_eq!(
+            run(request(&grant, 1, Body::empty())).await.0,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
         sender.send(()).unwrap();
         let (status, result) = work.await.unwrap();
         assert_eq!(status, StatusCode::FORBIDDEN);
         assert!(result == json!({"error":"denied"}));
         assert_eq!(peer.active.load(Ordering::SeqCst), 0);
         reaped(&grant).await;
-        assert_eq!(run(request(&grant, 1, Body::empty())).await.0, StatusCode::FORBIDDEN);
+        assert_eq!(
+            run(request(&grant, 1, Body::empty())).await.0,
+            StatusCode::FORBIDDEN
+        );
     }
 }
 
@@ -220,9 +369,14 @@ async fn caller_drop_cancels_peer_and_releases_capacity() {
     let (grant, peer, _sender) = setup(1);
     let data = fixture(PT_DIR, PT[0]);
     let work = tokio::spawn(run(request(&grant, data.len(), chunks(data))));
-    time::timeout(STARTUP_BUDGET, peer.started.notified()).await.expect("peer did not start");
+    time::timeout(STARTUP_BUDGET, peer.started.notified())
+        .await
+        .expect("peer did not start");
     work.abort();
-    assert!(matches!(work.await, Err(error) if error.is_cancelled()), "handler was not cancelled");
+    assert!(
+        matches!(work.await, Err(error) if error.is_cancelled()),
+        "handler was not cancelled"
+    );
     assert_eq!(peer.active.load(Ordering::SeqCst), 0);
     reaped(&grant).await;
 }
@@ -235,7 +389,9 @@ async fn transport_eof_and_expiry_cancel_in_flight_work() {
     let mut req = request(&grant, data.len(), chunks(data));
     req.extensions_mut().insert(CallerGone(caller));
     let work = tokio::spawn(run(req));
-    time::timeout(STARTUP_BUDGET, peer.started.notified()).await.expect("peer did not start");
+    time::timeout(STARTUP_BUDGET, peer.started.notified())
+        .await
+        .expect("peer did not start");
     drop(closed);
     let (status, result) = work.await.unwrap();
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
@@ -245,8 +401,10 @@ async fn transport_eof_and_expiry_cancel_in_flight_work() {
 
     let (mut grant, peer, _sender) = setup(0);
     Arc::get_mut(&mut grant).unwrap().expires = Instant::now() + Duration::from_millis(100);
-    let pending = Body::from_stream(stream::pending::<Result<Bytes,io::Error>>());
-    let (status, _) = time::timeout(Duration::from_secs(3), run(request(&grant, 1, pending))).await.unwrap();
+    let pending = Body::from_stream(stream::pending::<Result<Bytes, io::Error>>());
+    let (status, _) = time::timeout(Duration::from_secs(3), run(request(&grant, 1, pending)))
+        .await
+        .unwrap();
     assert_eq!(status, StatusCode::FORBIDDEN);
     assert_eq!(grant.slot.available_permits(), 1);
     assert_eq!(peer.calls.load(Ordering::SeqCst), 0);
@@ -256,7 +414,11 @@ async fn transport_eof_and_expiry_cancel_in_flight_work() {
 async fn peer_errors_discard_partial_results_and_silence_is_typed() {
     for mode in 2..=6 {
         let (grant, peer, _sender) = setup(mode);
-        let data = if mode == 2 { fixture(LONG_DIR,LONG) } else { fixture(PT_DIR,PT[0]) };
+        let data = if mode == 2 {
+            fixture(LONG_DIR, LONG)
+        } else {
+            fixture(PT_DIR, PT[0])
+        };
         let (status, result) = run(request(&grant, data.len(), chunks(data))).await;
         if mode == 3 {
             assert_eq!(status, StatusCode::OK);
@@ -265,10 +427,12 @@ async fn peer_errors_discard_partial_results_and_silence_is_typed() {
             assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
             assert!(result == json!({"error":"unavailable"}));
         }
-        if mode == 2 { assert_eq!(peer.calls.load(Ordering::SeqCst), 2); }
+        if mode == 2 {
+            assert_eq!(peer.calls.load(Ordering::SeqCst), 2);
+        }
         assert_eq!(grant.slot.available_permits(), 1);
     }
-    assert!(!media::speech(&[0;640]).unwrap());
+    assert!(!media::speech(&[0; 640]).unwrap());
 }
 
 #[tokio::test]

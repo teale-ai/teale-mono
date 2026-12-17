@@ -188,7 +188,10 @@ pub async fn require_bearer(
 
     // 1) Static-token match
     if let Some(scope) = state.tokens.lookup_static(&token) {
-        if matches!(scope.as_str(), "audio-transcription" | "audio.transcribe.v1") {
+        if matches!(
+            scope.as_str(),
+            "audio-transcription" | "audio.transcribe.v1"
+        ) {
             return Err(StatusCode::FORBIDDEN);
         }
         req.extensions_mut().insert(AuthPrincipal {

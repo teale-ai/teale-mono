@@ -45,8 +45,13 @@ impl Supplier {
 impl AudioPeer for Supplier {
     async fn transcribe(&self, pcm: AdmittedPcm<'_>) -> Result<Segment, Failure> {
         let window = AuthorizedWindow::from_admission(
-            pcm.task, pcm.model, pcm.max_cost, pcm.pcm, pcm.lifetime,
-        ).map_err(|_| Failure::Denied)?;
+            pcm.task,
+            pcm.model,
+            pcm.max_cost,
+            pcm.pcm,
+            pcm.lifetime,
+        )
+        .map_err(|_| Failure::Denied)?;
         let dispatcher = self.dispatcher().map_err(|_| Failure::Unavailable)?;
         match dispatcher.transcribe(window).await {
             Ok(result) => Ok(Segment::Speech {
@@ -54,7 +59,8 @@ impl AudioPeer for Supplier {
                 language: match result.language {
                     Language::Pt => "pt",
                     Language::En => "en",
-                }.into(),
+                }
+                .into(),
             }),
             Err(PeerFailure::NoSpeech) => Ok(Segment::NoSpeech),
             Err(PeerFailure::Invalid) => Err(Failure::Invalid),
@@ -65,13 +71,15 @@ impl AudioPeer for Supplier {
 
 fn decode(value: &str) -> anyhow::Result<[u8; 32]> {
     let mut bytes = [0; 32];
-    hex::decode_to_slice(value, &mut bytes).map_err(|_| anyhow::anyhow!("invalid audio configuration"))?;
+    hex::decode_to_slice(value, &mut bytes)
+        .map_err(|_| anyhow::anyhow!("invalid audio configuration"))?;
     anyhow::ensure!(bytes != [0; 32], "empty audio configuration field");
     Ok(bytes)
 }
 
 fn expiry(unix: u64, now: SystemTime) -> anyhow::Result<Instant> {
-    let remaining = UNIX_EPOCH.checked_add(Duration::from_secs(unix))
+    let remaining = UNIX_EPOCH
+        .checked_add(Duration::from_secs(unix))
         .and_then(|end| end.duration_since(now).ok())
         .filter(|value| !value.is_zero() && *value <= Duration::from_secs(86_400))
         .ok_or_else(|| anyhow::anyhow!("invalid audio grant lifetime"))?;
@@ -92,8 +100,8 @@ pub fn attach(router: Router<AppState>, state: &AppState) -> Router<AppState> {
 }
 
 fn configured_grant(raw: &[u8], state: &AppState) -> anyhow::Result<Arc<AudioGrant>> {
-    let settings: Settings = serde_json::from_slice(raw)
-        .map_err(|_| anyhow::anyhow!("invalid audio configuration"))?;
+    let settings: Settings =
+        serde_json::from_slice(raw).map_err(|_| anyhow::anyhow!("invalid audio configuration"))?;
     let expires = expiry(settings.expires_unix, SystemTime::now())?;
     let verifier = decode(&settings.grant_sha256)?;
     let supplier = Supplier {
@@ -102,8 +110,13 @@ fn configured_grant(raw: &[u8], state: &AppState) -> anyhow::Result<Arc<AudioGra
         pin: PublicKey::from(decode(&settings.supplier_public_hex)?),
         identity: StaticSecret::from(decode(&settings.gateway_secret_hex)?),
     };
-    anyhow::ensure!(supplier.pin != PublicKey::from(&supplier.identity), "invalid supplier pin");
-    supplier.dispatcher().map_err(|_| anyhow::anyhow!("invalid audio supplier"))?;
+    anyhow::ensure!(
+        supplier.pin != PublicKey::from(&supplier.identity),
+        "invalid supplier pin"
+    );
+    supplier
+        .dispatcher()
+        .map_err(|_| anyhow::anyhow!("invalid audio supplier"))?;
     let (revoke, lifetime) = watch::channel(());
     let grant = Arc::new(AudioGrant {
         verifier,

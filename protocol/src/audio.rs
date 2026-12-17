@@ -32,7 +32,11 @@ pub enum Failure {
 }
 
 #[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase", rename_all_fields = "camelCase")]
+#[serde(
+    deny_unknown_fields,
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
 pub enum Frame {
     AudioHello {
         capability: String,
@@ -51,8 +55,13 @@ pub enum Frame {
         text: String,
         language: Language,
     },
-    AudioError { request_id: String, code: ErrorCode },
-    AudioCancel { request_id: String },
+    AudioError {
+        request_id: String,
+        code: ErrorCode,
+    },
+    AudioCancel {
+        request_id: String,
+    },
 }
 
 /// The receiver's `audioError` codes (the Mac's `AudioErrorCode`). A code
@@ -78,9 +87,19 @@ pub enum ErrorCode {
 
 impl ErrorCode {
     pub const ALL: [ErrorCode; 13] = [
-        Self::InvalidAudio, Self::TooLarge, Self::UnsupportedModel, Self::InvalidRequestId,
-        Self::UnsupportedLanguage, Self::ModelUnavailable, Self::Busy, Self::Cancelled,
-        Self::EncryptionRequired, Self::NotAuthorized, Self::Timeout, Self::Internal, Self::Unknown,
+        Self::InvalidAudio,
+        Self::TooLarge,
+        Self::UnsupportedModel,
+        Self::InvalidRequestId,
+        Self::UnsupportedLanguage,
+        Self::ModelUnavailable,
+        Self::Busy,
+        Self::Cancelled,
+        Self::EncryptionRequired,
+        Self::NotAuthorized,
+        Self::Timeout,
+        Self::Internal,
+        Self::Unknown,
     ];
 
     /// The caller's failure. No code quarantines or removes the node.
@@ -94,9 +113,18 @@ impl ErrorCode {
     /// - `Cancelled`: the job was stopped by an `audioCancel`.
     pub fn failure(self) -> Failure {
         match self {
-            Self::InvalidAudio | Self::TooLarge | Self::UnsupportedModel | Self::InvalidRequestId
-            | Self::UnsupportedLanguage | Self::EncryptionRequired | Self::NotAuthorized => Failure::Invalid,
-            Self::ModelUnavailable | Self::Busy | Self::Timeout | Self::Internal | Self::Unknown => Failure::Unavailable,
+            Self::InvalidAudio
+            | Self::TooLarge
+            | Self::UnsupportedModel
+            | Self::InvalidRequestId
+            | Self::UnsupportedLanguage
+            | Self::EncryptionRequired
+            | Self::NotAuthorized => Failure::Invalid,
+            Self::ModelUnavailable
+            | Self::Busy
+            | Self::Timeout
+            | Self::Internal
+            | Self::Unknown => Failure::Unavailable,
             Self::Cancelled => Failure::Cancelled,
         }
     }
@@ -126,12 +154,15 @@ impl ErrorCode {
 /// Whisper is advertised only here, never in `loadedModels`.
 pub fn advertised(payload: &serde_json::Value) -> bool {
     use serde_json::Value;
-    payload.get("audioCapabilities").and_then(Value::as_array).is_some_and(|adverts| {
-        adverts.iter().any(|a| {
-            a.get("capability").and_then(Value::as_str) == Some(TASK)
-                && a.get("model").and_then(Value::as_str) == Some(MODEL)
+    payload
+        .get("audioCapabilities")
+        .and_then(Value::as_array)
+        .is_some_and(|adverts| {
+            adverts.iter().any(|a| {
+                a.get("capability").and_then(Value::as_str) == Some(TASK)
+                    && a.get("model").and_then(Value::as_str) == Some(MODEL)
+            })
         })
-    })
 }
 
 /// For a raw `heartbeat` cluster message (one key, its payload with or
@@ -184,14 +215,35 @@ impl Frame {
 
     fn valid(&self) -> bool {
         match self {
-            Self::AudioHello { capability, model, languages, max_cost } =>
-                capability == TASK && model == MODEL && *max_cost == 0 && languages[0] != languages[1],
-            Self::AudioRequest { request_id, model, language, pcm } => valid_id(request_id)
-                && model == MODEL && language == "auto" && pcm.len() <= MAX_PCM.div_ceil(3) * 4
-                && STANDARD.decode(pcm).is_ok_and(|v| valid_pcm(v.len())),
-            Self::AudioResult { request_id, text, .. } =>
-                valid_id(request_id) && !text.trim().is_empty() && text.len() <= MAX_REPLY,
-            Self::AudioCancel { request_id } | Self::AudioError { request_id, .. } => valid_id(request_id),
+            Self::AudioHello {
+                capability,
+                model,
+                languages,
+                max_cost,
+            } => {
+                capability == TASK
+                    && model == MODEL
+                    && *max_cost == 0
+                    && languages[0] != languages[1]
+            }
+            Self::AudioRequest {
+                request_id,
+                model,
+                language,
+                pcm,
+            } => {
+                valid_id(request_id)
+                    && model == MODEL
+                    && language == "auto"
+                    && pcm.len() <= MAX_PCM.div_ceil(3) * 4
+                    && STANDARD.decode(pcm).is_ok_and(|v| valid_pcm(v.len()))
+            }
+            Self::AudioResult {
+                request_id, text, ..
+            } => valid_id(request_id) && !text.trim().is_empty() && text.len() <= MAX_REPLY,
+            Self::AudioCancel { request_id } | Self::AudioError { request_id, .. } => {
+                valid_id(request_id)
+            }
         }
     }
 

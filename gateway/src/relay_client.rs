@@ -122,8 +122,11 @@ impl RelayHandle {
         }
     }
 
-    pub(crate) fn begin_open(&self, target_node_id: &str, session_id: &str)
-        -> anyhow::Result<oneshot::Receiver<anyhow::Result<()>>> {
+    pub(crate) fn begin_open(
+        &self,
+        target_node_id: &str,
+        session_id: &str,
+    ) -> anyhow::Result<oneshot::Receiver<anyhow::Result<()>>> {
         let (tx, rx) = oneshot::channel::<anyhow::Result<()>>();
         self.ready_waiters.lock().insert(
             session_id.to_owned(),
@@ -179,8 +182,12 @@ impl RelayHandle {
         self.send_bytes(target_node_id, session_id, &data_bytes)
     }
 
-    pub(crate) fn send_bytes(&self, target_node_id: &str, session_id: &str, data_bytes: &[u8])
-        -> anyhow::Result<()> {
+    pub(crate) fn send_bytes(
+        &self,
+        target_node_id: &str,
+        session_id: &str,
+        data_bytes: &[u8],
+    ) -> anyhow::Result<()> {
         let encoded =
             base64::Engine::encode(&base64::engine::general_purpose::STANDARD, data_bytes);
         let payload = serde_json::json!({
@@ -370,10 +377,7 @@ pub async fn spawn(
                             match result {
                                 Ok(Message::Text(text)) => {
                                     let Some(msg) = IncomingRelayMessage::parse(&text) else {
-                                        debug!(
-                                            bytes = text.len(),
-                                            "unparseable relay message"
-                                        );
+                                        debug!(bytes = text.len(), "unparseable relay message");
                                         continue;
                                     };
                                     handle_incoming(
@@ -621,7 +625,9 @@ async fn handle_incoming(
             }
         }
         IncomingRelayMessage::RelayData(d) => {
-            if relay.receive_audio(&d) { return; }
+            if relay.receive_audio(&d) {
+                return;
+            }
             let Some(raw) = teale_protocol::decode_relay_data(&d.data) else {
                 debug!("relayData: failed to decode");
                 return;
@@ -650,7 +656,9 @@ async fn handle_incoming(
             .await;
         }
         IncomingRelayMessage::RelayClose(s) => {
-            if relay.close_audio_incoming(&s.session_id) { return; }
+            if relay.close_audio_incoming(&s.session_id) {
+                return;
+            }
             if let Some((_, pending)) = sessions.remove(&s.session_id) {
                 deliver_terminal(
                     pending.chunks_tx,

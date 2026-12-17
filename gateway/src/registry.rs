@@ -319,7 +319,9 @@ impl Registry {
         };
         if newer {
             self.audio_withdrawn.remove(node_id);
-            let advertised = peer.get("capabilities").is_some_and(teale_protocol::audio::advertised);
+            let advertised = peer
+                .get("capabilities")
+                .is_some_and(teale_protocol::audio::advertised);
             self.set_audio_transcribe(node_id, advertised);
         }
     }
