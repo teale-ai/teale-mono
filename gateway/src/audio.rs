@@ -1,0 +1,289 @@
+//! In-process entry point for an admitted, free, audio-only PCM window.
+//! No HTTP registration, credential lookup, model fallback or relay listener.
+use base64::{engine::general_purpose::STANDARD, Engine};
+use std::time::Duration;
+use teale_protocol::audio::{self, Failure, Frame, Language, MODEL, TASK};
+use teale_protocol::RelayDataPayload;
+use tokio::sync::{mpsc, oneshot, watch};
+use uuid::Uuid;
+use x25519_dalek::{PublicKey, StaticSecret};
+
+use crate::{registry::Registry, relay_client::RelayHandle, scheduler::Scheduler};
+
+// Both consumers compile the same deployed WANKit-compatible implementation,
+// including its Swift transport vectors. No PIN/UDP packet framing here.
+#[allow(dead_code)]
+#[path = "../../node/src/pin/noise.rs"]
+pub(crate) mod noise;
+
+const NOISE_OVERHEAD: usize = 24;
+const MSG2_BYTES: usize = 1 + 32 + 12 + 16; // marker, ephemeral, timestamp, tag
+const TIMEOUT: Duration = Duration::from_secs(60);
+
+pub struct Transcript {
+    pub text: String,
+    pub language: Language,
+}
+
+/// Construct only in the trusted admission layer, after authentication and
+/// PCM decoding. Send a change or drop the sender on EOF, expiry or revocation.
+pub struct AuthorizedWindow<'a> {
+    pcm: &'a [u8],
+    lifetime: watch::Receiver<()>,
+}
+
+impl<'a> AuthorizedWindow<'a> {
+    pub fn from_admission(
+        verified_task: &str,
+        verified_model: &str,
+        max_cost: u64,
+        pcm: &'a [u8],
+        lifetime: watch::Receiver<()>,
+    ) -> Result<Self, Failure> {
+        if verified_task != TASK || verified_model != "teale/audio-auto" || max_cost != 0
+            || !matches!(lifetime.has_changed(), Ok(false))
+        {
+            return Err(Failure::Unavailable);
+        }
+        if !audio::valid_pcm(pcm.len()) {
+            return Err(Failure::Invalid);
+        }
+        Ok(Self { pcm, lifetime })
+    }
+}
+
+/// Trusted node ID and WAN key provisioned together by the operator.
+/// Discovery supplies availability; it cannot supply or override this pin.
+pub struct AudioDispatcher<'a> {
+    registry: &'a Registry,
+    scheduler: &'a Scheduler,
+    relay: &'a RelayHandle,
+    peer: &'a str,
+    pin: PublicKey,
+    identity: &'a StaticSecret,
+}
+
+// One slot across all dispatchers sharing the gateway's relay handle.
+pub(crate) struct Inbox {
+    id: String,
+    peer: String,
+    packets: mpsc::Sender<Vec<u8>>,
+    failure: Option<oneshot::Sender<()>>,
+}
+
+impl Inbox {
+    fn fail(&mut self) {
+        if let Some(signal) = self.failure.take() {
+            let _ = signal.send(());
+        }
+    }
+}
+
+impl RelayHandle {
+    pub(crate) fn fail_audio(&self, peer: Option<&str>) {
+        if let Some(slot) = self.audio.lock().as_mut().filter(|s| peer.is_none_or(|p| p == s.peer)) {
+            slot.fail();
+        }
+    }
+
+    pub(crate) fn audio_address_ok(&self, id: &str, from: &str, to: &str) -> bool {
+        let mut inbox = self.audio.lock();
+        let Some(slot) = inbox.as_mut().filter(|s| s.id == id) else {
+            return true;
+        };
+        if slot.peer != from || self.node_id() != to {
+            slot.fail();
+        }
+        slot.failure.is_some()
+    }
+
+    pub(crate) fn close_audio_incoming(&self, id: &str) -> bool {
+        let mut inbox = self.audio.lock();
+        let Some(slot) = inbox.as_mut().filter(|s| s.id == id) else {
+            return false;
+        };
+        slot.fail();
+        true
+    }
+
+    pub(crate) fn receive_audio(&self, data: &RelayDataPayload) -> bool {
+        let mut inbox = self.audio.lock();
+        let Some(slot) = inbox.as_mut().filter(|s| s.id == data.session_id) else {
+            return false;
+        };
+        if slot.failure.is_none() {
+            return true;
+        }
+        let cap = audio::MAX_REPLY + NOISE_OVERHEAD;
+        let valid = slot.peer == data.from_node_id && self.node_id() == data.to_node_id
+            && data.data.as_str().filter(|s| s.len() <= cap.div_ceil(3) * 4)
+                .and_then(|s| STANDARD.decode(s).ok())
+                .is_some_and(|p| p.len() <= cap && slot.packets.try_send(p).is_ok());
+        if !valid {
+            slot.fail();
+        }
+        true
+    }
+}
+
+struct Session<'a> {
+    relay: &'a RelayHandle,
+    registry: &'a Registry,
+    peer: &'a str,
+    id: String,
+    cipher: Option<noise::NoiseSession>,
+    outstanding: Option<String>,
+}
+
+impl Session<'_> {
+    fn send(&self, bytes: &[u8]) -> Result<(), Failure> {
+        self.relay.send_bytes(self.peer, &self.id, bytes).map_err(|_| Failure::Unavailable)
+    }
+    fn seal(&mut self, frame: Frame) -> Result<Vec<u8>, Failure> {
+        let json = frame.encode().map_err(|_| Failure::Invalid)?;
+        Ok(self.cipher.as_mut().ok_or(Failure::Unavailable)?.encrypt(&json))
+    }
+    async fn read(&mut self, packets: &mut mpsc::Receiver<Vec<u8>>, limit: usize, counter: u64)
+        -> Result<Frame, Failure> {
+        let packet = packets.recv().await.ok_or(Failure::Unavailable)?;
+        if packet.len() > limit + NOISE_OVERHEAD || !packet.starts_with(&counter.to_le_bytes()) {
+            return Err(Failure::Invalid);
+        }
+        let plain = self.cipher.as_mut().ok_or(Failure::Unavailable)?
+            .decrypt(&packet).map_err(|_| Failure::Invalid)?;
+        Frame::decode(&plain, limit).map_err(|_| Failure::Invalid)
+    }
+}
+
+impl Drop for Session<'_> {
+    fn drop(&mut self) {
+        if let Some(request_id) = self.outstanding.take() {
+            if let Ok(bytes) = self.seal(Frame::AudioCancel { request_id }) {
+                let _ = self.send(&bytes);
+            }
+        }
+        self.relay.close_audio_session(self.peer, &self.id);
+        self.registry.dec_in_flight(self.peer, false);
+        self.relay.audio.lock().take();
+    }
+}
+
+impl<'a> AudioDispatcher<'a> {
+    pub fn new(
+        registry: &'a Registry,
+        scheduler: &'a Scheduler,
+        relay: &'a RelayHandle,
+        peer: &'a str,
+        pinned_wg_key: PublicKey,
+        local_wg_key: &'a StaticSecret,
+    ) -> Result<Self, Failure> {
+        if peer.is_empty() || !local_wg_key.diffie_hellman(&pinned_wg_key).was_contributory() {
+            return Err(Failure::Invalid);
+        }
+        Ok(Self { registry, scheduler, relay, peer, pin: pinned_wg_key, identity: local_wg_key })
+    }
+
+    fn candidates(&self) -> Vec<crate::registry::DeviceState> {
+        self.registry.eligible_devices(MODEL).into_iter().filter(|d| {
+            d.node_id == self.peer && !d.is_departed() && d.capabilities.on_ac_power != Some(false)
+                && d.capabilities.loaded_models.iter().any(|m| m == MODEL)
+        }).collect()
+    }
+
+    pub async fn transcribe(&self, window: AuthorizedWindow<'_>) -> Result<Transcript, Failure> {
+        let deadline = tokio::time::Instant::now() + TIMEOUT;
+        let candidates = self.candidates();
+        if !matches!(window.lifetime.has_changed(), Ok(false)) {
+            return Err(Failure::Cancelled);
+        }
+        if self.scheduler.pick(&candidates, MODEL, &[], self.registry, None).is_none() {
+            return Err(Failure::Unavailable);
+        }
+        let id = Uuid::new_v4().to_string();
+        let (tx, mut packets) = mpsc::channel(2); // msg2 and encrypted hello can arrive together
+        let (failure, mut failed) = oneshot::channel();
+        {
+            let mut slot = self.relay.audio.lock();
+            if slot.is_some() || !self.registry.admit(self.peer, false, None) {
+                return Err(Failure::Unavailable);
+            }
+            *slot = Some(Inbox { id: id.clone(), peer: self.peer.into(), packets: tx, failure: Some(failure) });
+        }
+        let mut session = Session { relay: self.relay, registry: self.registry, peer: self.peer,
+            id, cipher: None, outstanding: None };
+        let mut lifetime = window.lifetime.clone();
+        tokio::select! {
+            biased;
+            _ = lifetime.changed() => Err(Failure::Cancelled),
+            _ = &mut failed => Err(Failure::Unavailable),
+            _ = tokio::time::sleep_until(deadline) => Err(Failure::Unavailable),
+            result = self.exchange(&mut session, &mut packets, &window, deadline) => result,
+        }
+    }
+
+    fn live(&self, window: &AuthorizedWindow<'_>, deadline: tokio::time::Instant) -> Result<(), Failure> {
+        if !matches!(window.lifetime.has_changed(), Ok(false)) {
+            return Err(Failure::Cancelled);
+        }
+        if tokio::time::Instant::now() >= deadline || !self.candidates().iter().any(|d| {
+            self.scheduler.permits_reserved_model(d, MODEL, self.registry)
+        }) {
+            return Err(Failure::Unavailable);
+        }
+        Ok(())
+    }
+
+    async fn exchange(
+        &self,
+        session: &mut Session<'_>,
+        packets: &mut mpsc::Receiver<Vec<u8>>,
+        window: &AuthorizedWindow<'_>,
+        deadline: tokio::time::Instant,
+    ) -> Result<Transcript, Failure> {
+        self.relay.begin_open(self.peer, &session.id).map_err(|_| Failure::Unavailable)?
+            .await.map_err(|_| Failure::Unavailable)?.map_err(|_| Failure::Unavailable)?;
+        let ephemeral = StaticSecret::from(rand::random::<[u8; 32]>());
+        let (msg1, state) = noise::initiator_begin(self.identity, &self.pin, ephemeral, &noise::timestamp_payload());
+        let mut handshake = vec![0x01];
+        handshake.extend_from_slice(&msg1);
+        session.send(&handshake)?;
+        let reply = packets.recv().await.ok_or(Failure::Unavailable)?;
+        if reply.len() != MSG2_BYTES || reply[0] != 0x02 {
+            return Err(Failure::Invalid);
+        }
+        let keys = noise::initiator_finish(state, &reply[1..]).map_err(|_| Failure::Invalid)?;
+        session.cipher = Some(noise::NoiseSession::new(keys));
+        if !matches!(session.read(packets, audio::MAX_HELLO, 0).await?, Frame::AudioHello { .. }) {
+            return Err(Failure::Invalid);
+        }
+        let id = Uuid::new_v4();
+        let request = Frame::request(id, window.pcm).map_err(|_| Failure::Invalid)?;
+        let bytes = session.seal(request)?;
+        {
+            let slot = self.relay.audio.lock();
+            if !slot.as_ref().is_some_and(|s| s.id == session.id && s.failure.is_some()) {
+                return Err(Failure::Unavailable);
+            }
+            self.live(window, deadline)?;
+            session.send(&bytes)?;
+        }
+        let id = id.to_string();
+        session.outstanding = Some(id.clone());
+        let response = session.read(packets, audio::MAX_REPLY, 1).await?;
+        let slot = self.relay.audio.lock();
+        if !slot.as_ref().is_some_and(|s| s.id == session.id && s.failure.is_some()) {
+            return Err(Failure::Unavailable);
+        }
+        self.live(window, deadline)?;
+        if !packets.is_empty() {
+            return Err(Failure::Invalid);
+        }
+        let result = match response {
+            Frame::AudioResult { request_id, text, language } if request_id == id => Ok(Transcript { text, language }),
+            Frame::AudioError { request_id, code } if request_id == id => Err(code),
+            _ => return Err(Failure::Invalid),
+        };
+        session.outstanding = None;
+        result
+    }
+}

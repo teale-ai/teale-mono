@@ -197,6 +197,15 @@ impl Scheduler {
         fast_lane.choose(&mut rng).map(|(_, _, _, d)| *d)
     }
 
+    /// Recheck a loaded supplier while the caller holds one registry slot.
+    pub(crate) fn permits_reserved_model(&self, d: &DeviceState, model: &str, registry: &Registry) -> bool {
+        let other_requests = registry.in_flight(&d.node_id).saturating_sub(1);
+        d.is_eligible_for(model, self.cfg.max_queue_depth) == Eligibility::Loaded
+            && d.capabilities.on_ac_power != Some(false)
+            && other_requests < self.cfg.max_queue_depth
+            && self.score(d, true, other_requests) > 0.0
+    }
+
     fn score(&self, d: &DeviceState, loaded: bool, in_flight: u32) -> f64 {
         self.score_with_queue(d, loaded, (d.live.queue_depth).max(in_flight))
     }

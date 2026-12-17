@@ -8,6 +8,7 @@
 //! exactly one key identifying the message type; the value is the payload.
 
 pub mod apple_date;
+pub mod audio;
 pub mod cluster;
 pub mod hardware;
 pub mod openai;
