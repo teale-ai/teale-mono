@@ -37,6 +37,20 @@ private func waitFor(_ c: Collected, count: Int, timeout: TimeInterval) async ->
     return await c.messages
 }
 
+/// Message kinds only (never payloads) for assertion messages.
+private func kinds(_ messages: [ClusterMessage]) -> String {
+    messages.map { message -> String in
+        switch message {
+        case .audioHello: return "audioHello"
+        case .audioRequest: return "audioRequest"
+        case .audioResult: return "audioResult"
+        case .audioError(_, let code): return "audioError(\(code))"
+        case .audioCancel: return "audioCancel"
+        default: return "other"
+        }
+    }.joined(separator: ",")
+}
+
 private func ms(_ since: Date) -> Int { Int(Date().timeIntervalSince(since) * 1000) }
 
 private func keyHex(_ key: Curve25519.KeyAgreement.PublicKey) -> String {
@@ -100,7 +114,7 @@ final class WhisperEndToEndTests: XCTestCase {
         XCTAssertEqual(sent.first?.first, 0x02)
         let session = NoiseSession(keys: try NoiseHandshake.initiatorFinish(state: state, message2: Data(sent[0].dropFirst())))
         let hello = String(decoding: try session.decrypt(sent[1]), as: UTF8.self)
-        print("E2E first encrypted message from the Mac: \(hello)")
+        print("E2E first encrypted message from the Mac: audioHello")
         guard case .audioHello = try ClusterMessage.decodeWire(Data(hello.utf8)) else { return XCTFail("expected audioHello first") }
 
         // Gateway -> Mac: encrypted audioRequest (lower-case UUID).
@@ -124,7 +138,7 @@ final class WhisperEndToEndTests: XCTestCase {
         guard sent.count == 3 else { return }
         let resultJSON = try session.decrypt(sent[2])
         guard case .audioResult(let rid, let text, let language) = try ClusterMessage.decodeWire(resultJSON) else {
-            return XCTFail("expected audioResult, got \(String(decoding: resultJSON, as: UTF8.self))")
+            return XCTFail("expected audioResult")
         }
         XCTAssertEqual(rid, requestId)
         XCTAssertEqual(language, "pt")
@@ -135,7 +149,7 @@ final class WhisperEndToEndTests: XCTestCase {
         let seconds = Double(pcm.count) / 32_000
         print("E2E request pcm_bytes=\(pcm.count) audio_s=\(String(format: "%.2f", seconds)) request_json_bytes=\(requestJSON.count) encrypted_bytes=\(encryptedRequest.count)")
         print("E2E audioResult in \(elapsed) ms (realtime factor \(String(format: "%.3f", Double(elapsed) / 1000 / seconds)))")
-        print("E2E reply JSON: \(String(decoding: resultJSON, as: UTF8.self))")
+        print("E2E audioResult language=\(language) words=\(text.split(separator: " ").count) requestId_lowercase=\(rid == rid.lowercased())")
 
         // Same clip with language given explicitly.
         let replies = Collected()
@@ -144,7 +158,7 @@ final class WhisperEndToEndTests: XCTestCase {
             requestId: UUID().uuidString.lowercased(), model: "whisper-large-v3-turbo", language: "pt", pcm: pcm.base64EncodedString()),
             fromPeer: gateway.nodeID) { await replies.append($0) }
         let got = await waitFor(replies, count: 1, timeout: 120)
-        guard case .audioResult(_, _, let lang2)? = got.first else { return XCTFail("expected audioResult, got \(got)") }
+        guard case .audioResult(_, _, let lang2)? = got.first else { return XCTFail("expected audioResult, got \(kinds(got))") }
         XCTAssertEqual(lang2, "pt")
         print("E2E language=pt given: audioResult in \(ms(t1)) ms")
     }
@@ -166,7 +180,7 @@ final class WhisperEndToEndTests: XCTestCase {
                               fromPeer: "gateway-test") { await replies.append($0) }
         let got = await waitFor(replies, count: 1, timeout: 180)
         let elapsed = ms(t0)
-        guard case .audioResult(let rid, let text, let language)? = got.first else { return XCTFail("expected audioResult, got \(got)") }
+        guard case .audioResult(let rid, let text, let language)? = got.first else { return XCTFail("expected audioResult, got \(kinds(got))") }
         XCTAssertEqual(rid, requestId)
         XCTAssertEqual(language, "pt")
         let folded = text.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: nil)
@@ -174,7 +188,7 @@ final class WhisperEndToEndTests: XCTestCase {
             XCTAssertTrue(folded.contains(word), "missing \(word)")
         }
         print("E2E full-size pcm_bytes=\(pcm.count) audio_s=30.00: audioResult in \(elapsed) ms (realtime factor \(String(format: "%.3f", Double(elapsed) / 30_000)))")
-        print("E2E full-size language=\(language) text=\(text)")
+        print("E2E full-size language=\(language) words=\(text.split(separator: " ").count)")
     }
 
     /// audioCancel on a running real-model job: audioError cancelled at once,
@@ -199,9 +213,9 @@ final class WhisperEndToEndTests: XCTestCase {
         let freed = ms(t0)
         let got = await waitFor(replies, count: 3, timeout: 1)
         XCTAssertNil(running)
-        XCTAssertEqual(got.count, 2, "busy + cancelled, and no audioResult: \(got)")
+        XCTAssertEqual(got.count, 2, "busy + cancelled, and no audioResult: \(kinds(got))")
         guard got.count == 2, case .audioError(_, let busy) = got[0], case .audioError(let cid, let cancelled) = got[1] else {
-            return XCTFail("expected busy then cancelled, got \(got)")
+            return XCTFail("expected busy then cancelled, got \(kinds(got))")
         }
         XCTAssertEqual(busy, "busy")
         XCTAssertEqual(cid, requestId)
@@ -226,7 +240,7 @@ final class WhisperEndToEndTests: XCTestCase {
         }
         XCTAssertNil(running)
         let got = await waitFor(replies, count: 1, timeout: 1)
-        XCTAssertTrue(got.isEmpty, "nothing sent after a disconnect: \(got)")
+        XCTAssertTrue(got.isEmpty, "nothing sent after a disconnect: \(kinds(got))")
         print("E2E disconnect: job stopped \(ms(t0)) ms after the peer left; nothing sent")
     }
 }

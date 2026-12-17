@@ -317,10 +317,7 @@ public final class WANManager: @unchecked Sendable {
     /// session, and the `audioCapabilities` field of the relay registration
     /// (`NodeCapabilities`) and of every WAN heartbeat (`HeartbeatPayload`).
     public func setAudioReceiver(_ receiver: AudioTranscribeReceiver?) async {
-        audioLock.lock()
-        _audioReceiver = receiver
-        _localAudioCapabilities = receiver == nil ? nil : [AudioTranscribeV1.advert]
-        audioLock.unlock()
+        storeAudioReceiver(receiver)
         guard isEnabled else { return }
         do {
             try await discoveryService?.updateCapabilities(currentCapabilities())
@@ -340,6 +337,13 @@ public final class WANManager: @unchecked Sendable {
                 }
             }
         }
+    }
+
+    /// Synchronous, so the lock is never held across an await.
+    private func storeAudioReceiver(_ receiver: AudioTranscribeReceiver?) {
+        audioLock.lock(); defer { audioLock.unlock() }
+        _audioReceiver = receiver
+        _localAudioCapabilities = receiver == nil ? nil : [AudioTranscribeV1.advert]
     }
 
     /// The Mac authenticates the initiator of a relay Noise handshake: its
@@ -788,7 +792,10 @@ public final class WANManager: @unchecked Sendable {
     /// double-dispatch every inbound message.
     private var listeningConnections = LockedTable<ObjectIdentifier>()
 
-    private func startListening(to peer: ConnectedWANPeer) {
+    /// - Parameter messages: a subscription made before the session could
+    ///   carry traffic (a gateway session subscribes before its handshake can
+    ///   send audioHello); nil subscribes here.
+    private func startListening(to peer: ConnectedWANPeer, messages subscribed: AsyncStream<ClusterMessage>? = nil) {
         let objectID: ObjectIdentifier
         switch peer.connection {
         case .direct(let connection): objectID = ObjectIdentifier(connection)
@@ -804,7 +811,12 @@ public final class WANManager: @unchecked Sendable {
             listeningConnections[nodeID] = objectID
         }
         Task { [weak self] in
-            let messages = await peer.connection.incomingMessages
+            let messages: AsyncStream<ClusterMessage>
+            if let subscribed {
+                messages = subscribed
+            } else {
+                messages = await peer.connection.incomingMessages
+            }
             for await message in messages {
                 guard let self else { return }
                 await self.handleMessage(message, from: peer)
@@ -1149,6 +1161,10 @@ public final class WANManager: @unchecked Sendable {
                 fromNodeID: payload.fromNodeID,
                 sessionID: payload.sessionID
             )
+            // Subscribe the listener FIRST: the responder can send audioHello
+            // as soon as it is configured, and the gateway's first request may
+            // follow at once.
+            let messages = await connection.incomingMessages
             // The far side (the gateway) may start a Noise handshake on this
             // session: authenticate it, reply, then announce audio.
             await configureRelayResponder(connection)
@@ -1164,7 +1180,7 @@ public final class WANManager: @unchecked Sendable {
                 lastHeartbeat: Date()
             )
             connectedPeers[payload.fromNodeID] = connected
-            startListening(to: connected)
+            startListening(to: connected, messages: messages)
             updateState()
         } catch {
             FileHandle.standardError.write(Data("[WAN] Failed to accept relayOpen from \(payload.fromNodeID.prefix(16)): \(error)\n".utf8))

@@ -127,8 +127,8 @@ public enum AudioErrorCode {
     public static let tooLarge = "too_large"
     /// `model` is not `whisper-large-v3-turbo`.
     public static let unsupportedModel = "unsupported_model"
-    /// `requestId` is not a UUID.
-    public static let invalidRequest = "invalid_request"
+    /// `requestId` is not a UUID in canonical lower-case form.
+    public static let invalidRequestId = "invalid_request_id"
     /// `language` is neither `auto` nor a language code Whisper knows.
     public static let unsupportedLanguage = "unsupported_language"
     /// The Whisper model is not loaded on this node.

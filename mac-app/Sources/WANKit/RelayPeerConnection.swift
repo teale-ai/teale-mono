@@ -80,6 +80,11 @@ public actor RelayPeerConnection {
     /// Broadcast subscribers — each call to `incomingMessages` creates a new subscription.
     /// All subscribers receive every message (fan-out, not competing consumers).
     private var subscribers: [UUID: AsyncStream<ClusterMessage>.Continuation] = [:]
+    /// Messages that arrived while no one was subscribed (the window between
+    /// accepting a session and its listener starting). The first subscriber
+    /// receives them, so a request sent right after audioHello is never lost.
+    private var undelivered: [ClusterMessage] = []
+    private static let maxUndelivered = 16
     public private(set) var isClosed = false
 
     /// Noise session for E2E encryption over the relay (nil = plaintext fallback for legacy peers)
@@ -263,6 +268,10 @@ public actor RelayPeerConnection {
         let id = UUID()
         let (stream, continuation) = AsyncStream<ClusterMessage>.makeStream()
         subscribers[id] = continuation
+        if !undelivered.isEmpty {
+            for message in undelivered { continuation.yield(message) }
+            undelivered.removeAll()
+        }
         continuation.onTermination = { [weak self] _ in
             Task { await self?.removeSubscriber(id) }
         }
@@ -305,6 +314,7 @@ public actor RelayPeerConnection {
         guard !isClosed else { return }
         isClosed = true
         clearResponderHooks()
+        undelivered.removeAll()
         for continuation in subscribers.values {
             continuation.finish()
         }
@@ -372,6 +382,14 @@ public actor RelayPeerConnection {
             return
         }
 
+        guard !subscribers.isEmpty else {
+            if undelivered.count >= Self.maxUndelivered {
+                undelivered.removeFirst()
+                Self.log("RelayPeerConnection: no listener yet on session \(sessionID.prefix(8))...; oldest held message dropped")
+            }
+            undelivered.append(message)
+            return
+        }
         for continuation in subscribers.values {
             continuation.yield(message)
         }
@@ -381,6 +399,7 @@ public actor RelayPeerConnection {
         guard !isClosed else { return }
         isClosed = true
         clearResponderHooks()
+        undelivered.removeAll()
         for continuation in subscribers.values {
             continuation.finish()
         }

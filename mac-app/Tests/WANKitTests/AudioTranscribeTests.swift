@@ -6,6 +6,20 @@ import SharedTypes
 
 // MARK: - Helpers
 
+/// Message kinds only (never payloads) for assertion messages.
+func kinds(_ messages: [ClusterMessage]) -> String {
+    messages.map { message -> String in
+        switch message {
+        case .audioHello: return "audioHello"
+        case .audioRequest: return "audioRequest"
+        case .audioResult: return "audioResult"
+        case .audioError(_, let code): return "audioError(\(code))"
+        case .audioCancel: return "audioCancel"
+        default: return "other"
+        }
+    }.joined(separator: ",")
+}
+
 actor Replies {
     private(set) var messages: [ClusterMessage] = []
     func append(_ message: ClusterMessage) { messages.append(message) }
@@ -73,12 +87,12 @@ final class AudioTranscribeTests: XCTestCase {
         sorted.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
         for (message, expected) in cases {
             // Byte-exact with sorted keys.
-            XCTAssertEqual(String(decoding: try sorted.encode(message), as: UTF8.self), expected)
+            let sortedJSON = String(decoding: try sorted.encode(message), as: UTF8.self)
+            XCTAssertTrue(sortedJSON == expected, "the sorted JSON differs from the agreed form")
             // The transports' plain encoder: the same JSON object, no `_0`.
             let plain = try JSONEncoder().encode(message)
             XCTAssertEqual(try jsonObject(plain), try jsonObject(Data(expected.utf8)))
             XCTAssertFalse(String(decoding: plain, as: UTF8.self).contains("_0"))
-            print("WIRE \(String(decoding: plain, as: UTF8.self))")
         }
     }
 
@@ -146,7 +160,8 @@ final class AudioTranscribeTests: XCTestCase {
         XCTAssertEqual(code(pcm: "AQD/fw="), "invalid_audio", "truncated base64")
         XCTAssertEqual(code(model: "whisper-large-v3", pcm: pcm4), "unsupported_model")
         XCTAssertEqual(code(model: "glm-5.2", pcm: pcm4), "unsupported_model")
-        XCTAssertEqual(code("not-a-uuid", pcm: pcm4), "invalid_request")
+        XCTAssertEqual(code("not-a-uuid", pcm: pcm4), "invalid_request_id")
+        XCTAssertEqual(code(rid.uppercased(), pcm: pcm4), "invalid_request_id", "upper-case id")
         XCTAssertEqual(code(language: "pt-BR", pcm: pcm4), "unsupported_language")
         XCTAssertNil(code(language: "pt", pcm: pcm4))
         XCTAssertNil(code(language: "en", pcm: pcm4))
@@ -168,7 +183,7 @@ final class AudioTranscribeTests: XCTestCase {
         let got = await replies.messages
         XCTAssertEqual(got.count, cases.count)
         for (message, (_, _, expected)) in zip(got, cases) {
-            guard case .audioError(let requestId, let code) = message else { XCTFail("expected audioError, got \(message)"); continue }
+            guard case .audioError(let requestId, let code) = message else { XCTFail("expected audioError, got \(kinds([message]))"); continue }
             XCTAssertEqual(requestId, rid)
             XCTAssertEqual(code, expected)
         }
@@ -183,7 +198,7 @@ final class AudioTranscribeTests: XCTestCase {
         let replies = Replies()
         await receiver.handle(.audioRequest(requestId: rid, model: model, language: "auto", pcm: pcm4), fromPeer: "gw") { await replies.append($0) }
         let got = await waitFor(replies, count: 1)
-        guard case .audioResult(let requestId, let text, let language)? = got.first else { return XCTFail("expected audioResult, got \(got)") }
+        guard case .audioResult(let requestId, let text, let language)? = got.first else { return XCTFail("expected audioResult, got \(kinds(got))") }
         XCTAssertEqual(requestId, rid); XCTAssertEqual(text, "olá, tudo bem"); XCTAssertEqual(language, "pt")
     }
 
@@ -194,7 +209,7 @@ final class AudioTranscribeTests: XCTestCase {
         await receiver.handle(.audioRequest(requestId: rid2, model: model, language: "auto", pcm: pcm4), fromPeer: "gw") { await replies.append($0) }
         let got = await waitFor(replies, count: 2)
         XCTAssertEqual(got.count, 2)
-        guard case .audioError(let busyId, let code)? = got.first else { return XCTFail("expected busy first, got \(got)") }
+        guard case .audioError(let busyId, let code)? = got.first else { return XCTFail("expected busy first, got \(kinds(got))") }
         XCTAssertEqual(busyId, rid2); XCTAssertEqual(code, "busy")
         guard got.count == 2, case .audioResult(let resultId, _, _) = got[1] else { return XCTFail("expected the first job's result") }
         XCTAssertEqual(resultId, rid)
@@ -207,7 +222,7 @@ final class AudioTranscribeTests: XCTestCase {
         let started = Date()
         await receiver.handle(.audioCancel(requestId: rid), fromPeer: "gw") { await replies.append($0) }
         let got = await waitFor(replies, count: 1)
-        guard case .audioError(let requestId, let code)? = got.first else { return XCTFail("expected audioError, got \(got)") }
+        guard case .audioError(let requestId, let code)? = got.first else { return XCTFail("expected audioError, got \(kinds(got))") }
         XCTAssertEqual(requestId, rid); XCTAssertEqual(code, "cancelled")
         // The job really stops (slot frees long before the 5 s stub delay)
         // and sends nothing more.
@@ -229,7 +244,7 @@ final class AudioTranscribeTests: XCTestCase {
         await receiver.handle(.audioCancel(requestId: rid), fromPeer: "someone-else") { await replies.append($0) }
         await receiver.handle(.audioCancel(requestId: rid2), fromPeer: "gw") { await replies.append($0) }
         let got = await waitFor(replies, count: 1)
-        guard case .audioResult(let requestId, _, _)? = got.first else { return XCTFail("the job should finish, got \(got)") }
+        guard case .audioResult(let requestId, _, _)? = got.first else { return XCTFail("the job should finish, got \(kinds(got))") }
         XCTAssertEqual(requestId, rid)
     }
 
@@ -271,17 +286,25 @@ final class AudioTranscribeTests: XCTestCase {
         XCTAssertNil(running)
     }
 
-    /// A runner that never returns: the job times out with audioError
-    /// `timeout` and the slot is free for the next request.
+    /// A runner that does not return in time: the job times out with
+    /// audioError `timeout` (once), and the slot frees when the cancelled
+    /// runner returns.
     func testJobTimeoutFreesTheSlot() async {
         let receiver = AudioTranscribeReceiver(transcriber: StubTranscriber(delayNanos: 30_000_000_000), log: { _ in }, jobTimeout: 0.2)
         let replies = Replies()
         await receiver.handle(.audioRequest(requestId: rid, model: model, language: "auto", pcm: pcm4), fromPeer: "gw") { await replies.append($0) }
         let got = await waitFor(replies, count: 1, timeout: 3)
-        guard case .audioError(let requestId, let code)? = got.first else { return XCTFail("expected timeout, got \(got)") }
+        guard case .audioError(let requestId, let code)? = got.first else { return XCTFail("expected timeout, got \(kinds(got))") }
         XCTAssertEqual(requestId, rid); XCTAssertEqual(code, "timeout")
-        let running = await receiver.runningRequestId
+        let started = Date()
+        var running = await receiver.runningRequestId
+        while running != nil && Date().timeIntervalSince(started) < 2 {
+            try? await Task.sleep(nanoseconds: 10_000_000)
+            running = await receiver.runningRequestId
+        }
         XCTAssertNil(running)
+        let all = await waitFor(replies, count: 2, timeout: 0.3)
+        XCTAssertEqual(all.count, 1, "exactly one reply for the attempt")
         await receiver.handle(.audioRequest(requestId: rid2, model: model, language: "auto", pcm: pcm4), fromPeer: "gw") { _ in }
         let next = await receiver.runningRequestId
         XCTAssertEqual(next, rid2)
@@ -315,7 +338,7 @@ final class AudioTranscribeTests: XCTestCase {
         let replies = Replies()
         await manager.handleAudioMessage(.audioRequest(requestId: rid, model: model, language: "auto", pcm: pcm4), fromPeer: "gw") { await replies.append($0) }
         let got = await replies.messages
-        guard case .audioError(let requestId, let code)? = got.first else { return XCTFail("expected audioError, got \(got)") }
+        guard case .audioError(let requestId, let code)? = got.first else { return XCTFail("expected audioError, got \(kinds(got))") }
         XCTAssertEqual(requestId, rid); XCTAssertEqual(code, "model_unavailable")
         XCTAssertNil(manager.advertisedAudioCapabilities)
     }
@@ -329,7 +352,7 @@ final class AudioTranscribeTests: XCTestCase {
         let replies = Replies()
         await manager.handleAudioMessage(.audioRequest(requestId: rid, model: model, language: "auto", pcm: pcm4), fromPeer: "gw") { await replies.append($0) }
         let got = await waitFor(replies, count: 1)
-        guard case .audioResult(let requestId, _, _)? = got.first else { return XCTFail("expected audioResult, got \(got)") }
+        guard case .audioResult(let requestId, _, _)? = got.first else { return XCTFail("expected audioResult, got \(kinds(got))") }
         XCTAssertEqual(requestId, rid)
 
         await manager.setAudioReceiver(nil)
@@ -463,7 +486,7 @@ final class RelayAudioSessionTests: XCTestCase {
         let request = try JSONEncoder().encode(ClusterMessage.audioRequest(requestId: rid, model: model, language: "auto", pcm: pcm4))
         await connection.receiveRelayedClusterMessage(try session.encrypt(request))
         let inbound = await reader.value
-        guard let inbound, case .audioRequest = inbound else { return XCTFail("audioRequest not delivered, got \(String(describing: inbound))") }
+        guard let inbound, case .audioRequest = inbound else { return XCTFail("audioRequest not delivered, got \(inbound.map { kinds([$0]) } ?? "nothing")") }
         await manager.handleAudioMessage(inbound, on: .relayed(connection), fromPeer: gateway.nodeID)
 
         let all = await waitForSent(wire, count: 3)
@@ -664,7 +687,7 @@ final class RelayAudioSessionTests: XCTestCase {
         await connection.receiveRelayedClusterMessage(try JSONEncoder().encode(ClusterMessage.socksClose(SocksClosePayload(streamID: UUID()))))
         let delivered = await reader.value
         XCTAssertEqual(delivered.count, 1)
-        guard case .socksClose = delivered[0] else { return XCTFail("only the non-audio message is delivered, got \(delivered)") }
+        guard case .socksClose = delivered[0] else { return XCTFail("only the non-audio message is delivered, got \(kinds(delivered))") }
 
         let sent = await waitForSent(wire, count: 1)
         XCTAssertEqual(sent.count, 1, "one refusal, for the request only")

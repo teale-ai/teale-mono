@@ -42,7 +42,13 @@ public actor AudioTranscribeReceiver {
     public typealias Reply = @Sendable (ClusterMessage) async -> Void
     public typealias Log = @Sendable (String) -> Void
 
+    /// One accepted request. The runner belongs to it from start until the
+    /// runner has really returned (also after a cancel, a disconnect or a
+    /// timeout), so two runs never overlap. Every completion is matched by
+    /// `attempt`, never by the external request id, and each attempt gets at
+    /// most one terminal reply.
     private struct Job {
+        let attempt: UInt64
         let requestId: String
         let peer: String
         /// The connection the request came on; a disconnect matches on it, so
@@ -51,28 +57,33 @@ public actor AudioTranscribeReceiver {
         let byteCount: Int
         let task: Task<Void, Never>
         let reply: Reply
-        /// Frees the slot if the runner never returns.
+        /// Cancels the runner if it has not returned in time.
         var watchdog: Task<Void, Never>?
-        /// Set when the job was stopped by audioCancel or a disconnect; its
-        /// completion then sends nothing (the cancel already replied).
+        /// Stopped by audioCancel, a disconnect or the timeout: the runner is
+        /// cancelled and its outcome, when it comes, is not sent.
         var stopped: Bool = false
+        /// The attempt's one terminal reply has been sent (or, after a
+        /// disconnect, will never be).
+        var replied: Bool = false
     }
 
     private let transcriber: any AudioTranscriber
     private let log: Log
     private let jobTimeoutNanos: UInt64
     private var job: Job?
+    private var nextAttempt: UInt64 = 0
 
     /// - Parameter jobTimeout: a job still running after this long is
-    ///   cancelled, answered with audioError `timeout`, and its slot freed
-    ///   (a 30 s segment takes ~6 s on an M3 Ultra).
+    ///   cancelled and answered with audioError `timeout` (a 30 s segment
+    ///   takes ~6 s on an M3 Ultra). Its slot frees when the runner returns.
     public init(transcriber: any AudioTranscriber, log: Log? = nil, jobTimeout: TimeInterval = 120) {
         self.transcriber = transcriber
         self.log = log ?? { line in FileHandle.standardError.write(Data("[Audio] \(line)\n".utf8)) }
         self.jobTimeoutNanos = UInt64(max(jobTimeout, 0.001) * 1_000_000_000)
     }
 
-    /// The request id of the running job, if any.
+    /// The request id of the job that owns the runner, if any (also while a
+    /// stopped job's runner is still winding down).
     public var runningRequestId: String? { job?.requestId }
 
     // MARK: Entry points
@@ -85,7 +96,7 @@ public actor AudioTranscribeReceiver {
         case .audioRequest(let requestId, let model, let language, let pcm):
             await startJob(requestId: requestId, model: model, language: language, pcm: pcm, peer: peer, connection: connection ?? peer, reply: reply)
         case .audioCancel(let requestId):
-            await cancelJob(requestId: requestId, peer: peer, reply: reply)
+            await cancelJob(requestId: requestId, peer: peer)
         default:
             // audioHello / audioResult / audioError travel the other way.
             break
@@ -98,6 +109,7 @@ public actor AudioTranscribeReceiver {
     public func peerDisconnected(_ peer: String, connection: String? = nil) {
         guard var current = job, current.peer == peer, current.connection == (connection ?? peer), !current.stopped else { return }
         current.stopped = true
+        current.replied = true
         job = current
         current.task.cancel()
         log("requestId=\(current.requestId) bytes=\(current.byteCount) code=cancelled reason=disconnect")
@@ -106,8 +118,9 @@ public actor AudioTranscribeReceiver {
     // MARK: Validation
 
     /// Validate a request. Returns the decoded PCM, or the audioError code.
+    /// The request id must be a canonical lower-case UUID.
     public static func validate(requestId: String, model: String, language: String, pcm: String) -> Result<Data, AudioRequestRefusal> {
-        guard UUID(uuidString: requestId) != nil else { return .failure(.init(AudioErrorCode.invalidRequest)) }
+        guard isCanonicalRequestId(requestId) else { return .failure(.init(AudioErrorCode.invalidRequestId)) }
         guard model == AudioTranscribeV1.model else { return .failure(.init(AudioErrorCode.unsupportedModel)) }
         guard isValidLanguageField(language) else { return .failure(.init(AudioErrorCode.unsupportedLanguage)) }
         // Base64 of maxPCMBytes is 4 * ceil(max/3) characters; refuse longer
@@ -118,6 +131,12 @@ public actor AudioTranscribeReceiver {
         guard data.count <= AudioTranscribeV1.maxPCMBytes else { return .failure(.init(AudioErrorCode.tooLarge)) }
         guard data.count > 0, data.count % 2 == 0 else { return .failure(.init(AudioErrorCode.invalidAudio)) }
         return .success(data)
+    }
+
+    /// A UUID in its canonical lower-case text form.
+    static func isCanonicalRequestId(_ requestId: String) -> Bool {
+        guard let uuid = UUID(uuidString: requestId) else { return false }
+        return uuid.uuidString.lowercased() == requestId
     }
 
     /// `auto`, or a 2-3 letter lowercase language code (`pt`, `en`, `haw`).
@@ -134,7 +153,8 @@ public actor AudioTranscribeReceiver {
         switch Self.validate(requestId: requestId, model: model, language: language, pcm: pcm) {
         case .failure(let refusal):
             log("requestId=\(Self.loggable(requestId)) bytes=\(pcm.utf8.count / 4 * 3) duration_ms=0 code=\(refusal.code)")
-            await reply(.audioError(requestId: requestId, code: refusal.code))
+            // Everything the Mac sends carries a lower-case request id.
+            await reply(.audioError(requestId: requestId.lowercased(), code: refusal.code))
             return
         case .success(let data):
             audio = data
@@ -146,6 +166,8 @@ public actor AudioTranscribeReceiver {
             return
         }
 
+        nextAttempt += 1
+        let attempt = nextAttempt
         let languageHint: String? = language == AudioTranscribeV1.autoLanguage ? nil : language
         let transcriber = self.transcriber
         let byteCount = audio.count
@@ -161,44 +183,52 @@ public actor AudioTranscribeReceiver {
             } catch {
                 outcome = .failure(error)
             }
-            await self?.finishJob(requestId: requestId, started: started, outcome: outcome, reply: reply)
+            await self?.finishJob(attempt: attempt, started: started, outcome: outcome)
         }
-        job = Job(requestId: requestId, peer: peer, connection: connection, byteCount: byteCount, task: task, reply: reply)
+        job = Job(attempt: attempt, requestId: requestId, peer: peer, connection: connection, byteCount: byteCount, task: task, reply: reply)
         let timeoutNanos = jobTimeoutNanos
         job?.watchdog = Task { [weak self] in
             try? await Task.sleep(nanoseconds: timeoutNanos)
             guard !Task.isCancelled else { return }
-            await self?.timeOut(requestId: requestId, task: task)
+            await self?.timeOut(attempt: attempt)
         }
     }
 
-    /// The runner did not return in time: cancel it, answer `timeout`, and
-    /// free the slot now (a runner that ignores cancellation finishes in the
-    /// background; its late result is dropped).
-    private func timeOut(requestId: String, task: Task<Void, Never>) async {
-        guard let current = job, current.requestId == requestId, current.task == task else { return }
-        job = nil
-        task.cancel()
-        log("requestId=\(requestId) bytes=\(current.byteCount) code=timeout")
-        if !current.stopped {
-            await current.reply(.audioError(requestId: requestId, code: AudioErrorCode.timeout))
-        }
+    /// Send this attempt's one terminal reply, if it has none yet.
+    private func replyOnce(attempt: UInt64, _ message: ClusterMessage) async {
+        guard var current = job, current.attempt == attempt, !current.replied else { return }
+        current.replied = true
+        job = current
+        await current.reply(message)
     }
 
-    private func finishJob(requestId: String, started: Date, outcome: Result<AudioTranscription, Error>, reply: Reply) async {
-        guard let current = job, current.requestId == requestId else { return }
+    /// The runner did not return in time: cancel it and answer `timeout`.
+    /// The slot stays owned until the runner has really returned.
+    private func timeOut(attempt: UInt64) async {
+        guard var current = job, current.attempt == attempt, !current.stopped else { return }
+        current.stopped = true
+        job = current
+        current.task.cancel()
+        log("requestId=\(current.requestId) bytes=\(current.byteCount) code=timeout")
+        await replyOnce(attempt: attempt, .audioError(requestId: current.requestId, code: AudioErrorCode.timeout))
+    }
+
+    /// The runner of `attempt` returned: free the slot; send the outcome only
+    /// if the attempt was not stopped and has not replied.
+    private func finishJob(attempt: UInt64, started: Date, outcome: Result<AudioTranscription, Error>) async {
+        guard let current = job, current.attempt == attempt else { return }
         job = nil
         current.watchdog?.cancel()
         let ms = Int(Date().timeIntervalSince(started) * 1000)
-        if current.stopped {
-            // audioCancel already replied; a disconnect has no one to reply to.
-            log("requestId=\(requestId) bytes=\(current.byteCount) duration_ms=\(ms) code=stopped")
+        if current.stopped || current.replied {
+            log("requestId=\(current.requestId) bytes=\(current.byteCount) duration_ms=\(ms) code=stopped")
             return
         }
+        let message: ClusterMessage
         switch outcome {
         case .success(let transcription):
-            log("requestId=\(requestId) bytes=\(current.byteCount) duration_ms=\(ms) code=ok language=\(transcription.language)")
-            await reply(.audioResult(requestId: requestId, text: transcription.text, language: transcription.language))
+            log("requestId=\(current.requestId) bytes=\(current.byteCount) duration_ms=\(ms) code=ok language=\(transcription.language)")
+            message = .audioResult(requestId: current.requestId, text: transcription.text, language: transcription.language)
         case .failure(let error):
             let code: String
             switch error {
@@ -208,12 +238,14 @@ public actor AudioTranscribeReceiver {
             default: code = AudioErrorCode.internal
             }
             // The error's type only, never its message (it could quote text).
-            log("requestId=\(requestId) bytes=\(current.byteCount) duration_ms=\(ms) code=\(code) error_type=\(type(of: error))")
-            await reply(.audioError(requestId: requestId, code: code))
+            log("requestId=\(current.requestId) bytes=\(current.byteCount) duration_ms=\(ms) code=\(code) error_type=\(type(of: error))")
+            message = .audioError(requestId: current.requestId, code: code)
         }
+        // The slot is already free; this attempt had no reply yet.
+        await current.reply(message)
     }
 
-    private func cancelJob(requestId: String, peer: String, reply: Reply) async {
+    private func cancelJob(requestId: String, peer: String) async {
         guard var current = job, current.requestId == requestId, current.peer == peer, !current.stopped else {
             log("requestId=\(Self.loggable(requestId)) code=cancel_ignored reason=no_running_job")
             return
@@ -222,12 +254,12 @@ public actor AudioTranscribeReceiver {
         job = current
         current.task.cancel()
         log("requestId=\(requestId) bytes=\(current.byteCount) code=cancelled reason=audioCancel")
-        await reply(.audioError(requestId: requestId, code: AudioErrorCode.cancelled))
+        await replyOnce(attempt: current.attempt, .audioError(requestId: requestId, code: AudioErrorCode.cancelled))
     }
 
     /// A request id is logged only when it is a UUID (bounded, no payload).
     private static func loggable(_ requestId: String) -> String {
-        UUID(uuidString: requestId) != nil ? requestId : "<invalid>"
+        UUID(uuidString: requestId) != nil ? requestId.lowercased() : "<invalid>"
     }
 }
 
