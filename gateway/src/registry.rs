@@ -209,6 +209,13 @@ pub struct Registry {
     /// apart from `capabilities.loaded_models`, so an audio-only node is
     /// never chat supply and Whisper never enters the model index.
     audio_transcribe: DashMap<String, ()>,
+    /// Nodes whose latest heartbeat withdrew the audio capability. The hold
+    /// outlives discovery: the relay re-serves a node's SAVED registration
+    /// (relay/server.ts:80-89,189-198) and refreshes its lastSeen on any
+    /// traffic (server.ts:218-226), so a snapshot is no new advert. The
+    /// value is the first registration snapshot seen after the withdrawal
+    /// (None until one arrives), lastSeen removed.
+    audio_withdrawn: DashMap<String, Option<serde_json::Value>>,
 }
 
 /// Per-node live load, split by request weight (#247).
@@ -270,13 +277,66 @@ impl Registry {
             reliability,
             heavy_events: parking_lot::Mutex::new(std::collections::VecDeque::new()),
             audio_transcribe: DashMap::new(),
+            audio_withdrawn: DashMap::new(),
         })
+    }
+
+    /// A heartbeat from `node_id` (on any relay session): authoritative.
+    /// One with the advert restores audio supply and ends a withdrawal; one
+    /// without it withdraws the node until positive evidence of a newer
+    /// advert (this, or `audio_registration`).
+    pub(crate) fn audio_heartbeat(&self, node_id: &str, advertised: bool) {
+        if advertised {
+            self.audio_withdrawn.remove(node_id);
+        } else if self.devices.contains_key(node_id) {
+            self.audio_withdrawn.insert(node_id.to_string(), None);
+        }
+        self.set_audio_transcribe(node_id, advertised);
+    }
+
+    /// A discovery snapshot of `node_id`'s relay registration (`peer`, one
+    /// `discoverResponse` entry). Without a withdrawal it sets the audio bit.
+    /// After one, the snapshot is a newer registration only when it differs,
+    /// lastSeen aside, from the first snapshot seen after the withdrawal:
+    /// only the relay's register handler writes those fields
+    /// (relay/server.ts:134-144), and every snapshot is served after the
+    /// heartbeat that withdrew. An identical one is the saved registration
+    /// served again; the withdrawal holds.
+    pub(crate) fn audio_registration(&self, node_id: &str, peer: &serde_json::Value) {
+        let mut registration = peer.clone();
+        if let Some(fields) = registration.as_object_mut() {
+            fields.remove("lastSeen");
+        }
+        let newer = match self.audio_withdrawn.get_mut(node_id) {
+            None => true,
+            Some(mut held) => match held.as_ref() {
+                None => {
+                    *held = Some(registration);
+                    false
+                }
+                Some(baseline) => *baseline != registration,
+            },
+        };
+        if newer {
+            self.audio_withdrawn.remove(node_id);
+            let advertised = peer.get("capabilities").is_some_and(teale_protocol::audio::advertised);
+            self.set_audio_transcribe(node_id, advertised);
+        }
+    }
+
+    /// The relay broadcast `peerJoined` for `node_id`: it stored a
+    /// registration on a new socket (relay/server.ts:168,176-185; a re-register
+    /// on the same socket broadcasts nothing), after every message it
+    /// forwarded from the old one, the withdrawing heartbeat included. The
+    /// next snapshot is that registration, so it decides.
+    pub(crate) fn audio_rejoined(&self, node_id: &str) {
+        self.audio_withdrawn.remove(node_id);
     }
 
     /// Record whether `node_id`'s latest registration or heartbeat
     /// advertised `audio.transcribe.v1` under `audioCapabilities`. Ignored
     /// for a node the registry does not hold.
-    pub(crate) fn set_audio_transcribe(&self, node_id: &str, advertised: bool) {
+    fn set_audio_transcribe(&self, node_id: &str, advertised: bool) {
         if advertised && self.devices.contains_key(node_id) {
             self.audio_transcribe.insert(node_id.to_string(), ());
         } else {

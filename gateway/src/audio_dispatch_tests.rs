@@ -55,6 +55,59 @@ async fn heartbeat_mac(registry: &Arc<Registry>, relay: &RelayHandle, audio: boo
     })).await;
 }
 
+/// One `discoverResponse` entry as relay/server.ts:80-90 (`peerInfo`)
+/// serves it: the saved registration plus a lastSeen any traffic refreshes.
+fn snapshot(audio: bool, last_seen: f64) -> IncomingRelayMessage {
+    let mut capabilities = serde_json::to_value(caps(&[])).unwrap();
+    if audio {
+        capabilities["audioCapabilities"] = whisper_advert();
+    }
+    let peer = serde_json::json!({"nodeID": PEER, "publicKey": "mac-key", "wgPublicKey": null,
+        "displayName": "Mac Studio", "capabilities": capabilities, "lastSeen": last_seen,
+        "natType": "unknown", "endpoints": []});
+    IncomingRelayMessage::DiscoverResponse { peers: vec![peer] }
+}
+
+/// The Mac's heartbeatAck exactly as it builds one
+/// (WANManager.swift:902-907 at fd80aa93): `HeartbeatPayload(deviceID:,
+/// timestamp:)`, every other field its default, no audioCapabilities.
+fn mac_heartbeat_ack_json() -> Vec<u8> {
+    serde_json::to_vec(&serde_json::json!({"heartbeatAck": {"_0": {
+        "deviceID": "5B1F3C2E-8D7A-4E59-9C61-2A4B7D8E9F10", "timestamp": 787_000_000.0,
+        "thermalLevel": "nominal", "throttleLevel": 100, "loadedModels": [],
+        "isGenerating": false, "queueDepth": 0}}})).unwrap()
+}
+
+/// A relay message on a chat session (not the audio job's).
+async fn chat_data(registry: &Arc<Registry>, relay: &RelayHandle, message: &[u8]) {
+    inbound(registry, relay, IncomingRelayMessage::RelayData(RelayDataPayload {
+        from_node_id: PEER.into(), to_node_id: relay.node_id().into(),
+        session_id: "0d9c1f4e-7b2a-4c3d-9e8f-1a2b3c4d5e6f".into(), data: STANDARD.encode(message).into(),
+    })).await;
+}
+
+/// Whether a new job opens a relay session to the Mac (then drops it).
+async fn new_job_opens(dispatcher: &AudioDispatcher<'_>, out: &mut mpsc::UnboundedReceiver<Message>,
+    lifetime: &watch::Receiver<()>) -> bool {
+    let window = AuthorizedWindow::from_admission(TASK, "teale/audio-auto", 0, &[0;2], lifetime.clone()).unwrap();
+    let mut job = Box::pin(dispatcher.transcribe(window));
+    let opened = tokio::select! {
+        biased;
+        result = &mut job => { assert!(matches!(result, Err(Failure::Unavailable))); false }
+        event = out.recv() => {
+            let open: serde_json::Value = serde_json::from_str(event.unwrap().to_text().unwrap()).unwrap();
+            assert!(open["relayOpen"]["toNodeID"] == PEER);
+            true
+        }
+    };
+    drop(job);
+    if opened {
+        assert!(out.recv().await.unwrap().to_text().unwrap().contains("relayClose"));
+    }
+    assert!(out.try_recv().is_err());
+    opened
+}
+
 #[tokio::test(start_paused = true)]
 async fn mac_registration_without_chat_models_is_audio_supply_only() {
     let registry = Registry::new(ReliabilityConfig::default());
@@ -144,6 +197,168 @@ fn audio_frames_match_supplier_transport_vectors() {
     }
 }
 
+/// A job holds the slot (handshake done, hello not yet in) when the Mac's
+/// heartbeat on its chat session withdraws Whisper; `replay`: the relay then
+/// serves the same saved registration again. No audio leaves either way.
+async fn withdrawal_while_a_job_holds_its_slot(replay: bool) {
+    let registry = Registry::new(ReliabilityConfig::default());
+    let scheduler = Scheduler::new(SchedulerConfig::default());
+    let (relay, out) = relay_with_outbox(&Default::default());
+    let mut peer = Peer { relay: &relay, registry: &registry, out, id: String::new() };
+    peer.inbound(snapshot(true, 787_000_000.0)).await;
+    let identity = StaticSecret::from([11;32]);
+    let dispatcher = AudioDispatcher::new(&registry, &scheduler, &relay, PEER,
+        PublicKey::from(&StaticSecret::from([22;32])), &identity).unwrap();
+    let (_sender, lifetime) = watch::channel(());
+    let window = || AuthorizedWindow::from_admission(TASK, "teale/audio-auto", 0, &[0;2], lifetime.clone()).unwrap();
+    let client = async {
+        let open = peer.outgoing("relayOpen").await;
+        peer.id = open["sessionID"].as_str().unwrap().into();
+        peer.inbound(IncomingRelayMessage::RelayReady(peer.address())).await;
+        let msg1 = peer.packet().await;
+        let (msg2, keys, _) = noise::responder_complete(&StaticSecret::from([22;32]), &msg1[1..],
+            StaticSecret::from([33;32]), &[0;12]).unwrap();
+        let mut noise = noise::NoiseSession::new(keys);
+        let mut reply = vec![2];
+        reply.extend_from_slice(&msg2);
+        peer.data(&reply, peer.address()).await;
+        assert!(registry.in_flight(PEER) == 1);
+        chat_data(&registry, &relay, &mac_heartbeat_json(false)).await;
+        if replay {
+            // The identical relay snapshot, lastSeen included: no new register.
+            peer.inbound(snapshot(true, 787_000_000.0)).await;
+            peer.inbound(snapshot(true, 787_000_000.0)).await;
+        }
+        assert!(registry.audio_transcribe_supply(PEER).is_none());
+        peer.data(&noise.encrypt(FIXTURES.lines().next().unwrap().as_bytes()), peer.address()).await;
+        // No AudioRequest: the session closes with nothing sent after msg1.
+        peer.finish().await;
+    };
+    let (result, ()) = tokio::join!(dispatcher.transcribe(window()), client);
+    assert!(matches!(result, Err(Failure::Unavailable)));
+    // No new job opens the withdrawn Mac either.
+    let mut out = peer.out;
+    assert!(!new_job_opens(&dispatcher, &mut out, &lifetime).await);
+    assert!(registry.in_flight(PEER) == 0 && relay.audio.lock().is_none());
+    assert!(relay.ready_waiters.lock().is_empty() && relay.sessions.is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn withdrawal_mid_job_sends_no_audio_request() {
+    withdrawal_while_a_job_holds_its_slot(false).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn withdrawal_mid_job_holds_over_a_replayed_snapshot() {
+    withdrawal_while_a_job_holds_its_slot(true).await;
+}
+
+/// Shared set-up: a Mac that advertised Whisper, then withdrew it by
+/// heartbeat; the relay replays its saved registration with only lastSeen
+/// refreshed (relay/server.ts:218-226), over several discovery polls.
+async fn withdrawn_mac(registry: &Arc<Registry>, relay: &RelayHandle) {
+    inbound(registry, relay, snapshot(true, 787_000_000.0)).await;
+    assert!(registry.audio_transcribe_supply(PEER).is_some());
+    chat_data(registry, relay, &mac_heartbeat_json(false)).await;
+    assert!(registry.audio_transcribe_supply(PEER).is_none());
+    for tick in 1..=3 {
+        inbound(registry, relay, snapshot(true, 787_000_000.0 + 15.0 * f64::from(tick))).await;
+        assert!(registry.audio_transcribe_supply(PEER).is_none());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn withdrawal_holds_over_snapshots_with_only_last_seen_refreshed() {
+    let registry = Registry::new(ReliabilityConfig::default());
+    let scheduler = Scheduler::new(SchedulerConfig::default());
+    let (relay, mut out) = relay_with_outbox(&Default::default());
+    let identity = StaticSecret::from([11;32]);
+    let dispatcher = AudioDispatcher::new(&registry, &scheduler, &relay, PEER,
+        PublicKey::from(&StaticSecret::from([22;32])), &identity).unwrap();
+    let (_sender, lifetime) = watch::channel(());
+    withdrawn_mac(&registry, &relay).await;
+    // No relayOpen for a new job.
+    assert!(!new_job_opens(&dispatcher, &mut out, &lifetime).await);
+    // Other relay events change nothing: a chat-session heartbeatAck, a
+    // peerLeft-free relay flap's further snapshots.
+    chat_data(&registry, &relay, &mac_heartbeat_ack_json()).await;
+    inbound(&registry, &relay, snapshot(true, 787_000_100.0)).await;
+    assert!(!new_job_opens(&dispatcher, &mut out, &lifetime).await);
+    assert!(registry.in_flight(PEER) == 0 && relay.audio.lock().is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn withdrawal_ends_on_an_affirmative_heartbeat() {
+    let registry = Registry::new(ReliabilityConfig::default());
+    let scheduler = Scheduler::new(SchedulerConfig::default());
+    let (relay, mut out) = relay_with_outbox(&Default::default());
+    let identity = StaticSecret::from([11;32]);
+    let dispatcher = AudioDispatcher::new(&registry, &scheduler, &relay, PEER,
+        PublicKey::from(&StaticSecret::from([22;32])), &identity).unwrap();
+    let (_sender, lifetime) = watch::channel(());
+    withdrawn_mac(&registry, &relay).await;
+    chat_data(&registry, &relay, &mac_heartbeat_json(true)).await;
+    assert!(registry.audio_transcribe_supply(PEER).is_some());
+    // The hold is gone: the next snapshot rules as before, and a job opens.
+    inbound(&registry, &relay, snapshot(true, 787_000_200.0)).await;
+    assert!(new_job_opens(&dispatcher, &mut out, &lifetime).await);
+    // A later withdrawal holds again, over the same replayed snapshot.
+    chat_data(&registry, &relay, &mac_heartbeat_json(false)).await;
+    inbound(&registry, &relay, snapshot(true, 787_000_215.0)).await;
+    inbound(&registry, &relay, snapshot(true, 787_000_230.0)).await;
+    assert!(!new_job_opens(&dispatcher, &mut out, &lifetime).await);
+}
+
+#[tokio::test(start_paused = true)]
+async fn withdrawal_ends_on_a_new_registration() {
+    let registry = Registry::new(ReliabilityConfig::default());
+    let scheduler = Scheduler::new(SchedulerConfig::default());
+    let (relay, mut out) = relay_with_outbox(&Default::default());
+    let identity = StaticSecret::from([11;32]);
+    let dispatcher = AudioDispatcher::new(&registry, &scheduler, &relay, PEER,
+        PublicKey::from(&StaticSecret::from([22;32])), &identity).unwrap();
+    let (_sender, lifetime) = watch::channel(());
+
+    // (a) Same socket: the Mac's capability update after the withdrawal
+    // stored a registration without the advert (the first snapshot after it),
+    // then it re-registers WITH it: the relay's saved fields changed.
+    inbound(&registry, &relay, snapshot(true, 787_000_000.0)).await;
+    chat_data(&registry, &relay, &mac_heartbeat_json(false)).await;
+    inbound(&registry, &relay, snapshot(false, 787_000_015.0)).await;
+    assert!(registry.audio_transcribe_supply(PEER).is_none());
+    inbound(&registry, &relay, snapshot(true, 787_000_030.0)).await;
+    assert!(registry.audio_transcribe_supply(PEER).is_some());
+    assert!(new_job_opens(&dispatcher, &mut out, &lifetime).await);
+
+    // (b) New socket: the Mac reconnects and registers the same fields; the
+    // relay broadcasts peerJoined (server.ts:176-185), then serves it.
+    chat_data(&registry, &relay, &mac_heartbeat_json(false)).await;
+    inbound(&registry, &relay, snapshot(true, 787_000_045.0)).await;
+    assert!(registry.audio_transcribe_supply(PEER).is_none());
+    inbound(&registry, &relay, IncomingRelayMessage::parse(
+        &serde_json::json!({"peerJoined": {"nodeID": PEER, "displayName": "Mac Studio"}}).to_string()).unwrap()).await;
+    inbound(&registry, &relay, snapshot(true, 787_000_060.0)).await;
+    assert!(registry.audio_transcribe_supply(PEER).is_some());
+    assert!(new_job_opens(&dispatcher, &mut out, &lifetime).await);
+}
+
+#[tokio::test(start_paused = true)]
+async fn mac_heartbeat_ack_is_neither_advert_nor_withdrawal() {
+    let registry = Registry::new(ReliabilityConfig::default());
+    let (relay, _out) = relay_with_outbox(&Default::default());
+    register_mac(&registry, &relay, true).await;
+    chat_data(&registry, &relay, &mac_heartbeat_ack_json()).await;
+    assert!(registry.audio_transcribe_supply(PEER).is_some(), "the bare ack withdrew Whisper");
+    // An ordinary heartbeat's omission stays authoritative, and an ack does
+    // not restore what it withdrew.
+    chat_data(&registry, &relay, &mac_heartbeat_json(false)).await;
+    assert!(registry.audio_transcribe_supply(PEER).is_none());
+    let mut ack: serde_json::Value = serde_json::from_slice(&mac_heartbeat_ack_json()).unwrap();
+    ack["heartbeatAck"]["_0"]["audioCapabilities"] = whisper_advert();
+    chat_data(&registry, &relay, &serde_json::to_vec(&ack).unwrap()).await;
+    assert!(registry.audio_transcribe_supply(PEER).is_none(), "an ack restored Whisper");
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Case {
     Success, Refused(ErrorCode), WrongReady, WrongSender, WrongDestination, WrongSession,
@@ -151,8 +366,15 @@ enum Case {
     Timeout, Close, RelayLoss, Truncated, Oversized, Replay, DuplicateField, Flood,
     // The Mac's 15 s heartbeat loop writes on every connected peer, the
     // gateway's audio session included: one lands mid-job, with or without
-    // the audio advert.
+    // the audio advert (and an audioHello from a Whisper reload).
     HeartbeatMidJob, WithdrawMidJob,
+    // Five heartbeats back to back, then the reply; heartbeats every 14 s
+    // and no reply (the job still ends at its original 60 s deadline).
+    HeartbeatBurst, HeartbeatsPastDeadline,
+    // Mid-job, before the reply: a reply to another request id, a message
+    // type the Mac never sends unprompted (modelQuery; heartbeatAck), a frame
+    // that does not decode. Each fails the job at once.
+    OtherIdMidJob, UnknownTypeMidJob, AckMidJob, BadFrameMidJob,
 }
 
 struct Peer<'a> {
@@ -250,15 +472,20 @@ impl Peer<'_> {
         }
         // Sealed in send order: the counters must run 1, 2, 3, ...
         let before: Vec<Vec<u8>> = match case {
-            Case::HeartbeatMidJob => {
-                let other = Frame::AudioResult { request_id: "3f8e2a71-5c4d-4b6e-9a1f-7d2c8b0e4a95".into(),
-                    text: "Outro.".into(), language: Language::Pt }.encode().unwrap();
-                vec![noise.encrypt(&mac_heartbeat_json(true)), noise.encrypt(&other),
-                    noise.encrypt(br#"{"modelQuery":{"_0":{"requestID":"x"}}}"#)]
-            }
+            Case::HeartbeatMidJob => vec![noise.encrypt(&mac_heartbeat_json(true)),
+                noise.encrypt(FIXTURES.lines().next().unwrap().as_bytes())],
             Case::WithdrawMidJob => vec![noise.encrypt(&mac_heartbeat_json(false))],
+            Case::HeartbeatBurst | Case::HeartbeatsPastDeadline =>
+                (0..5).map(|_| noise.encrypt(&mac_heartbeat_json(true))).collect(),
+            Case::OtherIdMidJob => vec![noise.encrypt(&Frame::AudioResult {
+                request_id: "3f8e2a71-5c4d-4b6e-9a1f-7d2c8b0e4a95".into(),
+                text: "Outro.".into(), language: Language::Pt }.encode().unwrap())],
+            Case::UnknownTypeMidJob => vec![noise.encrypt(br#"{"modelQuery":{"_0":{"requestID":"x"}}}"#)],
+            Case::AckMidJob => vec![noise.encrypt(&mac_heartbeat_ack_json())],
+            Case::BadFrameMidJob => vec![noise.encrypt(br#"{"audioResult":{"requestId":"#)],
             _ => vec![],
         };
+        let spacing = std::time::Duration::from_millis(if case == Case::HeartbeatsPastDeadline { 14_000 } else { 10 });
         let mut data = noise.encrypt(&json);
         let behind = (case == Case::HeartbeatMidJob).then(|| noise.encrypt(&mac_heartbeat_json(true)));
         match case {
@@ -281,7 +508,7 @@ impl Peer<'_> {
                     // Arrive spread in time, as they would from the Mac (the
                     // inbox holds 2 unread packets; a burst of 3 fails the job).
                     self.data(packet, self.address()).await;
-                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                    tokio::time::sleep(spacing).await;
                 }
                 self.data(&data, address).await;
                 if let Some(behind) = &behind {
@@ -295,7 +522,7 @@ impl Peer<'_> {
                 }
             }
         }
-        if !matches!(case, Case::Success | Case::Refused(_) | Case::HeartbeatMidJob) {
+        if !matches!(case, Case::Success | Case::Refused(_) | Case::HeartbeatMidJob | Case::HeartbeatBurst) {
             let cancel = self.packet().await;
             let json = noise.decrypt(&cancel).unwrap();
             assert!(matches!(Frame::decode(&json, MAX_REPLY), Ok(Frame::AudioCancel { request_id: id }) if id == request_id));
@@ -312,7 +539,8 @@ async fn exchange_and_cleanup_over_existing_relay_events() {
         Case::WrongSession, Case::WrongPin, Case::ShortHandshake, Case::PlainHello, Case::Billed,
         Case::WrongId, Case::Revoke, Case::DropCaller, Case::Timeout, Case::Close, Case::RelayLoss,
         Case::Truncated, Case::Oversized, Case::Replay, Case::Flood,
-        Case::HeartbeatMidJob, Case::WithdrawMidJob].into_iter()
+        Case::HeartbeatMidJob, Case::WithdrawMidJob, Case::HeartbeatBurst, Case::HeartbeatsPastDeadline,
+        Case::OtherIdMidJob, Case::UnknownTypeMidJob, Case::AckMidJob, Case::BadFrameMidJob].into_iter()
         .chain(ErrorCode::ALL.map(Case::Refused));
     for case in cases {
         let registry = Registry::new(ReliabilityConfig::default());
@@ -325,17 +553,28 @@ async fn exchange_and_cleanup_over_existing_relay_events() {
         let (sender, lifetime) = watch::channel(());
         let window = AuthorizedWindow::from_admission(TASK, "teale/audio-auto", 0, &[0;2], lifetime).unwrap();
         let (abort, aborted) = oneshot::channel();
+        let start = tokio::time::Instant::now();
         let job = async {
-            tokio::select! {
+            let result = tokio::select! {
                 biased;
                 Ok(()) = aborted => Err(Failure::Cancelled),
                 result = dispatcher.transcribe(window) => result,
-            }
+            };
+            (result, start.elapsed())
         };
         let mut peer = Peer { relay: &relay, registry: &registry, out, id: String::new() };
-        let (result, ()) = tokio::join!(job, peer.simulate(case, sender, abort));
-        if matches!(case, Case::Success | Case::HeartbeatMidJob) {
-            assert!(matches!(result, Ok(t) if t.text == "Olá." && t.language == Language::Pt));
+        let ((result, elapsed), ()) = tokio::join!(job, peer.simulate(case, sender, abort));
+        if matches!(case, Case::Success | Case::HeartbeatMidJob | Case::HeartbeatBurst) {
+            assert!(matches!(result, Ok(t) if t.text == "Olá." && t.language == Language::Pt), "{case:?}");
+        } else if matches!(case, Case::OtherIdMidJob | Case::UnknownTypeMidJob | Case::AckMidJob | Case::BadFrameMidJob) {
+            // At once, not by the timeout (which is Unavailable, at 60 s).
+            assert!(matches!(result, Err(Failure::Invalid)), "{case:?}");
+            assert!(elapsed < std::time::Duration::from_secs(1), "{case:?} took {elapsed:?}");
+        } else if case == Case::HeartbeatsPastDeadline {
+            // Skipped heartbeats (the last at 56 s) never extend the deadline.
+            assert!(matches!(result, Err(Failure::Unavailable)));
+            let deadline = std::time::Duration::from_secs(60);
+            assert!(elapsed >= deadline && elapsed < deadline + std::time::Duration::from_secs(1), "{elapsed:?}");
         } else if case == Case::WithdrawMidJob {
             // The heartbeat withdrew Whisper: the job's result is not used.
             assert!(matches!(result, Err(Failure::Unavailable)));
@@ -367,7 +606,7 @@ async fn admission_and_identity_gates_precede_relay_open() {
     let window = || AuthorizedWindow::from_admission(TASK,"teale/audio-auto",0,&[0;2],live.clone()).unwrap();
     // Audio supply, but not the pinned node id.
     registry.upsert_device("other-id".into(), PEER.into(), caps(&[]));
-    registry.set_audio_transcribe("other-id", true);
+    registry.audio_heartbeat("other-id", true);
     assert!(dispatcher.transcribe(window()).await.is_err());
     // The pinned node with a chat model only, or with Whisper only in
     // loadedModels: neither advertises the audio capability.
@@ -377,7 +616,7 @@ async fn admission_and_identity_gates_precede_relay_open() {
     assert!(dispatcher.transcribe(window()).await.is_err());
     // Advertised, but probation, or departed.
     registry.upsert_device_with_tier(PEER.into(), "test".into(), caps(&[]), false, true);
-    registry.set_audio_transcribe(PEER, true);
+    registry.audio_heartbeat(PEER, true);
     assert!(dispatcher.transcribe(window()).await.is_err());
     registry.upsert_device(PEER.into(), "test".into(), caps(&[]));
     registry.mark_departed(PEER);

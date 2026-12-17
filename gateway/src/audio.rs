@@ -3,7 +3,7 @@
 use base64::{engine::general_purpose::STANDARD, Engine};
 use std::time::Duration;
 use teale_protocol::audio::{self, Failure, Frame, Language, TASK};
-use teale_protocol::RelayDataPayload;
+use teale_protocol::{ClusterMessage, RelayDataPayload};
 use tokio::sync::{mpsc, oneshot, watch};
 use uuid::Uuid;
 use x25519_dalek::{PublicKey, StaticSecret};
@@ -241,22 +241,33 @@ impl<'a> AudioDispatcher<'a> {
         Ok(())
     }
 
-    /// One decrypted packet while job `id` waits: Some for that request's
-    /// audioResult or audioError (the reply); None for anything else (a
-    /// heartbeat, whose audio advert is applied at once, any other message
-    /// type, another request id), which the caller skips. A malformed
-    /// audioResult or audioError is Invalid.
+    /// One authenticated packet (decrypted, in counter order) while job
+    /// `id` waits. Only a control message the Mac sends unprompted on this
+    /// session is skipped (None); only this request's audioResult or
+    /// audioError is the reply (Some). Skipped, at fd80aa93:
+    /// - `heartbeat`: the Mac's loop writes one to every connected peer,
+    ///   this relay session included (mac-app/Sources/WANKit/WANManager.swift:1285-1297);
+    ///   its advert is applied at once.
+    /// - `audioHello`: re-announced on every authenticated relay session when
+    ///   a Whisper receiver is installed (WANManager.swift:327-336).
+    ///
+    /// Anything else fails the job at once (Invalid): a reply with another
+    /// request id, any other message type (a heartbeatAck too: this gateway
+    /// sends no heartbeat here, WANManager.swift:894-907) or a frame that
+    /// does not decode.
     fn reply_for(&self, plain: &[u8], id: &str) -> Result<Option<Frame>, Failure> {
-        if let Some(advertised) = audio::heartbeat(plain) {
-            self.registry.set_audio_transcribe(self.peer, advertised);
+        if let (Some(ClusterMessage::Heartbeat(_)), Some(advertised)) =
+            (ClusterMessage::parse(plain), audio::heartbeat(plain))
+        {
+            self.registry.audio_heartbeat(self.peer, advertised);
             return Ok(None);
         }
-        match Frame::decode(plain, audio::MAX_REPLY) {
-            Ok(frame) if matches!(&frame, Frame::AudioResult { request_id, .. }
-                | Frame::AudioError { request_id, .. } if request_id == id) => Ok(Some(frame)),
-            Ok(_) => Ok(None),
-            Err(_) if audio::names_reply(plain) => Err(Failure::Invalid),
-            Err(_) => Ok(None),
+        let frame = Frame::decode(plain, audio::MAX_REPLY).map_err(|_| Failure::Invalid)?;
+        match &frame {
+            Frame::AudioHello { .. } => Ok(None),
+            Frame::AudioResult { request_id, .. } | Frame::AudioError { request_id, .. }
+                if request_id == id => Ok(Some(frame)),
+            _ => Err(Failure::Invalid),
         }
     }
 
@@ -297,10 +308,10 @@ impl<'a> AudioDispatcher<'a> {
         let id = id.to_string();
         session.outstanding = Some(id.clone());
         // The Mac counts this session among its connected peers, so its
-        // heartbeat loop (and any other sender of its) writes here too,
-        // encrypted, in counter order. Only this request's audioResult or
-        // audioError is the reply; anything else is skipped, and the job's
-        // own timeout bounds the wait.
+        // heartbeat loop writes here too, encrypted, in counter order.
+        // `reply_for` skips only its expected unprompted control messages;
+        // skipped frames never extend the job's original deadline, which
+        // `transcribe` holds over this whole exchange.
         let mut counter = 1;
         let response = loop {
             let plain = session.open(packets, audio::MAX_REPLY, counter).await?;

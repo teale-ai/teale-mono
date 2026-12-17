@@ -592,15 +592,17 @@ async fn handle_incoming(
                     employee,
                     probation,
                 );
-                // Audio rides `audioCapabilities`, never `loadedModels`.
-                registry
-                    .set_audio_transcribe(node_id, teale_protocol::audio::advertised(caps_json));
+                // Audio rides `audioCapabilities`, never `loadedModels`; a
+                // heartbeat's withdrawal outlives a re-served registration.
+                registry.audio_registration(node_id, &peer);
             }
             update_eligible_gauges(registry);
         }
         IncomingRelayMessage::PeerJoined(p) => {
             debug!(node = p.node_id, "peerJoined");
-            // A full capability update will arrive on the next discover.
+            // A full capability update will arrive on the next discover; it
+            // is a new registration, so it decides the audio advert.
+            registry.audio_rejoined(&p.node_id);
         }
         IncomingRelayMessage::PeerLeft(p) => {
             info!(node = p.node_id, "peerLeft");
@@ -628,16 +630,13 @@ async fn handle_incoming(
                 debug!("relayData: unparseable ClusterMessage");
                 return;
             };
-            if matches!(
-                msg,
-                ClusterMessage::Heartbeat(_) | ClusterMessage::HeartbeatAck(_)
-            ) {
-                // Every heartbeat restates the audio capability: one without
-                // it withdraws the node from audio dispatch at once.
-                registry.set_audio_transcribe(
-                    &d.from_node_id,
-                    teale_protocol::audio::heartbeat_advertised(&raw),
-                );
+            // Every heartbeat restates the audio capability: one without it
+            // withdraws the node from audio dispatch at once. A heartbeatAck
+            // is neither (the Mac builds it from defaults).
+            if let (ClusterMessage::Heartbeat(_), Some(advertised)) =
+                (&msg, teale_protocol::audio::heartbeat(&raw))
+            {
+                registry.audio_heartbeat(&d.from_node_id, advertised);
             }
             dispatch_cluster(
                 msg,
