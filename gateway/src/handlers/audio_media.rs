@@ -192,7 +192,7 @@ pub(super) async fn check_ogg(mut data: &[u8]) -> Result<(), Failure> {
             pos = next;
         }
         pending = laces.last() == Some(&255);
-        if flags & 4 != 0 {
+        if flags & 4 != 0 || end == data.len() {
             return if end == data.len() && !pending && packets > 2 {
                 Ok(())
             } else {

@@ -195,6 +195,56 @@ async fn pinned_portuguese_ogg_reaches_inference_and_returns_one_free_result() {
     assert_eq!(grant.slot.available_permits(), 1);
 }
 
+fn set_page_checksum(page: &mut [u8]) {
+    page[22..26].fill(0);
+    let mut crc = 0u32;
+    for &byte in page.iter() {
+        crc ^= u32::from(byte) << 24;
+        for _ in 0..8 {
+            crc = (crc << 1) ^ if crc >> 31 != 0 { 0x04c1_1db7 } else { 0 };
+        }
+    }
+    page[22..26].copy_from_slice(&crc.to_le_bytes());
+}
+
+#[tokio::test]
+async fn whatsapp_opus_without_eos_requires_a_complete_final_page_and_packet() {
+    let (grant, peer, _sender) = setup(0);
+    let mut note = fixture(PT_DIR, PT[0]).to_vec();
+    let last = note.windows(4).rposition(|bytes| bytes == b"OggS").unwrap();
+    assert_eq!(note[last + 5] & 4, 4);
+    note[last + 5] &= !4;
+    note[40..44].copy_from_slice(&48_000u32.to_le_bytes());
+    set_page_checksum(&mut note[..47]);
+    set_page_checksum(&mut note[last..]);
+
+    let mut corrupt = note.clone();
+    *corrupt.last_mut().unwrap() ^= 1;
+    let mut unfinished = note.clone();
+    let lace = last + 26 + usize::from(unfinished[last + 26]);
+    unfinished.resize(unfinished.len() + 255 - usize::from(unfinished[lace]), 0);
+    unfinished[lace] = 255;
+    set_page_checksum(&mut unfinished[last..]);
+    for bad in [
+        corrupt,
+        unfinished,
+        note[..note.len() - 1].to_vec(),
+        [&note[..], b"junk"].concat(),
+        note.repeat(2),
+    ] {
+        let (status, _) = run(request(&grant, bad.len(), Body::from(bad))).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    }
+    assert_eq!(peer.calls.load(Ordering::SeqCst), 0);
+    let (status, result) = run(request(&grant, note.len(), chunks(note.into()))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        result,
+        json!({"status":"ok", "text":"Olá.", "language":"pt", "cost":0})
+    );
+    assert_eq!(peer.calls.load(Ordering::SeqCst), 1);
+}
+
 #[tokio::test]
 async fn auth_and_framing_reject_before_polling_body() {
     let (grant, peer, _sender) = setup(0);
