@@ -7,6 +7,7 @@ use tokio::{
 };
 
 const WINDOW: usize = 16 * 16_000 * 2;
+const LOOKAHEAD: usize = WINDOW / 2;
 
 // V11's 20 ms frames, level/crossing modulation and periodicity screen.
 // Ambiguous windows terminate the note before dispatch.
@@ -335,7 +336,7 @@ pub(super) async fn decode(
             input.shutdown().await.map_err(|_| Failure::Invalid)
         };
         let consume = async {
-            let mut window = vec![0; WINDOW];
+            let mut window = vec![0; WINDOW + LOOKAHEAD];
             let mut filled = 0;
             let mut seen = false;
             loop {
@@ -351,15 +352,20 @@ pub(super) async fn decode(
                 }
                 filled += n;
                 seen = true;
-                if filled == WINDOW {
-                    note.submit(&window, grant, lifetime).await?;
-                    filled = 0;
+                if filled == window.len() {
+                    note.submit(&window[..WINDOW], grant, lifetime).await?;
+                    window.copy_within(WINDOW.., 0);
+                    filled = LOOKAHEAD;
                 }
             }
             if !validate_only && !seen {
                 return Err(Failure::Invalid);
             }
-            if filled != 0 {
+            if filled > WINDOW {
+                let half = (filled / 4) * 2;
+                note.submit(&window[..half], grant, lifetime).await?;
+                note.submit(&window[half..filled], grant, lifetime).await?;
+            } else if filled != 0 {
                 note.submit(&window[..filled], grant, lifetime).await?;
             }
             Ok(())
@@ -371,6 +377,7 @@ pub(super) async fn decode(
         let status = child.wait().await.map_err(|_| Failure::Unavailable)?;
         processing?;
         if !status.success() {
+            tracing::warn!("audio rejected: decoder");
             return Err(Failure::Invalid);
         }
     }
