@@ -473,7 +473,7 @@ async fn main() -> anyhow::Result<()> {
                     Level::INFO,
                     "http",
                     method = %req.method(),
-                    uri = %req.uri(),
+                    uri = %req.uri().path(),
                 )
             }),
         );
