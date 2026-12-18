@@ -200,7 +200,9 @@ async fn relay_connection(stream: TcpStream, conn: u64, peers: Peers) -> Result<
     });
     let mut node: Option<String> = None;
     while let Some(message) = read.next().await {
-        let text = match message? {
+        // A disconnected socket must also run the peerLeft cleanup below.
+        let Ok(message) = message else { break };
+        let text = match message {
             Message::Text(t) => t.to_string(),
             Message::Binary(b) => String::from_utf8_lossy(&b).into_owned(),
             Message::Close(_) => break,
@@ -404,6 +406,10 @@ async fn mac(
     }}});
     write.send(text_message(&register)).await?;
     let mut sessions: HashMap<String, MacSession> = HashMap::new();
+    // Faults are confined to the simulated receiver, after it authenticated
+    // the request and before its single encrypted result reaches the relay.
+    let control = std::env::var_os("MOCK_AUDIO_CONTROL");
+    let mut previous = String::new();
     while let Some(message) = read.next().await {
         let text = match message? {
             Message::Text(t) => t.to_string(),
@@ -446,6 +452,28 @@ async fn mac(
                 };
                 let bytes = STANDARD.decode(payload["data"].as_str().unwrap_or_default())?;
                 let replies = mac_packet(session, &secret, &gateway_pin, &bytes)?;
+                if let Some(path) = control.as_ref().filter(|_| replies.len() == 1) {
+                    let mode = std::fs::read_to_string(path)?;
+                    match mode.trim() {
+                        "hold" => {
+                            println!("[mac] holding result");
+                            while std::fs::read_to_string(path)?.trim() == "hold" {
+                                tokio::time::sleep(Duration::from_millis(20)).await;
+                            }
+                        }
+                        "stall" => {
+                            println!("[mac] withholding result");
+                            continue;
+                        }
+                        "drop-second" if previous == mode => {
+                            println!("[mac] disconnecting during second window");
+                            return Ok(());
+                        }
+                        "drop-second" | "normal" => {}
+                        _ => bail!("unknown mock audio control"),
+                    }
+                    previous = mode;
+                }
                 for reply in replies {
                     let data = json!({"relayData": {"_0": {"fromNodeID": node_id, "toNodeID": from,
                         "sessionID": session_id, "data": STANDARD.encode(reply)}}});

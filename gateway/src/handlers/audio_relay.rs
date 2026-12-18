@@ -19,9 +19,41 @@ use x25519_dalek::{PublicKey, StaticSecret};
 struct Settings {
     supplier_id: String,
     supplier_public_hex: String,
+    #[serde(default)]
+    backups: Vec<SupplierSettings>,
     gateway_secret_hex: String,
     grant_sha256: String,
     expires_unix: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SupplierSettings {
+    supplier_id: String,
+    supplier_public_hex: String,
+}
+
+impl Settings {
+    fn suppliers(&self) -> anyhow::Result<Vec<SupplierSettings>> {
+        // Bound simultaneous uploads and decoders on the gateway.
+        anyhow::ensure!(self.backups.len() < 4);
+        let mut ids = std::collections::HashSet::new();
+        let mut keys = std::collections::HashSet::new();
+        let mut suppliers = Vec::new();
+        for (id, key) in std::iter::once((&self.supplier_id, &self.supplier_public_hex)).chain(
+            self.backups
+                .iter()
+                .map(|s| (&s.supplier_id, &s.supplier_public_hex)),
+        ) {
+            anyhow::ensure!(!id.trim().is_empty() && ids.insert(id.to_ascii_lowercase()));
+            anyhow::ensure!(keys.insert(decode(key)?));
+            suppliers.push(SupplierSettings {
+                supplier_id: id.clone(),
+                supplier_public_hex: key.clone(),
+            });
+        }
+        Ok(suppliers)
+    }
 }
 
 #[derive(Deserialize)]
@@ -58,12 +90,15 @@ fn active_pair(pool: &DbPool, network: &str, requester: &str, supplier: &str, ke
 }
 
 impl PinSettings {
-    fn parse(raw: &[u8], pilot: [u8; 32], supplier: &str) -> anyhow::Result<Self> {
+    fn parse(raw: &[u8], pilot: [u8; 32], suppliers: &[SupplierSettings]) -> anyhow::Result<Self> {
         let settings: Self = serde_json::from_slice(raw)
             .map_err(|_| anyhow::anyhow!("invalid private audio configuration"))?;
         anyhow::ensure!(uuid::Uuid::parse_str(&settings.pin_id)?.to_string() == settings.pin_id);
         anyhow::ensure!((1..=64).contains(&settings.requesters.len()));
-        let mut devices = std::collections::HashSet::from([decode(supplier)?]);
+        let mut devices = std::collections::HashSet::new();
+        for supplier in suppliers {
+            anyhow::ensure!(devices.insert(decode(&supplier.supplier_id)?));
+        }
         let mut grants = std::collections::HashSet::from([pilot]);
         for requester in &settings.requesters {
             let device = decode(&requester.device_id)?;
@@ -166,9 +201,10 @@ fn configured_grants(
         serde_json::from_slice(raw).map_err(|_| anyhow::anyhow!("invalid audio configuration"))?;
     let expires = expiry(settings.expires_unix, SystemTime::now());
     let verifier = decode(&settings.grant_sha256)?;
+    let suppliers: Arc<[SupplierSettings]> = settings.suppliers()?.into();
     let mut policies = Vec::new();
     if let Some(raw) = network {
-        let config = PinSettings::parse(raw, verifier, &settings.supplier_id)?;
+        let config = PinSettings::parse(raw, verifier, &suppliers)?;
         let db = state
             .db
             .as_ref()
@@ -176,11 +212,18 @@ fn configured_grants(
         for requester in config.requesters {
             let pool = db.clone();
             let network = config.pin_id.clone();
-            let supplier = settings.supplier_id.clone();
-            let key = settings.supplier_public_hex.clone();
+            let candidates = suppliers.clone();
             let digest = decode(&requester.grant_sha256)?;
-            let active =
-                move || active_pair(&pool, &network, &requester.device_id, &supplier, &key);
+            let active = move |i: usize| {
+                let supplier = &candidates[i];
+                active_pair(
+                    &pool,
+                    &network,
+                    &requester.device_id,
+                    &supplier.supplier_id,
+                    &supplier.supplier_public_hex,
+                )
+            };
             policies.push((digest, Access::Member(Arc::new(active))));
         }
     }
@@ -190,22 +233,26 @@ fn configured_grants(
         expires.unwrap_or_else(|_| Instant::now())
     };
     policies.push((verifier, Access::Pilot(deadline)));
-    let supplier = Supplier {
-        state: state.clone(),
-        id: settings.supplier_id,
-        pin: PublicKey::from(decode(&settings.supplier_public_hex)?),
-        identity: StaticSecret::from(decode(&settings.gateway_secret_hex)?),
-    };
-    anyhow::ensure!(
-        supplier.pin != PublicKey::from(&supplier.identity),
-        "invalid supplier pin"
-    );
-    supplier
-        .dispatcher()
-        .map_err(|_| anyhow::anyhow!("invalid audio supplier"))?;
+    let mut peers: Vec<Arc<dyn AudioPeer>> = Vec::new();
+    for entry in suppliers.iter() {
+        let supplier = Supplier {
+            state: state.clone(),
+            id: entry.supplier_id.clone(),
+            pin: PublicKey::from(decode(&entry.supplier_public_hex)?),
+            identity: StaticSecret::from(decode(&settings.gateway_secret_hex)?),
+        };
+        anyhow::ensure!(
+            supplier.pin != PublicKey::from(&supplier.identity),
+            "invalid supplier pin"
+        );
+        supplier
+            .dispatcher()
+            .map_err(|_| anyhow::anyhow!("invalid audio supplier"))?;
+        peers.push(Arc::new(supplier));
+    }
     let (revoke, lifetime) = watch::channel(());
-    let slot = Arc::new(Semaphore::new(1));
-    let peer = Arc::new(supplier);
+    let slot = Arc::new(Semaphore::new(peers.len()));
+    let peers: Arc<[_]> = peers.into();
     let grants = policies
         .into_iter()
         .map(|(verifier, access)| {
@@ -218,7 +265,7 @@ fn configured_grants(
                 access,
                 lifetime: lifetime.clone(),
                 slot: slot.clone(),
-                peer: peer.clone(),
+                peers: peers.clone(),
             })
         })
         .collect::<Vec<_>>();
@@ -257,12 +304,17 @@ mod tests {
                 .unwrap()
         };
         let valid = |members: &[(&str, &str)]| {
-            PinSettings::parse(&config(members), [0x11; 32], &"22".repeat(32)).is_ok()
+            let suppliers = ["22", "77"].map(|id| SupplierSettings {
+                supplier_id: id.repeat(32),
+                supplier_public_hex: "88".repeat(32),
+            });
+            PinSettings::parse(&config(members), [0x11; 32], &suppliers).is_ok()
         };
         assert!(valid(&[("33", "44"), ("55", "66")]));
         assert!(!valid(&[]));
         assert!(!valid(&[("33", "11")]));
         assert!(!valid(&[("22", "44")]));
+        assert!(!valid(&[("77", "44")]));
         assert!(!valid(&[("33", "00")]));
         assert!(!valid(&[("33", "44"), ("33", "66")]));
         assert!(!valid(&[("33", "ab"), ("55", "AB")]));
@@ -300,6 +352,31 @@ mod tests {
         assert!(check());
         pins::remove_member(&pool, &network, "user", "owner").unwrap();
         assert!(!check());
+    }
+
+    #[test]
+    fn single_supplier_settings_and_distinct_ordered_backups() {
+        let mut settings: Settings = serde_json::from_value(serde_json::json!({
+            "supplier_id": "first",
+            "supplier_public_hex": "aa".repeat(32),
+            "gateway_secret_hex": "bb".repeat(32),
+            "grant_sha256": "cc".repeat(32),
+            "expires_unix": 1
+        }))
+        .unwrap();
+        assert_eq!(settings.suppliers().unwrap().len(), 1);
+        settings.backups.push(SupplierSettings {
+            supplier_id: "second".into(),
+            supplier_public_hex: "dd".repeat(32),
+        });
+        let ordered = settings.suppliers().unwrap();
+        assert_eq!(ordered[0].supplier_id, "first");
+        assert_eq!(ordered[1].supplier_id, "second");
+        settings.backups[0].supplier_id = "first".into();
+        assert!(settings.suppliers().is_err());
+        settings.backups[0].supplier_id = "second".into();
+        settings.backups[0].supplier_public_hex = "AA".repeat(32);
+        assert!(settings.suppliers().is_err());
     }
 
     #[test]

@@ -65,9 +65,8 @@ pub struct AudioDispatcher<'a> {
     identity: &'a StaticSecret,
 }
 
-// One slot across all dispatchers sharing the gateway's relay handle.
+// The relay indexes these by session ID. Only one session can own a peer.
 pub(crate) struct Inbox {
-    id: String,
     peer: String,
     packets: mpsc::Sender<Vec<u8>>,
     failure: Option<oneshot::Sender<()>>,
@@ -83,19 +82,16 @@ impl Inbox {
 
 impl RelayHandle {
     pub(crate) fn fail_audio(&self, peer: Option<&str>) {
-        if let Some(slot) = self
-            .audio
-            .lock()
-            .as_mut()
-            .filter(|s| peer.is_none_or(|p| p == s.peer))
-        {
-            slot.fail();
+        for slot in self.audio.lock().values_mut() {
+            if peer.is_none_or(|p| p == slot.peer) {
+                slot.fail();
+            }
         }
     }
 
     pub(crate) fn audio_address_ok(&self, id: &str, from: &str, to: &str) -> bool {
         let mut inbox = self.audio.lock();
-        let Some(slot) = inbox.as_mut().filter(|s| s.id == id) else {
+        let Some(slot) = inbox.get_mut(id) else {
             return true;
         };
         if slot.peer != from || self.node_id() != to {
@@ -106,7 +102,7 @@ impl RelayHandle {
 
     pub(crate) fn close_audio_incoming(&self, id: &str) -> bool {
         let mut inbox = self.audio.lock();
-        let Some(slot) = inbox.as_mut().filter(|s| s.id == id) else {
+        let Some(slot) = inbox.get_mut(id) else {
             return false;
         };
         slot.fail();
@@ -115,7 +111,7 @@ impl RelayHandle {
 
     pub(crate) fn receive_audio(&self, data: &RelayDataPayload) -> bool {
         let mut inbox = self.audio.lock();
-        let Some(slot) = inbox.as_mut().filter(|s| s.id == data.session_id) else {
+        let Some(slot) = inbox.get_mut(&data.session_id) else {
             return false;
         };
         if slot.failure.is_none() {
@@ -201,7 +197,7 @@ impl Drop for Session<'_> {
         }
         self.relay.close_audio_session(self.peer, &self.id);
         self.registry.dec_in_flight(self.peer, false);
-        self.relay.audio.lock().take();
+        self.relay.audio.lock().remove(&self.id);
     }
 }
 
@@ -253,16 +249,20 @@ impl<'a> AudioDispatcher<'a> {
         let (tx, mut packets) = mpsc::channel(2); // msg2 and encrypted hello can arrive together
         let (failure, mut failed) = oneshot::channel();
         {
-            let mut slot = self.relay.audio.lock();
-            if slot.is_some() || !self.registry.admit(self.peer, false, None) {
+            let mut sessions = self.relay.audio.lock();
+            if sessions.values().any(|inbox| inbox.peer == self.peer)
+                || !self.registry.admit(self.peer, false, None)
+            {
                 return Err(Failure::Unavailable);
             }
-            *slot = Some(Inbox {
-                id: id.clone(),
-                peer: self.peer.into(),
-                packets: tx,
-                failure: Some(failure),
-            });
+            sessions.insert(
+                id.clone(),
+                Inbox {
+                    peer: self.peer.into(),
+                    packets: tx,
+                    failure: Some(failure),
+                },
+            );
         }
         let mut session = Session {
             relay: self.relay,
@@ -369,10 +369,7 @@ impl<'a> AudioDispatcher<'a> {
         let bytes = session.seal(request)?;
         {
             let slot = self.relay.audio.lock();
-            if !slot
-                .as_ref()
-                .is_some_and(|s| s.id == session.id && s.failure.is_some())
-            {
+            if slot.get(&session.id).is_none_or(|s| s.failure.is_none()) {
                 return Err(Failure::Unavailable);
             }
             self.live(window, deadline)?;
@@ -394,10 +391,7 @@ impl<'a> AudioDispatcher<'a> {
             }
         };
         let slot = self.relay.audio.lock();
-        if !slot
-            .as_ref()
-            .is_some_and(|s| s.id == session.id && s.failure.is_some())
-        {
+        if slot.get(&session.id).is_none_or(|s| s.failure.is_none()) {
             return Err(Failure::Unavailable);
         }
         self.live(window, deadline)?;

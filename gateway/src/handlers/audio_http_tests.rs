@@ -121,7 +121,7 @@ fn setup(mode: usize) -> (Arc<AudioGrant>, Arc<Peer>, watch::Sender<()>) {
         access: Access::Pilot(Instant::now() + Duration::from_secs(900)),
         lifetime,
         slot: Arc::new(Semaphore::new(1)),
-        peer: peer.clone(),
+        peers: vec![peer.clone() as Arc<dyn AudioPeer>].into(),
     });
     (grant, peer, sender)
 }
@@ -326,10 +326,10 @@ async fn private_requesters_are_independent_and_never_fall_back_to_chat() {
     let (mut first, first_peer, _first_lifetime) = setup(0);
     let (mut second, second_peer, _second_lifetime) = setup(0);
     let other = "separate-test-credential";
-    Arc::get_mut(&mut first).unwrap().access = Access::Member(Arc::new(|| false));
+    Arc::get_mut(&mut first).unwrap().access = Access::Member(Arc::new(|_| false));
     let member = Arc::get_mut(&mut second).unwrap();
     member.verifier = Sha256::digest(other).into();
-    member.access = Access::Member(Arc::new(|| true));
+    member.access = Access::Member(Arc::new(|_| true));
     member.slot = first.slot.clone();
     let grants = AudioGrants(Arc::from([first.clone(), second.clone()]));
     let make = |token: &str, length, body| {
@@ -370,7 +370,7 @@ async fn private_membership_revocation_cancels_in_flight_work() {
     let active = Arc::new(std::sync::atomic::AtomicBool::new(true));
     let check = active.clone();
     Arc::get_mut(&mut grant).unwrap().access =
-        Access::Member(Arc::new(move || check.load(Ordering::SeqCst)));
+        Access::Member(Arc::new(move |_| check.load(Ordering::SeqCst)));
     let data = fixture(PT_DIR, PT[0]);
     let work = tokio::spawn(run(request(&grant, data.len(), chunks(data))));
     time::timeout(STARTUP_BUDGET, peer.started.notified())
@@ -388,6 +388,52 @@ async fn private_membership_revocation_cancels_in_flight_work() {
         run(request(&grant, 1, unread())).await.0,
         StatusCode::FORBIDDEN
     );
+}
+
+#[tokio::test]
+async fn a_live_backup_does_not_mask_revocation_of_the_current_supplier() {
+    let (mut grant, primary, _sender) = setup(1);
+    let backup = Arc::new(Peer::default());
+    let active = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let check = active.clone();
+    let record = Arc::get_mut(&mut grant).unwrap();
+    record.peers = vec![primary.clone() as Arc<dyn AudioPeer>, backup.clone()].into();
+    record.access = Access::Member(Arc::new(move |i| i == 1 || check.load(Ordering::SeqCst)));
+    let data = fixture(PT_DIR, PT[0]);
+    let work = tokio::spawn(run(request(&grant, data.len(), chunks(data.clone()))));
+    time::timeout(STARTUP_BUDGET, primary.started.notified())
+        .await
+        .unwrap();
+    active.store(false, Ordering::SeqCst);
+    let (status, _) = time::timeout(Duration::from_secs(5), work)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(primary.active.load(Ordering::SeqCst), 0);
+    assert_eq!(backup.calls.load(Ordering::SeqCst), 0);
+    reaped(&grant).await;
+    assert_eq!(
+        run(request(&grant, data.len(), chunks(data))).await.0,
+        StatusCode::OK
+    );
+    assert_eq!(primary.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(backup.calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn an_ineligible_backup_never_receives_pcm_or_returns_partial_text() {
+    let (mut grant, primary, _sender) = setup(2);
+    let backup = Arc::new(Peer::default());
+    let record = Arc::get_mut(&mut grant).unwrap();
+    record.peers = vec![primary.clone() as Arc<dyn AudioPeer>, backup.clone()].into();
+    record.access = Access::Member(Arc::new(|i| i == 0));
+    let data = fixture(LONG_DIR, LONG);
+    let (status, response) = run(request(&grant, data.len(), chunks(data))).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(response, json!({"error":"unavailable"}));
+    assert_eq!(primary.calls.load(Ordering::SeqCst), 2);
+    assert_eq!(backup.calls.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]

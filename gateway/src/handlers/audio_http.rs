@@ -39,7 +39,7 @@ pub(crate) struct AudioGrants(pub Arc<[Arc<AudioGrant>]>);
 
 pub(crate) enum Access {
     Pilot(Instant),
-    Member(Arc<dyn Fn() -> bool + Send + Sync>),
+    Member(Arc<dyn Fn(usize) -> bool + Send + Sync>),
 }
 
 pub(crate) struct AudioGrant {
@@ -51,7 +51,7 @@ pub(crate) struct AudioGrant {
     pub access: Access,
     pub lifetime: watch::Receiver<()>,
     pub slot: Arc<Semaphore>,
-    pub peer: Arc<dyn AudioPeer>,
+    pub peers: Arc<[Arc<dyn AudioPeer>]>,
 }
 
 #[derive(Clone)]
@@ -136,7 +136,7 @@ impl AudioGrant {
         }
         match &self.access {
             Access::Pilot(expires) if *expires > Instant::now() => Ok(()),
-            Access::Member(active) if active() => Ok(()),
+            Access::Member(active) if (0..self.peers.len()).any(|i| active(i)) => Ok(()),
             _ => Err(Failure::Denied),
         }
     }
@@ -146,11 +146,62 @@ impl AudioGrant {
             Access::Pilot(expires) => time::sleep_until(*expires).await,
             Access::Member(active) => loop {
                 time::sleep(Duration::from_secs(1)).await;
-                if !active() {
+                if !(0..self.peers.len()).any(|i| active(i)) {
                     return;
                 }
             },
         }
+    }
+
+    // A new dispatch owns its own relay session. Retry only the unfinished
+    // window, sequentially, under the original note deadline and cancellation.
+    async fn dispatch(
+        &self,
+        preferred: &mut usize,
+        pcm: &[u8],
+        lifetime: &watch::Receiver<()>,
+    ) -> Result<Segment, Failure> {
+        for offset in 0..self.peers.len() {
+            let i = (*preferred + offset) % self.peers.len();
+            self.check()?;
+            let authorized = || match &self.access {
+                Access::Pilot(expires) => *expires > Instant::now(),
+                Access::Member(active) => active(i),
+            };
+            if !authorized() {
+                continue;
+            }
+            let work = self.peers[i].transcribe(AdmittedPcm {
+                task: &self.task,
+                model: &self.model,
+                max_cost: self.max_cost,
+                pcm,
+                lifetime: lifetime.clone(),
+            });
+            // A different active supplier must never mask revocation of
+            // this pair while audio is in flight.
+            let revoked = async {
+                loop {
+                    time::sleep(Duration::from_secs(1)).await;
+                    if !authorized() {
+                        return;
+                    }
+                }
+            };
+            let result = tokio::select! {
+                biased;
+                _ = revoked => return Err(Failure::Denied),
+                result = work => result,
+            };
+            if !authorized() {
+                return Err(Failure::Denied);
+            }
+            if !matches!(result, Err(Failure::Unavailable)) {
+                *preferred = i;
+                return result;
+            }
+        }
+        Err(Failure::Unavailable)
     }
 }
 
@@ -305,6 +356,7 @@ async fn handle(mut req: Request, permit: Permit) -> Result<Response, Failure> {
 
 #[derive(Default)]
 struct Note {
+    preferred: usize,
     text: String,
     language: Option<String>,
     peer_no_speech: bool,
@@ -324,16 +376,7 @@ impl Note {
         if !media::speech(pcm).inspect_err(|_| tracing::warn!("audio rejected: speech screen"))? {
             return Ok(());
         }
-        let segment = grant
-            .peer
-            .transcribe(AdmittedPcm {
-                task: &grant.task,
-                model: &grant.model,
-                max_cost: grant.max_cost,
-                pcm,
-                lifetime: lifetime.clone(),
-            })
-            .await?;
+        let segment = grant.dispatch(&mut self.preferred, pcm, lifetime).await?;
         grant.check()?;
         let Segment::Speech { text, language } = segment else {
             if self.language.is_some() {
