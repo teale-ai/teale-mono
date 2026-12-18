@@ -279,7 +279,9 @@ async fn handle(mut req: Request, permit: Permit) -> Result<Response, Failure> {
             return Err(Failure::Invalid);
         }
         grant.check()?;
-        media::check_ogg(&ogg).await?;
+        media::check_ogg(&ogg)
+            .await
+            .inspect_err(|_| tracing::warn!("audio rejected: container"))?;
         let mut note = Note::default();
         media::decode(&ogg, grant, &lifetime, &slot, &mut note).await?;
         grant.check()?;
@@ -319,7 +321,7 @@ impl Note {
         if pcm.is_empty() || pcm.len() > 960_000 || !pcm.len().is_multiple_of(2) {
             return Err(Failure::Invalid);
         }
-        if !media::speech(pcm)? {
+        if !media::speech(pcm).inspect_err(|_| tracing::warn!("audio rejected: speech screen"))? {
             return Ok(());
         }
         let segment = grant

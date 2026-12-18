@@ -555,6 +555,31 @@ async fn peer_errors_discard_partial_results_and_silence_is_typed() {
 }
 
 #[tokio::test]
+async fn speech_just_past_a_window_boundary_keeps_every_sample() {
+    let (grant, peer, _sender) = setup(7);
+    let sample = std::process::Command::new("/usr/bin/ffmpeg")
+        .args(["-nostdin", "-v", "error", "-i"])
+        .arg(std::path::Path::new(LONG_DIR).join(LONG.0))
+        .args(["-t", "16.08", "-c:a", "copy", "-f", "ogg", "pipe:1"])
+        .output()
+        .unwrap();
+    assert!(sample.status.success());
+    let data = Bytes::from(sample.stdout);
+    let last = data.windows(4).rposition(|bytes| bytes == b"OggS").unwrap();
+    let end = u64::from_le_bytes(data[last + 6..last + 14].try_into().unwrap());
+    let skip = u16::from_le_bytes(data[38..40].try_into().unwrap());
+    let samples = (end as usize - usize::from(skip)).div_ceil(3);
+    assert!((256_001..258_560).contains(&samples));
+    let (status, result) = run(request(&grant, data.len(), chunks(data))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(peer.calls.load(Ordering::SeqCst), 2);
+    assert_eq!(peer.samples.load(Ordering::SeqCst), samples);
+    assert_eq!(result["text"], "segment-0 segment-1");
+    assert_eq!(result["cost"], 0);
+    reaped(&grant).await;
+}
+
+#[tokio::test]
 async fn long_note_aggregates_every_admitted_window_in_order() {
     let (grant, peer, _sender) = setup(7);
     let data = fixture(LONG_DIR, LONG);
