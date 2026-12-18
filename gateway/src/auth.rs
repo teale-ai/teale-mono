@@ -175,6 +175,11 @@ pub async fn require_bearer(
     mut req: Request,
     next: Next,
 ) -> Result<Response, StatusCode> {
+    match crate::handlers::audio_http::admit(&mut req) {
+        Ok(true) => return Ok(next.run(req).await),
+        Err(error) => return Ok(axum::response::IntoResponse::into_response(error)),
+        Ok(false) => {}
+    }
     let token = token_from_headers(req.headers());
 
     if token.is_empty() {
@@ -183,6 +188,12 @@ pub async fn require_bearer(
 
     // 1) Static-token match
     if let Some(scope) = state.tokens.lookup_static(&token) {
+        if matches!(
+            scope.as_str(),
+            "audio-transcription" | "audio.transcribe.v1"
+        ) {
+            return Err(StatusCode::FORBIDDEN);
+        }
         req.extensions_mut().insert(AuthPrincipal {
             kind: PrincipalKind::Static { scope },
         });

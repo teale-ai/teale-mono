@@ -43,21 +43,6 @@ pub const SESSION_CHANNEL_CAPACITY: usize = 1024;
 /// `SessionEvent::Error` code for a session failed by buffer overflow.
 pub const SESSION_OVERFLOW_CODE: &str = "session_overflow";
 
-/// Longest prefix of a raw relay frame written to the log.
-const MAX_LOGGED_FRAME_BYTES: usize = 256;
-
-/// `s` cut to at most `max` bytes on a char boundary, for logging
-/// untrusted frames without dumping whole payloads.
-fn truncate_for_log(s: &str, max: usize) -> &str {
-    if s.len() <= max {
-        return s;
-    }
-    let mut end = max;
-    while !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    &s[..end]
-}
 /// One in-flight session waiting for its upstream response.
 pub struct PendingSession {
     pub request_id: String,
@@ -86,6 +71,7 @@ pub enum SessionEvent {
 #[derive(Clone)]
 pub struct RelayHandle {
     node_id: String,
+    pub(crate) audio: Arc<Mutex<Option<crate::audio::Inbox>>>,
     sessions: Arc<DashMap<String, PendingSession>>,
     /// Waiters registered before `relayReady` arrives (by session_id).
     ready_waiters: Arc<Mutex<HashMap<String, ReadyWaiter>>>,
@@ -104,6 +90,7 @@ impl RelayHandle {
         let (tx, _rx) = mpsc::unbounded_channel();
         Self {
             node_id: "test-gateway".to_string(),
+            audio: Default::default(),
             sessions: Default::default(),
             ready_waiters: Default::default(),
             outbox: tx,
@@ -122,9 +109,27 @@ impl RelayHandle {
         timeout: Duration,
     ) -> anyhow::Result<String> {
         let session_id = Uuid::new_v4().to_string();
+        let rx = self.begin_open(target_node_id, &session_id)?;
+        match tokio::time::timeout(timeout, rx).await {
+            Ok(Ok(Ok(()))) => Ok(session_id),
+            Ok(Ok(Err(err))) => Err(err),
+            Ok(Err(_)) => anyhow::bail!("session ready waiter dropped"),
+            Err(_) => {
+                self.ready_waiters.lock().remove(&session_id);
+                self.close_session(target_node_id, &session_id);
+                anyhow::bail!("timeout waiting for relayReady")
+            }
+        }
+    }
+
+    pub(crate) fn begin_open(
+        &self,
+        target_node_id: &str,
+        session_id: &str,
+    ) -> anyhow::Result<oneshot::Receiver<anyhow::Result<()>>> {
         let (tx, rx) = oneshot::channel::<anyhow::Result<()>>();
         self.ready_waiters.lock().insert(
-            session_id.clone(),
+            session_id.to_owned(),
             ReadyWaiter {
                 target_node_id: target_node_id.to_string(),
                 tx,
@@ -139,23 +144,16 @@ impl RelayHandle {
             }
         });
         if let Err(err) = self.send_json(&payload) {
-            self.ready_waiters.lock().remove(&session_id);
+            self.ready_waiters.lock().remove(session_id);
             return Err(err);
         }
 
-        match tokio::time::timeout(timeout, rx).await {
-            Ok(Ok(Ok(()))) => Ok(session_id),
-            Ok(Ok(Err(err))) => Err(err),
-            Ok(Err(_)) => anyhow::bail!("session ready waiter dropped"),
-            Err(_) => {
-                self.ready_waiters.lock().remove(&session_id);
-                // The node may still answer relayReady (or already be
-                // holding the half-open session): close it so no session
-                // dangles on the node side for a request we abandoned.
-                self.close_session(target_node_id, &session_id);
-                anyhow::bail!("timeout waiting for relayReady")
-            }
-        }
+        Ok(rx)
+    }
+
+    pub(crate) fn close_audio_session(&self, target_node_id: &str, session_id: &str) {
+        self.ready_waiters.lock().remove(session_id);
+        self.close_session(target_node_id, session_id);
     }
 
     pub fn close_session(&self, target_node_id: &str, session_id: &str) {
@@ -181,8 +179,17 @@ impl RelayHandle {
         message: &ClusterMessage,
     ) -> anyhow::Result<()> {
         let data_bytes = serde_json::to_vec(&message.to_value())?;
+        self.send_bytes(target_node_id, session_id, &data_bytes)
+    }
+
+    pub(crate) fn send_bytes(
+        &self,
+        target_node_id: &str,
+        session_id: &str,
+        data_bytes: &[u8],
+    ) -> anyhow::Result<()> {
         let encoded =
-            base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &data_bytes);
+            base64::Engine::encode(&base64::engine::general_purpose::STANDARD, data_bytes);
         let payload = serde_json::json!({
             "relayData": {
                 "fromNodeID": self.node_id,
@@ -217,6 +224,7 @@ impl RelayHandle {
         tokio::spawn(async move { while rx.recv().await.is_some() {} });
         Self {
             node_id: "test-node".into(),
+            audio: Default::default(),
             sessions: Arc::new(DashMap::new()),
             ready_waiters: Arc::new(Mutex::new(HashMap::new())),
             outbox,
@@ -256,6 +264,7 @@ pub async fn spawn(
         Arc::new(Mutex::new(HashMap::new()));
 
     let handle = RelayHandle {
+        audio: Default::default(),
         node_id: node_id.clone(),
         sessions: sessions.clone(),
         ready_waiters: ready_waiters.clone(),
@@ -368,11 +377,7 @@ pub async fn spawn(
                             match result {
                                 Ok(Message::Text(text)) => {
                                     let Some(msg) = IncomingRelayMessage::parse(&text) else {
-                                        debug!(
-                                            bytes = text.len(),
-                                            "unparseable relay message: {}",
-                                            truncate_for_log(&text, MAX_LOGGED_FRAME_BYTES)
-                                        );
+                                        debug!(bytes = text.len(), "unparseable relay message");
                                         continue;
                                     };
                                     handle_incoming(
@@ -442,6 +447,7 @@ pub async fn spawn(
                                 SessionEvent::Disconnect("relay disconnected".into()),
                             );
                         }
+                        handle.fail_audio(None);
                         ready_waiters.lock().clear();
                     }
                     Err(e) => {
@@ -590,26 +596,38 @@ async fn handle_incoming(
                     employee,
                     probation,
                 );
+                // Audio rides `audioCapabilities`, never `loadedModels`; a
+                // heartbeat's withdrawal outlives a re-served registration.
+                registry.audio_registration(node_id, &peer);
             }
             update_eligible_gauges(registry);
         }
         IncomingRelayMessage::PeerJoined(p) => {
             debug!(node = p.node_id, "peerJoined");
-            // A full capability update will arrive on the next discover.
+            // A full capability update will arrive on the next discover; it
+            // is a new registration, so it decides the audio advert.
+            registry.audio_rejoined(&p.node_id);
         }
         IncomingRelayMessage::PeerLeft(p) => {
             info!(node = p.node_id, "peerLeft");
             // Grace window, not instant removal: a transient relay flap
             // must not vanish the node's models from the catalog (#220).
             registry.mark_departed(&p.node_id);
+            relay.fail_audio(Some(&p.node_id));
             update_eligible_gauges(registry);
         }
         IncomingRelayMessage::RelayReady(s) => {
+            if !relay.audio_address_ok(&s.session_id, &s.from_node_id, &s.to_node_id) {
+                return;
+            }
             if let Some(waiter) = ready_waiters.lock().remove(&s.session_id) {
                 let _ = waiter.tx.send(Ok(()));
             }
         }
         IncomingRelayMessage::RelayData(d) => {
+            if relay.receive_audio(&d) {
+                return;
+            }
             let Some(raw) = teale_protocol::decode_relay_data(&d.data) else {
                 debug!("relayData: failed to decode");
                 return;
@@ -618,6 +636,14 @@ async fn handle_incoming(
                 debug!("relayData: unparseable ClusterMessage");
                 return;
             };
+            // Every heartbeat restates the audio capability: one without it
+            // withdraws the node from audio dispatch at once. A heartbeatAck
+            // is neither (the Mac builds it from defaults).
+            if let (ClusterMessage::Heartbeat(_), Some(advertised)) =
+                (&msg, teale_protocol::audio::heartbeat(&raw))
+            {
+                registry.audio_heartbeat(&d.from_node_id, advertised);
+            }
             dispatch_cluster(
                 msg,
                 sessions,
@@ -630,6 +656,9 @@ async fn handle_incoming(
             .await;
         }
         IncomingRelayMessage::RelayClose(s) => {
+            if relay.close_audio_incoming(&s.session_id) {
+                return;
+            }
             if let Some((_, pending)) = sessions.remove(&s.session_id) {
                 deliver_terminal(
                     pending.chunks_tx,
@@ -641,6 +670,7 @@ async fn handle_incoming(
             warn!("relay error: {} — {}", e.code, e.message);
             if e.code == "peer_not_found" {
                 if let Some(peer_node_id) = extract_peer_node_id(&e.message) {
+                    relay.fail_audio(Some(peer_node_id));
                     registry.quarantine_for(
                         peer_node_id,
                         quarantine_seconds,
@@ -946,6 +976,10 @@ mod tests {
     use super::*;
     use crate::config::ReliabilityConfig;
 
+    mod audio_dispatch {
+        include!("audio_dispatch_tests.rs");
+    }
+
     #[tokio::test]
     async fn ghost_session_chunk_draws_one_relay_close() {
         let registry = Registry::new(ReliabilityConfig::default());
@@ -953,6 +987,7 @@ mod tests {
         let ghost_closes: Arc<DashMap<String, Instant>> = Arc::new(DashMap::new());
         let (outbox, mut rx) = mpsc::unbounded_channel();
         let relay = RelayHandle {
+            audio: Default::default(),
             node_id: "gw".to_string(),
             sessions: sessions.clone(),
             ready_waiters: Default::default(),
@@ -1026,6 +1061,7 @@ mod tests {
     ) -> (RelayHandle, mpsc::UnboundedReceiver<Message>) {
         let (outbox, rx) = mpsc::unbounded_channel();
         let relay = RelayHandle {
+            audio: Default::default(),
             node_id: "gw".to_string(),
             sessions: sessions.clone(),
             ready_waiters: Default::default(),
@@ -1188,15 +1224,6 @@ mod tests {
             panic!("expected a discover right after registerAck")
         };
         assert!(discover.contains("discover"));
-    }
-
-    #[test]
-    fn truncate_for_log_respects_limit_and_char_boundaries() {
-        assert_eq!(truncate_for_log("short", 256), "short");
-        let long = "x".repeat(1000);
-        assert_eq!(truncate_for_log(&long, 256).len(), 256);
-        // 'é' is two bytes; cutting at 2 must back off to a boundary.
-        assert_eq!(truncate_for_log("aéé", 2), "a");
     }
 
     #[test]

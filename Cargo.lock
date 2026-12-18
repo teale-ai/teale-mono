@@ -3945,12 +3945,16 @@ dependencies = [
  "async-trait",
  "axum",
  "base64 0.23.1",
+ "blake2",
+ "chacha20poly1305",
  "clap",
  "dashmap",
  "ed25519-dalek",
  "futures",
  "futures-util",
  "hex",
+ "hkdf",
+ "icu_properties",
  "once_cell",
  "parking_lot",
  "prometheus",
@@ -3962,6 +3966,7 @@ dependencies = [
  "serde_yaml",
  "sha2",
  "socket2",
+ "subtle",
  "teale-protocol",
  "thiserror 2.0.21",
  "time",
@@ -3974,6 +3979,7 @@ dependencies = [
  "tracing-subscriber",
  "url",
  "uuid",
+ "x25519-dalek",
 ]
 
 [[package]]

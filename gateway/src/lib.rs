@@ -3,6 +3,7 @@
 
 pub mod anchoring;
 pub mod api_keys;
+pub mod audio;
 pub mod auth;
 pub mod benchmark;
 pub mod catalog;

@@ -4,6 +4,8 @@ pub mod account_email;
 pub mod admin;
 pub mod admin_providers;
 pub mod anchors;
+pub mod audio_http;
+pub mod audio_relay;
 pub mod auth;
 pub mod centralized;
 pub mod chat;

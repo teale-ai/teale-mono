@@ -1,0 +1,277 @@
+//! One unprefixed JSON object per encrypted relay message. Content-bearing
+//! types deliberately do not implement Debug, and parse errors are opaque.
+use base64::{engine::general_purpose::STANDARD, Engine};
+use serde::{Deserialize, Serialize};
+use uuid::{Uuid, Variant, Version};
+
+pub const MODEL: &str = "whisper-large-v3-turbo";
+pub const TASK: &str = "audio.transcribe.v1";
+pub const MAX_PCM: usize = 960_000;
+pub const MAX_REQUEST: usize = 1_281_024;
+pub const MAX_REPLY: usize = 16_768;
+pub const MAX_HELLO: usize = 1_024;
+
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+#[error("invalid audio frame")]
+pub struct InvalidFrame;
+
+#[derive(Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Language {
+    Pt,
+    En,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Failure {
+    Unavailable,
+    Invalid,
+    Cancelled,
+    NoSpeech,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(
+    deny_unknown_fields,
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum Frame {
+    AudioHello {
+        capability: String,
+        model: String,
+        languages: [Language; 2],
+        max_cost: u64,
+    },
+    AudioRequest {
+        request_id: String,
+        model: String,
+        language: String,
+        pcm: String,
+    },
+    AudioResult {
+        request_id: String,
+        text: String,
+        language: Language,
+    },
+    AudioError {
+        request_id: String,
+        code: ErrorCode,
+    },
+    AudioCancel {
+        request_id: String,
+    },
+}
+
+/// The receiver's `audioError` codes (the Mac's `AudioErrorCode`). A code
+/// outside this list decodes as `Unknown`; its text is never kept.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ErrorCode {
+    InvalidAudio,
+    TooLarge,
+    UnsupportedModel,
+    InvalidRequestId,
+    UnsupportedLanguage,
+    ModelUnavailable,
+    Busy,
+    Cancelled,
+    EncryptionRequired,
+    NotAuthorized,
+    Timeout,
+    Internal,
+    #[serde(other)]
+    Unknown,
+}
+
+impl ErrorCode {
+    pub const ALL: [ErrorCode; 13] = [
+        Self::InvalidAudio,
+        Self::TooLarge,
+        Self::UnsupportedModel,
+        Self::InvalidRequestId,
+        Self::UnsupportedLanguage,
+        Self::ModelUnavailable,
+        Self::Busy,
+        Self::Cancelled,
+        Self::EncryptionRequired,
+        Self::NotAuthorized,
+        Self::Timeout,
+        Self::Internal,
+        Self::Unknown,
+    ];
+
+    /// The caller's failure. No code quarantines or removes the node.
+    /// - `Invalid`, never retried: the request itself (`invalid_audio`,
+    ///   `too_large`, `unsupported_model`, `invalid_request_id`,
+    ///   `unsupported_language`) or this gateway's session (`encryption_required`,
+    ///   `not_authorized`) is refused, and any node would refuse it again.
+    /// - `Unavailable`, may be retried later or on another node: the node's
+    ///   own state (`busy`, `model_unavailable`, `timeout`, `internal`) or a
+    ///   code this gateway does not know.
+    /// - `Cancelled`: the job was stopped by an `audioCancel`.
+    pub fn failure(self) -> Failure {
+        match self {
+            Self::InvalidAudio
+            | Self::TooLarge
+            | Self::UnsupportedModel
+            | Self::InvalidRequestId
+            | Self::UnsupportedLanguage
+            | Self::EncryptionRequired
+            | Self::NotAuthorized => Failure::Invalid,
+            Self::ModelUnavailable
+            | Self::Busy
+            | Self::Timeout
+            | Self::Internal
+            | Self::Unknown => Failure::Unavailable,
+            Self::Cancelled => Failure::Cancelled,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::InvalidAudio => "invalid_audio",
+            Self::TooLarge => "too_large",
+            Self::UnsupportedModel => "unsupported_model",
+            Self::InvalidRequestId => "invalid_request_id",
+            Self::UnsupportedLanguage => "unsupported_language",
+            Self::ModelUnavailable => "model_unavailable",
+            Self::Busy => "busy",
+            Self::Cancelled => "cancelled",
+            Self::EncryptionRequired => "encryption_required",
+            Self::NotAuthorized => "not_authorized",
+            Self::Timeout => "timeout",
+            Self::Internal => "internal",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+/// True when a registration `capabilities` object or a heartbeat payload
+/// lists this capability served by `MODEL` under `audioCapabilities`
+/// (the Mac's `AudioCapabilityAdvert`). Absent, null or malformed: false.
+/// Whisper is advertised only here, never in `loadedModels`.
+pub fn advertised(payload: &serde_json::Value) -> bool {
+    use serde_json::Value;
+    payload
+        .get("audioCapabilities")
+        .and_then(Value::as_array)
+        .is_some_and(|adverts| {
+            adverts.iter().any(|a| {
+                a.get("capability").and_then(Value::as_str) == Some(TASK)
+                    && a.get("model").and_then(Value::as_str) == Some(MODEL)
+            })
+        })
+}
+
+/// For a raw `heartbeat` cluster message (one key, its payload with or
+/// without Swift's `_0` wrapper): Some(`advertised`). Every heartbeat
+/// restates the audio advert, so its omission is a withdrawal. Anything
+/// else is None: a `heartbeatAck` (the Mac builds it from defaults, never
+/// with its advert, WANManager.swift:902-907 at fd80aa93) and audio frames
+/// included.
+pub fn heartbeat(raw: &[u8]) -> Option<bool> {
+    let message = serde_json::from_slice::<serde_json::Value>(raw).ok()?;
+    let object = message.as_object().filter(|o| o.len() == 1)?;
+    let payload = object.get("heartbeat")?;
+    let payload = payload.get("_0").unwrap_or(payload);
+    payload.is_object().then(|| advertised(payload))
+}
+
+pub fn valid_pcm(len: usize) -> bool {
+    (2..=MAX_PCM).contains(&len) && len.is_multiple_of(2)
+}
+
+fn valid_id(id: &str) -> bool {
+    Uuid::parse_str(id).is_ok_and(|uuid| {
+        uuid.get_version() == Some(Version::Random)
+            && uuid.get_variant() == Variant::RFC4122
+            && uuid.to_string() == id
+    })
+}
+
+impl Frame {
+    pub fn request(id: Uuid, samples: &[u8]) -> Result<Self, InvalidFrame> {
+        let request_id = id.to_string();
+        if !valid_pcm(samples.len()) || !valid_id(&request_id) {
+            return Err(InvalidFrame);
+        }
+        Ok(Self::AudioRequest {
+            request_id,
+            model: MODEL.into(),
+            language: "auto".into(),
+            pcm: STANDARD.encode(samples),
+        })
+    }
+
+    fn limit(&self) -> usize {
+        match self {
+            Self::AudioHello { .. } => MAX_HELLO,
+            Self::AudioRequest { .. } => MAX_REQUEST,
+            _ => MAX_REPLY,
+        }
+    }
+
+    fn valid(&self) -> bool {
+        match self {
+            Self::AudioHello {
+                capability,
+                model,
+                languages,
+                max_cost,
+            } => {
+                capability == TASK
+                    && model == MODEL
+                    && *max_cost == 0
+                    && languages[0] != languages[1]
+            }
+            Self::AudioRequest {
+                request_id,
+                model,
+                language,
+                pcm,
+            } => {
+                valid_id(request_id)
+                    && model == MODEL
+                    && language == "auto"
+                    && pcm.len() <= MAX_PCM.div_ceil(3) * 4
+                    && STANDARD.decode(pcm).is_ok_and(|v| valid_pcm(v.len()))
+            }
+            Self::AudioResult {
+                request_id, text, ..
+            } => valid_id(request_id) && !text.trim().is_empty() && text.len() <= MAX_REPLY,
+            Self::AudioCancel { request_id } | Self::AudioError { request_id, .. } => {
+                valid_id(request_id)
+            }
+        }
+    }
+
+    pub fn encode(&self) -> Result<Vec<u8>, InvalidFrame> {
+        if !self.valid() {
+            return Err(InvalidFrame);
+        }
+        let data = serde_json::to_vec(self).map_err(|_| InvalidFrame)?;
+        if data.len() > self.limit() {
+            return Err(InvalidFrame);
+        }
+        Ok(data)
+    }
+
+    pub fn decode(data: &[u8], phase_limit: usize) -> Result<Self, InvalidFrame> {
+        if data.len() > phase_limit.min(MAX_REQUEST) {
+            return Err(InvalidFrame);
+        }
+        // Serde also accepts positional arrays for structs. The audio protocol
+        // requires a keyed payload; every valid tag has no colon in its name.
+        let payload = data.splitn(2, |b| *b == b':').nth(1).ok_or(InvalidFrame)?;
+        if payload.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{') {
+            return Err(InvalidFrame);
+        }
+        let frame: Self = serde_json::from_slice(data).map_err(|_| InvalidFrame)?;
+        if data.len() > frame.limit() || !frame.valid() {
+            return Err(InvalidFrame);
+        }
+        Ok(frame)
+    }
+}

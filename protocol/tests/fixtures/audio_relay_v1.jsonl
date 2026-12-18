@@ -1,0 +1,5 @@
+{"audioHello":{"capability":"audio.transcribe.v1","model":"whisper-large-v3-turbo","languages":["pt","en"],"maxCost":0}}
+{"audioRequest":{"requestId":"00000000-0000-4000-8000-000000000001","model":"whisper-large-v3-turbo","language":"auto","pcm":"AAA="}}
+{"audioResult":{"requestId":"00000000-0000-4000-8000-000000000001","text":"Olá.","language":"pt"}}
+{"audioError":{"requestId":"00000000-0000-4000-8000-000000000001","code":"busy"}}
+{"audioCancel":{"requestId":"00000000-0000-4000-8000-000000000001"}}

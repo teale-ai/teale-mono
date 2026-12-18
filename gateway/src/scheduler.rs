@@ -197,6 +197,23 @@ impl Scheduler {
         fast_lane.choose(&mut rng).map(|(_, _, _, d)| *d)
     }
 
+    /// Load gate for an audio supplier from `Registry::audio_transcribe_supply`
+    /// (Whisper is never in `loaded_models`, so `pick` cannot be used).
+    /// `reserved`: the caller already holds one registry slot on it.
+    pub(crate) fn permits_audio(
+        &self,
+        d: &DeviceState,
+        registry: &Registry,
+        reserved: bool,
+    ) -> bool {
+        let other_requests = registry
+            .in_flight(&d.node_id)
+            .saturating_sub(u32::from(reserved));
+        d.live.queue_depth < self.cfg.max_queue_depth
+            && other_requests < self.cfg.max_queue_depth
+            && self.score(d, true, other_requests) > 0.0
+    }
+
     fn score(&self, d: &DeviceState, loaded: bool, in_flight: u32) -> f64 {
         self.score_with_queue(d, loaded, (d.live.queue_depth).max(in_flight))
     }
