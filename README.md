@@ -89,7 +89,7 @@ Path-filtered: a Rust-only PR does not trigger the Swift build.
 | `relay-deploy.yml` | after `relay` succeeds on `main` (only if `relay/` changed), or manual | Fly deploy of the relay (environment `production`) |
 | `desktop-release.yml` | `teale-*` tag | creates the GitHub release, then calls the Windows and Linux builds |
 | `windows-installer.yml` | called by `desktop-release.yml`, or manual (artifact only) | builds `Teale.exe` + `checksums.txt` |
-| `linux-desktop.yml` | called by `desktop-release.yml`, or manual (artifact only) | builds `Teale-linux-x86_64.tar.gz` + checksums |
+| `linux-desktop.yml` | called by `desktop-release.yml`, or manual (artifact only) | builds the desktop archive and a separate Linux x86-64 CLI, each with a checksum |
 | `mac-app-release.yml` | `mac-v*` tag, or manual | Developer ID signed (not notarized) `Teale.dmg` / `Teale.zip`, standalone `teale` CLI, tag-pinned `install.sh`, `checksums.txt` |
 | `mac-app-testflight.yml` | `ios-v*` tag, or manual | TestFlight upload of the iOS companion (skips with a notice until its secrets are configured) |
 | `kv-eval.yml` | manual | MLX KV-quant eval on macos-15 |
@@ -97,6 +97,19 @@ Path-filtered: a Rust-only PR does not trigger the Swift build.
 
 The llama.cpp version bundled by the desktop and Android builds is pinned in
 `.github/llama-cpp-version`.
+
+### Standalone Linux CLI
+
+Choose a `teale-*` tag with both `teale-linux-x86_64` and
+`teale-linux-x86_64.sha256` in the same GitHub release. From the checkout,
+run `bash cli/download-linux.sh "$tag" ./download` with a new destination.
+Only use the executable after that command succeeds. Check the available
+commands with `./download/teale-linux-x86_64 --help`. This needs no desktop
+bundle. The checksum detects transfer errors. Trust the release source.
+
+On Linux x86-64, `bash cli/package-linux.sh` runs the CLI tests and builds
+both files under `.build/`. Run `bash cli/test-download-linux.sh` to check
+the download logic offline.
 
 ## Deploying
 
