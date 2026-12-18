@@ -20,6 +20,7 @@ import CompilerKit
 import ChatKit
 import PrivacyFilterKit
 import GatewayKit
+import WhisperRunner
 
 // MARK: - App State
 
@@ -756,6 +757,9 @@ public final class AppState {
 
     /// Call once at app launch to initialize async components (auth, credit ledger, agent)
     public func initializeAsync() async {
+
+        // audio.transcribe.v1: load Whisper inside the app when switched on.
+        startAudioTranscribeIfConfigured()
 
         // Load saved chat conversations; ensure a default DM with the AI exists
         // so the user always has a conversation to open.
@@ -2103,6 +2107,33 @@ public final class AppState {
         isUpdatingWANToggle = true
         wanEnabled = enabled
         isUpdatingWANToggle = false
+    }
+
+    @ObservationIgnored private var audioTranscribeStarted = false
+
+    /// Load the Whisper runner when `TEALE_AUDIO_TRANSCRIBE=1` (or the user
+    /// default `teale.audioTranscribe.enabled`) is set. The WAN route serves
+    /// and advertises `audio.transcribe.v1` only after the model has loaded;
+    /// until then an audioRequest gets audioError `model_unavailable`.
+    private func startAudioTranscribeIfConfigured() {
+        // initializeAsync runs more than once (app start and each window
+        // open); load the model once.
+        guard !audioTranscribeStarted else { return }
+        guard let config = WhisperKitTranscriber.Configuration.fromEnvironment() else { return }
+        audioTranscribeStarted = true
+        let wan = wanManager
+        Task.detached(priority: .utility) {
+            let runner = WhisperKitTranscriber(configuration: config)
+            let started = Date()
+            do {
+                try await runner.load()
+                await wan.setAudioReceiver(AudioTranscribeReceiver(transcriber: runner))
+                Self.wanLog("Audio: Whisper model loaded in \(Int(Date().timeIntervalSince(started) * 1000)) ms; advertising \(AudioTranscribeV1.capability)")
+            } catch {
+                await wan.setAudioReceiver(nil)
+                Self.wanLog("Audio: Whisper model failed to load (\(type(of: error))); \(AudioTranscribeV1.capability) not advertised")
+            }
+        }
     }
 
     /// Unbuffered stderr log for WAN diagnostics (visible even when stdout is redirected to a file).

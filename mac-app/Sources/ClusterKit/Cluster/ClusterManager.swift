@@ -440,6 +440,11 @@ public final class ClusterManager: @unchecked Sendable {
             // Handled by TealeNetKit's PTN membership layer
             break
 
+        case .audioHello, .audioRequest, .audioResult, .audioError, .audioCancel:
+            // audio.transcribe.v1 jobs ride the WAN route (WANManager), never
+            // the LAN cluster transport.
+            break
+
         case .socksOpen, .socksOpenResult, .socksData, .socksClose:
             // PIN exit-node streams ride the WAN/PIN lane, never the LAN
             // cluster transport.

@@ -340,7 +340,7 @@ public actor WireGuardPeerConnection {
         let length = framed.withUnsafeBytes { $0.load(as: UInt32.self).bigEndian }
         guard framed.count >= 4 + Int(length) else { return }
         let jsonData = framed[framed.index(framed.startIndex, offsetBy: 4)..<framed.index(framed.startIndex, offsetBy: 4 + Int(length))]
-        guard let message = try? JSONDecoder().decode(ClusterMessage.self, from: jsonData) else { return }
+        guard let message = try? ClusterMessage.decodeWire(jsonData) else { return }
         for continuation in subscribers.values { continuation.yield(message) }
     }
 

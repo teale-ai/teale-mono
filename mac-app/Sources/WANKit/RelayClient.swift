@@ -221,19 +221,24 @@ public struct NodeCapabilities: Codable, Sendable {
     public var isAvailable: Bool
     /// Private TealeNet memberships this node belongs to.
     public var ptnIDs: [PTNIdentifier]?
+    /// Audio capabilities served right now (`audio.transcribe.v1` while the
+    /// Whisper model is loaded). Additive: omitted from the JSON when nil.
+    public var audioCapabilities: [AudioCapabilityAdvert]?
 
     public init(
         hardware: HardwareCapability,
         loadedModels: [String] = [],
         maxModelSizeGB: Double = 0,
         isAvailable: Bool = true,
-        ptnIDs: [PTNIdentifier]? = nil
+        ptnIDs: [PTNIdentifier]? = nil,
+        audioCapabilities: [AudioCapabilityAdvert]? = nil
     ) {
         self.hardware = hardware
         self.loadedModels = loadedModels
         self.maxModelSizeGB = maxModelSizeGB
         self.isAvailable = isAvailable
         self.ptnIDs = ptnIDs
+        self.audioCapabilities = audioCapabilities
     }
 }
 
@@ -377,6 +382,11 @@ public actor RelayClient {
         let uniqueURL = components.url ?? relayURL
 
         let task = urlSession.webSocketTask(with: uniqueURL)
+        // URLSession's default is 1 MiB per message. An audio.transcribe.v1
+        // segment (960,000 PCM bytes) is ~1.28 MB of JSON, ~1.71 MB once
+        // relayData base64-wraps the ciphertext; a larger frame would fail the
+        // receive. 4 MiB leaves room (the relay itself allows 16 MB).
+        task.maximumMessageSize = 4 * 1024 * 1024
         self.webSocketTask = task
         task.resume()
 
@@ -662,7 +672,8 @@ public actor RelayClient {
         let connection = RelayPeerConnection(
             sessionID: sessionID,
             remoteNodeID: remoteNodeID,
-            relayClient: self
+            relayClient: self,
+            localIdentity: config.identity
         )
         relayedConnections[sessionID] = connection
         if let pendingPackets = pendingRelayedData.removeValue(forKey: sessionID) {
