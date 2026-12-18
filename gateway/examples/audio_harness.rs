@@ -506,10 +506,8 @@ fn mac_packet(
         } => {
             let received = Instant::now();
             let pcm = STANDARD.decode(pcm)?;
-            let samples: Vec<i16> = pcm
-                .chunks_exact(2)
-                .map(|b| i16::from_le_bytes([b[0], b[1]]))
-                .collect();
+            let (pairs, _) = pcm.as_chunks::<2>();
+            let samples: Vec<i16> = pairs.iter().copied().map(i16::from_le_bytes).collect();
             let energy: f64 = samples.iter().map(|s| f64::from(*s).powi(2)).sum();
             let rms = (energy / samples.len().max(1) as f64).sqrt() / 32768.0;
             let digest = hex::encode(Sha256::digest(&pcm));

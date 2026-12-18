@@ -12,9 +12,10 @@ const WINDOW: usize = 16 * 16_000 * 2;
 // Ambiguous windows terminate the note before dispatch.
 pub(super) fn speech(pcm: &[u8]) -> Result<bool, Failure> {
     const WIDTH: usize = 320;
-    let samples: Vec<f64> = pcm
-        .chunks_exact(2)
-        .map(|s| i16::from_le_bytes([s[0], s[1]]) as f64)
+    let (pairs, _) = pcm.as_chunks::<2>();
+    let samples: Vec<f64> = pairs
+        .iter()
+        .map(|&sample| i16::from_le_bytes(sample) as f64)
         .collect();
     let frames: Vec<_> = samples
         .chunks(WIDTH)
@@ -55,8 +56,9 @@ pub(super) fn speech(pcm: &[u8]) -> Result<bool, Failure> {
     let voiced = selected.filter(|f| periodic(f.2)).count() as f64;
     if modulation < 1.8 {
         if voiced == 0.0 && variation < 0.13 && frames.len() >= 25 {
-            let powers = frames
-                .chunks_exact(5)
+            let (groups, _) = frames.as_chunks::<5>();
+            let powers = groups
+                .iter()
                 .map(|group| group.iter().map(|f| f.0 * f.0).sum::<f64>());
             let (low, high) = powers.fold((f64::INFINITY, 0.0_f64), |(lo, hi), p| {
                 (lo.min(p), hi.max(p))
@@ -82,9 +84,10 @@ pub(super) fn speech(pcm: &[u8]) -> Result<bool, Failure> {
 }
 
 fn periodic(frame: &[f64]) -> bool {
-    let mut down: Vec<_> = frame
-        .chunks_exact(4)
-        .map(|g| g.iter().sum::<f64>() / 4.0)
+    let (groups, _) = frame.as_chunks::<4>();
+    let mut down: Vec<_> = groups
+        .iter()
+        .map(|group| group.iter().sum::<f64>() / 4.0)
         .collect();
     let mean = down.iter().sum::<f64>() / down.len() as f64;
     down.iter_mut().for_each(|v| *v -= mean);
