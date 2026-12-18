@@ -34,15 +34,21 @@ const MAX_BODY: usize = 64 << 20;
 const MAX_TEXT: usize = 1 << 20;
 const MAX_NOTE_TIME: Duration = Duration::from_secs(1740);
 
-// One operator-owned, audio-only identity. Keep its digest as a deny record
-// after revocation so the same credential cannot fall through to legacy chat.
+#[derive(Clone)]
+pub(crate) struct AudioGrants(pub Arc<[Arc<AudioGrant>]>);
+
+pub(crate) enum Access {
+    Pilot(Instant),
+    Member(Arc<dyn Fn() -> bool + Send + Sync>),
+}
+
 pub(crate) struct AudioGrant {
     pub verifier: [u8; 32],
     pub scope: String,
     pub task: String,
     pub model: String,
     pub max_cost: u64,
-    pub expires: Instant,
+    pub access: Access,
     pub lifetime: watch::Receiver<()>,
     pub slot: Arc<Semaphore>,
     pub peer: Arc<dyn AudioPeer>,
@@ -104,18 +110,23 @@ fn one<'a>(headers: &'a HeaderMap, key: &str) -> Option<&'a str> {
     values.next().is_none().then_some(value)
 }
 
-impl AudioGrant {
-    fn matches(&self, token: &str) -> bool {
-        !token.is_empty()
-            && token.len() <= 512
-            && bool::from(self.verifier.ct_eq(&Sha256::digest(token.as_bytes())[..]))
+impl AudioGrants {
+    fn lookup(&self, token: &str) -> Option<&Arc<AudioGrant>> {
+        if token.is_empty() || token.len() > 512 {
+            return None;
+        }
+        let digest = Sha256::digest(token.as_bytes());
+        self.0
+            .iter()
+            .find(|grant| bool::from(grant.verifier.ct_eq(&digest[..])))
     }
+}
 
+impl AudioGrant {
     fn check(&self) -> Result<(), Failure> {
         if self.scope != "audio-transcription"
             || self.task != TASK
             || self.model != MODEL
-            || self.expires <= Instant::now()
             || !matches!(self.lifetime.has_changed(), Ok(false))
         {
             return Err(Failure::Denied);
@@ -123,27 +134,44 @@ impl AudioGrant {
         if self.max_cost != 0 {
             return Err(Failure::Cost);
         }
-        Ok(())
+        match &self.access {
+            Access::Pilot(expires) if *expires > Instant::now() => Ok(()),
+            Access::Member(active) if active() => Ok(()),
+            _ => Err(Failure::Denied),
+        }
+    }
+
+    async fn until_denied(&self) {
+        match &self.access {
+            Access::Pilot(expires) => time::sleep_until(*expires).await,
+            Access::Member(active) => loop {
+                time::sleep(Duration::from_secs(1)).await;
+                if !active() {
+                    return;
+                }
+            },
+        }
     }
 }
 
 pub(crate) fn admit(req: &mut Request) -> Result<bool, Failure> {
     let headers = req.headers();
-    let configured = req.extensions().get::<Arc<AudioGrant>>();
+    let configured = req.extensions().get::<AudioGrants>();
     // Recognize the identity even in ambiguous headers or the legacy
     // x-api-key spelling. Only one canonical Bearer is accepted below.
-    let recognized = configured.filter(|grant| {
+    let recognized = configured.and_then(|grants| {
         headers
             .get_all("authorization")
             .iter()
             .filter_map(|v| v.to_str().ok())
             .filter_map(|v| v.strip_prefix("Bearer "))
-            .any(|v| grant.matches(v.trim()))
-            || headers
-                .get_all("x-api-key")
-                .iter()
-                .filter_map(|v| v.to_str().ok())
-                .any(|v| grant.matches(v.trim()))
+            .chain(
+                headers
+                    .get_all("x-api-key")
+                    .iter()
+                    .filter_map(|value| value.to_str().ok()),
+            )
+            .find_map(|token| grants.lookup(token.trim()))
     });
     let audio = headers.contains_key("teale-task")
         || headers.contains_key("teale-model")
@@ -157,8 +185,9 @@ pub(crate) fn admit(req: &mut Request) -> Result<bool, Failure> {
     }
     let grant = recognized.ok_or(Failure::Denied)?;
     let token = one(headers, "authorization").and_then(|v| v.strip_prefix("Bearer "));
-    if !token.is_some_and(|t| grant.matches(t))
-        || headers.contains_key("x-api-key")
+    if !token.is_some_and(|value| {
+        bool::from(grant.verifier.ct_eq(&Sha256::digest(value.as_bytes())[..]))
+    }) || headers.contains_key("x-api-key")
         || req.method() != Method::POST
         || req.uri().path_and_query().map(|p| p.as_str()) != Some(INFERENCE)
         || one(headers, "teale-task") != Some(TASK)
@@ -266,7 +295,7 @@ async fn handle(mut req: Request, permit: Permit) -> Result<Response, Failure> {
         biased;
         _ = revoked.changed() => Err(Failure::Denied),
         _ = disconnected => Err(Failure::Unavailable),
-        _ = time::sleep_until(grant.expires) => Err(Failure::Denied),
+        _ = grant.until_denied() => Err(Failure::Denied),
         _ = time::sleep_until(deadline) => Err(Failure::Unavailable),
         result = work => result,
     }

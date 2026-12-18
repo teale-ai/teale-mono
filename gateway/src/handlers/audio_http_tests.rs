@@ -118,7 +118,7 @@ fn setup(mode: usize) -> (Arc<AudioGrant>, Arc<Peer>, watch::Sender<()>) {
         task: TASK.into(),
         model: MODEL.into(),
         max_cost: 0,
-        expires: Instant::now() + Duration::from_secs(900),
+        access: Access::Pilot(Instant::now() + Duration::from_secs(900)),
         lifetime,
         slot: Arc::new(Semaphore::new(1)),
         peer: peer.clone(),
@@ -136,7 +136,7 @@ fn request(grant: &Arc<AudioGrant>, length: usize, body: Body) -> Request {
         .header("teale-max-cost", "0")
         .header("content-type", "audio/ogg")
         .header("content-length", length)
-        .extension(grant.clone())
+        .extension(AudioGrants(Arc::from([grant.clone()])))
         .body(body)
         .unwrap()
 }
@@ -245,16 +245,15 @@ async fn whatsapp_opus_without_eos_requires_a_complete_final_page_and_packet() {
     assert_eq!(peer.calls.load(Ordering::SeqCst), 1);
 }
 
+fn unread() -> Body {
+    Body::from_stream(stream::poll_fn(
+        |_| -> std::task::Poll<Option<Result<Bytes, io::Error>>> { panic!("denied body polled") },
+    ))
+}
+
 #[tokio::test]
 async fn auth_and_framing_reject_before_polling_body() {
     let (grant, peer, _sender) = setup(0);
-    let unread = || {
-        Body::from_stream(stream::poll_fn(
-            |_| -> std::task::Poll<Option<Result<Bytes, io::Error>>> {
-                panic!("denied body polled")
-            },
-        ))
-    };
     for (key, value) in [
         ("authorization", "Bearer general"),
         ("teale-task", "chat"),
@@ -291,7 +290,7 @@ async fn auth_and_framing_reject_before_polling_body() {
         Ok(true)
     ));
     let mut disabled = request(&grant, 8, unread());
-    disabled.extensions_mut().remove::<Arc<AudioGrant>>();
+    disabled.extensions_mut().remove::<AudioGrants>();
     assert_eq!(run(disabled).await.0, StatusCode::FORBIDDEN);
     for key in ["authorization", "x-api-key"] {
         let val = if key == "authorization" {
@@ -304,7 +303,7 @@ async fn auth_and_framing_reject_before_polling_body() {
             .method("POST")
             .header(key, val)
             .header("content-type", "application/json")
-            .extension(grant.clone())
+            .extension(AudioGrants(Arc::from([grant.clone()])))
             .body(unread())
             .unwrap();
         assert_eq!(run(req).await.0, StatusCode::FORBIDDEN);
@@ -323,12 +322,81 @@ async fn auth_and_framing_reject_before_polling_body() {
 }
 
 #[tokio::test]
+async fn private_requesters_are_independent_and_never_fall_back_to_chat() {
+    let (mut first, first_peer, _first_lifetime) = setup(0);
+    let (mut second, second_peer, _second_lifetime) = setup(0);
+    let other = "separate-test-credential";
+    Arc::get_mut(&mut first).unwrap().access = Access::Member(Arc::new(|| false));
+    let member = Arc::get_mut(&mut second).unwrap();
+    member.verifier = Sha256::digest(other).into();
+    member.access = Access::Member(Arc::new(|| true));
+    member.slot = first.slot.clone();
+    let grants = AudioGrants(Arc::from([first.clone(), second.clone()]));
+    let make = |token: &str, length, body| {
+        let mut req = request(&first, length, body);
+        req.extensions_mut().insert(grants.clone());
+        req.headers_mut().insert(
+            "authorization",
+            HeaderValue::from_str(&format!("Bearer {token}")).unwrap(),
+        );
+        req
+    };
+    for token in [TEST_TOKEN, "unknown", "separate-test-credential "] {
+        assert_eq!(run(make(token, 1, unread())).await.0, StatusCode::FORBIDDEN);
+    }
+    for token in [TEST_TOKEN, other] {
+        let mut chat = make(token, 1, unread());
+        chat.headers_mut().remove("teale-task");
+        chat.headers_mut().remove("teale-model");
+        chat.headers_mut()
+            .insert("content-type", HeaderValue::from_static("application/json"));
+        assert_eq!(run(chat).await.0, StatusCode::FORBIDDEN);
+    }
+    let mut paid = make(other, 1, unread());
+    paid.headers_mut()
+        .insert("teale-max-cost", HeaderValue::from_static("1"));
+    assert_eq!(run(paid).await.0, StatusCode::PAYMENT_REQUIRED);
+    let bytes = fixture(PT_DIR, PT[0]);
+    let (status, response) = run(make(other, bytes.len(), chunks(bytes))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(response["cost"], 0);
+    assert_eq!(first_peer.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(second_peer.calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn private_membership_revocation_cancels_in_flight_work() {
+    let (mut grant, peer, _sender) = setup(1);
+    let active = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let check = active.clone();
+    Arc::get_mut(&mut grant).unwrap().access =
+        Access::Member(Arc::new(move || check.load(Ordering::SeqCst)));
+    let data = fixture(PT_DIR, PT[0]);
+    let work = tokio::spawn(run(request(&grant, data.len(), chunks(data))));
+    time::timeout(STARTUP_BUDGET, peer.started.notified())
+        .await
+        .unwrap();
+    active.store(false, Ordering::SeqCst);
+    let (status, _) = time::timeout(Duration::from_secs(5), work)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(peer.active.load(Ordering::SeqCst), 0);
+    reaped(&grant).await;
+    assert_eq!(
+        run(request(&grant, 1, unread())).await.0,
+        StatusCode::FORBIDDEN
+    );
+}
+
+#[tokio::test]
 async fn expired_wrong_scope_and_billed_grants_are_rejected() {
     for case in 0..5 {
         let (mut grant, peer, _sender) = setup(0);
         let record = Arc::get_mut(&mut grant).unwrap();
         match case {
-            0 => record.expires = Instant::now(),
+            0 => record.access = Access::Pilot(Instant::now()),
             1 => record.task = "chat".into(),
             2 => record.model = "general".into(),
             3 => record.max_cost = 1,
@@ -450,7 +518,8 @@ async fn transport_eof_and_expiry_cancel_in_flight_work() {
     reaped(&grant).await;
 
     let (mut grant, peer, _sender) = setup(0);
-    Arc::get_mut(&mut grant).unwrap().expires = Instant::now() + Duration::from_millis(100);
+    Arc::get_mut(&mut grant).unwrap().access =
+        Access::Pilot(Instant::now() + Duration::from_millis(100));
     let pending = Body::from_stream(stream::pending::<Result<Bytes, io::Error>>());
     let (status, _) = time::timeout(Duration::from_secs(3), run(request(&grant, 1, pending)))
         .await

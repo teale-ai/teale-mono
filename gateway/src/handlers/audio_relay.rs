@@ -1,5 +1,8 @@
-use super::audio_http::{AdmittedPcm, AudioGrant, AudioPeer, Failure, Segment};
+use super::audio_http::{
+    Access, AdmittedPcm, AudioGrant, AudioGrants, AudioPeer, Failure, Segment,
+};
 use crate::audio::{AudioDispatcher, AuthorizedWindow};
+use crate::db::DbPool;
 use crate::state::AppState;
 use async_trait::async_trait;
 use axum::{Extension, Router};
@@ -19,6 +22,56 @@ struct Settings {
     gateway_secret_hex: String,
     grant_sha256: String,
     expires_unix: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PinSettings {
+    pin_id: String,
+    requesters: Vec<Requester>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Requester {
+    device_id: String,
+    grant_sha256: String,
+}
+
+fn active_pair(pool: &DbPool, network: &str, requester: &str, supplier: &str, key: &str) -> bool {
+    pool.lock()
+        .query_row(
+            "SELECT EXISTS (
+          SELECT 1 FROM pins AS network
+          JOIN pin_members AS client ON client.pin_id = network.pin_id
+          JOIN pin_members AS host ON host.pin_id = network.pin_id
+          WHERE network.pin_id = ?1 AND network.deleted_at IS NULL
+            AND client.device_id = ?2 AND client.node_pubkey = client.device_id
+            AND client.status = 'active' AND client.serves_models = 0 AND client.offers_exit = 0
+            AND host.device_id = ?3 AND host.node_pubkey = host.device_id
+            AND host.status = 'active' AND host.serves_models = 1 AND host.wg_pubkey = ?4
+        )",
+            [network, requester, supplier, key],
+            |row| row.get::<_, bool>(0),
+        )
+        .unwrap_or(false)
+}
+
+impl PinSettings {
+    fn parse(raw: &[u8], pilot: [u8; 32], supplier: &str) -> anyhow::Result<Self> {
+        let settings: Self = serde_json::from_slice(raw)
+            .map_err(|_| anyhow::anyhow!("invalid private audio configuration"))?;
+        anyhow::ensure!(uuid::Uuid::parse_str(&settings.pin_id)?.to_string() == settings.pin_id);
+        anyhow::ensure!((1..=64).contains(&settings.requesters.len()));
+        let mut devices = std::collections::HashSet::from([decode(supplier)?]);
+        let mut grants = std::collections::HashSet::from([pilot]);
+        for requester in &settings.requesters {
+            let device = decode(&requester.device_id)?;
+            anyhow::ensure!(hex::encode(device) == requester.device_id && devices.insert(device));
+            anyhow::ensure!(grants.insert(decode(&requester.grant_sha256)?));
+        }
+        Ok(settings)
+    }
 }
 
 struct Supplier {
@@ -90,8 +143,13 @@ pub fn attach(router: Router<AppState>, state: &AppState) -> Router<AppState> {
     let Some(raw) = std::env::var_os("TEALE_AUDIO_PILOT") else {
         return router;
     };
-    match configured_grant(raw.as_encoded_bytes(), state) {
-        Ok(grant) => router.layer(Extension(grant)),
+    let network = std::env::var_os("TEALE_AUDIO_PIN");
+    match configured_grants(
+        raw.as_encoded_bytes(),
+        network.as_deref().map(std::ffi::OsStr::as_encoded_bytes),
+        state,
+    ) {
+        Ok(grants) => router.layer(Extension(grants)),
         Err(_) => {
             tracing::warn!("audio pilot disabled: check configuration and expiry");
             router
@@ -99,11 +157,39 @@ pub fn attach(router: Router<AppState>, state: &AppState) -> Router<AppState> {
     }
 }
 
-fn configured_grant(raw: &[u8], state: &AppState) -> anyhow::Result<Arc<AudioGrant>> {
+fn configured_grants(
+    raw: &[u8],
+    network: Option<&[u8]>,
+    state: &AppState,
+) -> anyhow::Result<AudioGrants> {
     let settings: Settings =
         serde_json::from_slice(raw).map_err(|_| anyhow::anyhow!("invalid audio configuration"))?;
-    let expires = expiry(settings.expires_unix, SystemTime::now())?;
+    let expires = expiry(settings.expires_unix, SystemTime::now());
     let verifier = decode(&settings.grant_sha256)?;
+    let mut policies = Vec::new();
+    if let Some(raw) = network {
+        let config = PinSettings::parse(raw, verifier, &settings.supplier_id)?;
+        let db = state
+            .db
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("missing PIN database"))?;
+        for requester in config.requesters {
+            let pool = db.clone();
+            let network = config.pin_id.clone();
+            let supplier = settings.supplier_id.clone();
+            let key = settings.supplier_public_hex.clone();
+            let digest = decode(&requester.grant_sha256)?;
+            let active =
+                move || active_pair(&pool, &network, &requester.device_id, &supplier, &key);
+            policies.push((digest, Access::Member(Arc::new(active))));
+        }
+    }
+    let deadline = if policies.is_empty() {
+        expires?
+    } else {
+        expires.unwrap_or_else(|_| Instant::now())
+    };
+    policies.push((verifier, Access::Pilot(deadline)));
     let supplier = Supplier {
         state: state.clone(),
         id: settings.supplier_id,
@@ -118,35 +204,103 @@ fn configured_grant(raw: &[u8], state: &AppState) -> anyhow::Result<Arc<AudioGra
         .dispatcher()
         .map_err(|_| anyhow::anyhow!("invalid audio supplier"))?;
     let (revoke, lifetime) = watch::channel(());
-    let grant = Arc::new(AudioGrant {
-        verifier,
-        scope: "audio-transcription".into(),
-        task: TASK.into(),
-        model: "teale/audio-auto".into(),
-        max_cost: 0,
-        expires,
-        lifetime,
-        slot: Arc::new(Semaphore::new(1)),
-        peer: Arc::new(supplier),
-    });
+    let slot = Arc::new(Semaphore::new(1));
+    let peer = Arc::new(supplier);
+    let grants = policies
+        .into_iter()
+        .map(|(verifier, access)| {
+            Arc::new(AudioGrant {
+                verifier,
+                scope: "audio-transcription".into(),
+                task: TASK.into(),
+                model: "teale/audio-auto".into(),
+                max_cost: 0,
+                access,
+                lifetime: lifetime.clone(),
+                slot: slot.clone(),
+                peer: peer.clone(),
+            })
+        })
+        .collect::<Vec<_>>();
     #[cfg(unix)]
     let mut stop = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::user_defined1())?;
     tokio::spawn(async move {
         #[cfg(unix)]
         tokio::select! {
-            _ = tokio::time::sleep_until(expires) => (),
+            _ = revoke.closed() => (),
             _ = stop.recv() => (),
         }
         #[cfg(not(unix))]
-        tokio::time::sleep_until(expires).await;
+        revoke.closed().await;
         drop(revoke);
     });
-    Ok(grant)
+    Ok(AudioGrants(grants.into()))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn private_configuration_rejects_shared_identities_and_pilot_reuse() {
+        let network = uuid::Uuid::new_v4().to_string();
+        let config = |members: &[(&str, &str)]| {
+            let requesters = members
+                .iter()
+                .map(|(device, grant)| {
+                    serde_json::json!({
+                        "device_id": device.repeat(32), "grant_sha256": grant.repeat(32)
+                    })
+                })
+                .collect::<Vec<_>>();
+            serde_json::to_vec(&serde_json::json!({"pin_id": network, "requesters": requesters}))
+                .unwrap()
+        };
+        let valid = |members: &[(&str, &str)]| {
+            PinSettings::parse(&config(members), [0x11; 32], &"22".repeat(32)).is_ok()
+        };
+        assert!(valid(&[("33", "44"), ("55", "66")]));
+        assert!(!valid(&[]));
+        assert!(!valid(&[("33", "11")]));
+        assert!(!valid(&[("22", "44")]));
+        assert!(!valid(&[("33", "00")]));
+        assert!(!valid(&[("33", "44"), ("33", "66")]));
+        assert!(!valid(&[("33", "ab"), ("55", "AB")]));
+    }
+
+    #[test]
+    fn private_audio_requires_both_exact_active_members_in_one_network() {
+        use crate::pins;
+        let pool = crate::db::open_in_memory().unwrap();
+        pool.lock().execute("INSERT INTO account_wallets (account_user_id, balance_credits, usdc_cents, created_at, updated_at) VALUES ('owner', 0, 0, 1, 1)", []).unwrap();
+        let network = pins::create_pin(&pool, "test", "owner").unwrap().pin_id;
+        let other = pins::create_pin(&pool, "other", "owner").unwrap().pin_id;
+        let check = || active_pair(&pool, &network, "user", "supplier", "public");
+        pins::submit_join(&pool, &network, "user", "user", None).unwrap();
+        pins::update_member(&pool, &network, "user", None, Some(false)).unwrap();
+        for pin in [&network, &other] {
+            pins::submit_join(&pool, pin, "supplier", "supplier", None).unwrap();
+            pins::approve_member(&pool, pin, "supplier", "owner").unwrap();
+            pins::update_member_endpoints(&pool, pin, "supplier", "[]", "[]", "public").unwrap();
+        }
+        assert!(!check());
+        pins::approve_member(&pool, &network, "user", "owner").unwrap();
+        assert!(check());
+        assert!(!active_pair(&pool, &other, "user", "supplier", "public"));
+        assert!(!active_pair(&pool, &network, "user", "supplier", "wrong"));
+        for device in ["user", "supplier"] {
+            pins::set_member_disabled(&pool, &network, device, true).unwrap();
+            assert!(!check());
+            pins::set_member_disabled(&pool, &network, device, false).unwrap();
+            assert!(check());
+        }
+        pins::set_member_offers_exit(&pool, &network, "user", true).unwrap();
+        assert!(!check());
+        pins::set_member_offers_exit(&pool, &network, "user", false).unwrap();
+        assert!(check());
+        pins::remove_member(&pool, &network, "user", "owner").unwrap();
+        assert!(!check());
+    }
 
     #[test]
     fn pilot_rejects_missing_or_malformed_trust_material() {
