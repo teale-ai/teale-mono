@@ -105,8 +105,10 @@ echo "== 3. mock relay and mock Mac"
 read -r gw_secret gw_public < <("$bin" keygen)
 read -r mac_secret mac_public < <("$bin" keygen)
 mac_node=$(od -An -tx1 -N32 /dev/urandom | tr -d ' \n')
+read -r backup_secret backup_public < <("$bin" keygen)
+backup_node=$(od -An -tx1 -N32 /dev/urandom | tr -d ' \n')
 cat > "$work/gateway.toml" <<EOF
-# Harness config: everything on 127.0.0.1; only the mock Mac is fleet.
+# Everything on loopback. Only the mock Macs are fleet.
 bind = "127.0.0.1:18080"
 display_name = "teale-gateway-harness"
 identity_path = "$work/gateway-identity.key"
@@ -114,7 +116,11 @@ models_yaml = "/src/gateway/models.yaml"
 [relay]
 url = "$relay_url"
 [fleet]
-allowed_node_ids = ["$mac_node"]
+allowed_node_ids = ["$mac_node", "$backup_node"]
+[reliability]
+# The mock Macs only refresh via discovery. Poll before the default
+# 30-second freshness limit, including during a 60-second stalled job.
+discover_interval_seconds = 10
 [synthetic_probes]
 enabled = false
 EOF
@@ -124,17 +130,22 @@ sed -e "s#gateway-identity.key#binary-identity.key#" -e "s#18080#18082#" "$work/
 pids+=($!)
 wait_for 10 "the mock relay" bash -c "exec 3<>/dev/tcp/${relay_addr%:*}/${relay_addr#*:}"
 t0=$(now_ms)
-"$bin" mac --relay "$relay_url" --node-id "$mac_node" --wg-secret "$mac_secret" \
+echo normal > "$work/control"
+MOCK_AUDIO_CONTROL="$work/control" "$bin" mac --relay "$relay_url" --node-id "$mac_node" --wg-secret "$mac_secret" \
     --gateway-wg-public "$gw_public" > "$work/mac.log" 2>&1 &
 pids+=($!)
 wait_for 10 "the mock Mac to register" grep -q 'registered as' "$work/mac.log"
+"$bin" mac --relay "$relay_url" --node-id "$backup_node" --wg-secret "$backup_secret" \
+    --gateway-wg-public "$gw_public" > "$work/backup.log" 2>&1 &
+pids+=($!)
+wait_for 10 "the backup to register" grep -q 'registered as' "$work/backup.log"
 echo "mock Mac ${mac_node:0:12} registered in $(( $(now_ms) - t0 )) ms"
 
 echo "== 4. the teale-gateway binary boots with a disposable audio grant"
 token="harness-$(od -An -tx1 -N16 /dev/urandom | tr -d ' \n')"
 grant_sha=$(printf '%s' "$token" | sha256sum | cut -d' ' -f1)
-pilot=$(printf '{"supplier_id":"%s","supplier_public_hex":"%s","gateway_secret_hex":"%s","grant_sha256":"%s","expires_unix":%d}' \
-    "$mac_node" "$mac_public" "$gw_secret" "$grant_sha" $(( $(date +%s) + 3600 )))
+pilot=$(printf '{"supplier_id":"%s","supplier_public_hex":"%s","gateway_secret_hex":"%s","grant_sha256":"%s","expires_unix":%d,"backups":[{"supplier_id":"%s","supplier_public_hex":"%s"}]}' \
+    "$mac_node" "$mac_public" "$gw_secret" "$grant_sha" $(( $(date +%s) + 3600 )) "$backup_node" "$backup_public")
 t0=$(now_ms)
 TEALE_AUDIO_PILOT="$pilot" RUST_LOG=info "$gw" --config "$work/binary.toml" \
     --models-yaml /src/gateway/models.yaml --db-path "$work/binary-ledger.db" > "$work/binary.log" 2>&1 &
@@ -198,6 +209,55 @@ job_rc=$?
 set -e
 check "library job: audioResult names the PCM it sent" test "$job_rc" -eq 0
 sleep 0.2
+
+echo "== 8. concurrent notes and failover over the same mock relay"
+clip="$work/syllables-48k-mono.ogg"
+backup_count() { grep -c audioRequest "$work/backup.log" || true; }
+same_note() {
+    local name=$1
+    read -r code secs < <(post "$clip" "$work/$name.json")
+    check "$name: HTTP 200" test "$code" = 200
+    check "$name: exactly one complete zero-cost result" cmp -s "$work/http-syllables.json" "$work/$name.json"
+}
+echo hold > "$work/control"
+post "$clip" "$work/held.json" > "$work/held.status" &
+held=$!
+wait_for 10 "the first note to reach the primary" grep -q 'holding result' "$work/mac.log"
+before=$(backup_count)
+same_note concurrent
+check "concurrent: backup handled the second note" test "$(backup_count)" -eq "$((before + 1))"
+echo normal > "$work/control"
+wait "$held"
+check "concurrent: first request completed" grep -q '^200 ' "$work/held.status"
+check "concurrent: first result intact" cmp -s "$work/http-syllables.json" "$work/held.json"
+
+# Use the real per-window timeout. The abandoned session cannot answer later.
+echo stall > "$work/control"
+before=$(backup_count)
+same_note stalled
+check "stalled: primary received the note" grep -q 'withholding result' "$work/mac.log"
+check "stalled: one retry" test "$(backup_count)" -eq "$((before + 1))"
+
+# Establish the exact output for a multi-window clip before cutting its second
+# session. A duplicated first window or any missing suffix changes this JSON.
+echo normal > "$work/control"
+/usr/bin/ffmpeg -hide_banner -loglevel error -nostdin \
+    -f lavfi -i "aevalsrc=exprs='${syllables}':s=48000:d=36" \
+    -ac 1 -c:a libopus -b:a 32k "$work/long.ogg"
+read -r code secs < <(post "$work/long.ogg" "$work/intact.json")
+check "long baseline: HTTP 200" test "$code" = 200
+check "long baseline: complete speech" grep -q '"status":"ok"' "$work/intact.json"
+echo drop-second > "$work/control"
+before=$(backup_count)
+read -r code secs < <(post "$work/long.ogg" "$work/dropped.json")
+check "dropped: HTTP 200" test "$code" = 200
+check "dropped: receiver disconnected mid-note" grep -q 'disconnecting during second window' "$work/mac.log"
+check "dropped: unfinished windows used backup" test "$(backup_count)" -gt "$before"
+check "dropped: no duplicate or partial text" cmp -s "$work/intact.json" "$work/dropped.json"
+wait_for 10 "the primary to leave" grep -q "${mac_node:0:12} left" "$work/relay.log"
+before=$(backup_count)
+same_note missing
+check "missing: one backup dispatch" test "$(backup_count)" -eq "$((before + 1))"
 
 echo "-- mock relay log"; sed 's/^/  /' "$work/relay.log"
 echo "-- mock Mac log"; sed 's/^/  /' "$work/mac.log"

@@ -71,7 +71,7 @@ pub enum SessionEvent {
 #[derive(Clone)]
 pub struct RelayHandle {
     node_id: String,
-    pub(crate) audio: Arc<Mutex<Option<crate::audio::Inbox>>>,
+    pub(crate) audio: Arc<Mutex<HashMap<String, crate::audio::Inbox>>>,
     sessions: Arc<DashMap<String, PendingSession>>,
     /// Waiters registered before `relayReady` arrives (by session_id).
     ready_waiters: Arc<Mutex<HashMap<String, ReadyWaiter>>>,

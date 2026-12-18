@@ -211,7 +211,7 @@ async fn mac_registration_without_chat_models_is_audio_supply_only() {
         .to_text()
         .unwrap()
         .contains("relayClose"));
-    assert!(registry.in_flight(PEER) == 0 && relay.audio.lock().is_none());
+    assert!(registry.in_flight(PEER) == 0 && relay.audio.lock().is_empty());
 }
 
 #[tokio::test(start_paused = true)]
@@ -245,7 +245,7 @@ async fn heartbeat_without_audio_capability_withdraws_audio_supply() {
         Err(Failure::Unavailable)
     ));
     assert!(
-        out.try_recv().is_err() && registry.in_flight(PEER) == 0 && relay.audio.lock().is_none()
+        out.try_recv().is_err() && registry.in_flight(PEER) == 0 && relay.audio.lock().is_empty()
     );
     // Still a live, registered node, and still no chat supply.
     assert!(registry.device_count() == 1 && registry.eligible_devices(MODEL).is_empty());
@@ -368,7 +368,7 @@ async fn withdrawal_while_a_job_holds_its_slot(replay: bool) {
     // No new job opens the withdrawn Mac either.
     let mut out = peer.out;
     assert!(!new_job_opens(&dispatcher, &mut out, &lifetime).await);
-    assert!(registry.in_flight(PEER) == 0 && relay.audio.lock().is_none());
+    assert!(registry.in_flight(PEER) == 0 && relay.audio.lock().is_empty());
     assert!(relay.ready_waiters.lock().is_empty() && relay.sessions.is_empty());
 }
 
@@ -425,7 +425,7 @@ async fn withdrawal_holds_over_snapshots_with_only_last_seen_refreshed() {
     chat_data(&registry, &relay, &mac_heartbeat_ack_json()).await;
     inbound(&registry, &relay, snapshot(true, 787_000_100.0)).await;
     assert!(!new_job_opens(&dispatcher, &mut out, &lifetime).await);
-    assert!(registry.in_flight(PEER) == 0 && relay.audio.lock().is_none());
+    assert!(registry.in_flight(PEER) == 0 && relay.audio.lock().is_empty());
 }
 
 #[tokio::test(start_paused = true)]
@@ -941,7 +941,7 @@ async fn exchange_and_cleanup_over_existing_relay_events() {
         } else {
             assert!(result.is_err());
         }
-        assert!(registry.in_flight(PEER) == 0 && relay.audio.lock().is_none());
+        assert!(registry.in_flight(PEER) == 0 && relay.audio.lock().is_empty());
         assert!(relay.ready_waiters.lock().is_empty() && relay.sessions.is_empty());
     }
 }
@@ -1030,6 +1030,6 @@ async fn dropped_open_releases_waiter_and_single_flight_slot() {
         .to_text()
         .unwrap()
         .contains("relayClose"));
-    assert!(relay.audio.lock().is_none() && relay.ready_waiters.lock().is_empty());
+    assert!(relay.audio.lock().is_empty() && relay.ready_waiters.lock().is_empty());
     assert!(registry.in_flight(PEER) == 0);
 }
