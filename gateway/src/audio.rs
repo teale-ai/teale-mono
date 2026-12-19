@@ -20,6 +20,13 @@ const NOISE_OVERHEAD: usize = 24;
 const MSG2_BYTES: usize = 1 + 32 + 12 + 16; // marker, ephemeral, timestamp, tag
 const TIMEOUT: Duration = Duration::from_secs(60);
 
+/// Invalid ends the caller's note with 422, so each one is logged where it
+/// starts, in static words: no frame, text, id or size.
+fn refused() -> Failure {
+    tracing::warn!("audio rejected: supplier reply");
+    Failure::Invalid
+}
+
 pub struct Transcript {
     pub text: String,
     pub language: Language,
@@ -153,7 +160,10 @@ impl Session<'_> {
             .map_err(|_| Failure::Unavailable)
     }
     fn seal(&mut self, frame: Frame) -> Result<Vec<u8>, Failure> {
-        let json = frame.encode().map_err(|_| Failure::Invalid)?;
+        let json = frame.encode().map_err(|_| {
+            tracing::warn!("audio rejected: request frame");
+            Failure::Invalid
+        })?;
         Ok(self
             .cipher
             .as_mut()
@@ -163,13 +173,13 @@ impl Session<'_> {
     /// `packet` decrypted; it must carry `counter`.
     fn unseal(&mut self, packet: &[u8], limit: usize, counter: u64) -> Result<Vec<u8>, Failure> {
         if packet.len() > limit + NOISE_OVERHEAD || !packet.starts_with(&counter.to_le_bytes()) {
-            return Err(Failure::Invalid);
+            return Err(refused());
         }
         self.cipher
             .as_mut()
             .ok_or(Failure::Unavailable)?
             .decrypt(packet)
-            .map_err(|_| Failure::Invalid)
+            .map_err(|_| refused())
     }
     /// The next packet, which must carry `counter`, decrypted.
     async fn open(
@@ -188,7 +198,7 @@ impl Session<'_> {
         counter: u64,
     ) -> Result<Frame, Failure> {
         let plain = self.open(packets, limit, counter).await?;
-        Frame::decode(&plain, limit).map_err(|_| Failure::Invalid)
+        Frame::decode(&plain, limit).map_err(|_| refused())
     }
 }
 
@@ -317,7 +327,7 @@ impl<'a> AudioDispatcher<'a> {
             self.registry.audio_heartbeat(self.peer, advertised);
             return Ok(None);
         }
-        let frame = Frame::decode(plain, audio::MAX_REPLY).map_err(|_| Failure::Invalid)?;
+        let frame = Frame::decode(plain, audio::MAX_REPLY).map_err(|_| refused())?;
         match &frame {
             Frame::AudioHello { .. } => Ok(None),
             Frame::AudioResult { request_id, .. } | Frame::AudioError { request_id, .. }
@@ -325,7 +335,7 @@ impl<'a> AudioDispatcher<'a> {
             {
                 Ok(Some(frame))
             }
-            _ => Err(Failure::Invalid),
+            _ => Err(refused()),
         }
     }
 
@@ -354,18 +364,21 @@ impl<'a> AudioDispatcher<'a> {
         session.send(&handshake)?;
         let reply = packets.recv().await.ok_or(Failure::Unavailable)?;
         if reply.len() != MSG2_BYTES || reply[0] != 0x02 {
-            return Err(Failure::Invalid);
+            return Err(refused());
         }
-        let keys = noise::initiator_finish(state, &reply[1..]).map_err(|_| Failure::Invalid)?;
+        let keys = noise::initiator_finish(state, &reply[1..]).map_err(|_| refused())?;
         session.cipher = Some(noise::NoiseSession::new(keys));
         if !matches!(
             session.read(packets, audio::MAX_HELLO, 0).await?,
             Frame::AudioHello { .. }
         ) {
-            return Err(Failure::Invalid);
+            return Err(refused());
         }
         let id = Uuid::new_v4();
-        let request = Frame::request(id, window.pcm).map_err(|_| Failure::Invalid)?;
+        let request = Frame::request(id, window.pcm).map_err(|_| {
+            tracing::warn!("audio rejected: request frame");
+            Failure::Invalid
+        })?;
         let bytes = session.seal(request)?;
         {
             let slot = self.relay.audio.lock();
@@ -393,6 +406,9 @@ impl<'a> AudioDispatcher<'a> {
                 break frame;
             }
         };
+        // The job's one terminal reply: the supplier is done with it, so no
+        // audioCancel follows, whatever happens to its result below.
+        session.outstanding = None;
         let slot = self.relay.audio.lock();
         if !slot
             .as_ref()
@@ -407,10 +423,14 @@ impl<'a> AudioDispatcher<'a> {
             let plain = session.unseal(&packet, audio::MAX_REPLY, counter)?;
             counter += 1;
             if self.reply_for(&plain, &id)?.is_some() {
-                return Err(Failure::Invalid);
+                return Err(refused());
             }
         }
-        let result = match response {
+        match response {
+            // Whisper heard nothing (the Mac logs code=ok): no speech.
+            Frame::AudioResult {
+                request_id, text, ..
+            } if request_id == id && text.trim().is_empty() => Err(Failure::NoSpeech),
             Frame::AudioResult {
                 request_id,
                 text,
@@ -425,9 +445,7 @@ impl<'a> AudioDispatcher<'a> {
                 );
                 Err(code.failure())
             }
-            _ => return Err(Failure::Invalid),
-        };
-        session.outstanding = None;
-        result
+            _ => Err(refused()),
+        }
     }
 }

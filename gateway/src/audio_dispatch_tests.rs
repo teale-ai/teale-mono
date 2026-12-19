@@ -532,6 +532,9 @@ async fn mac_heartbeat_ack_is_neither_advert_nor_withdrawal() {
 enum Case {
     Success,
     Refused(ErrorCode),
+    // Whisper heard nothing: the Mac replies code=ok with empty or blank text.
+    EmptyText,
+    BlankText,
     WrongReady,
     WrongSender,
     WrongDestination,
@@ -708,9 +711,14 @@ impl Peer<'_> {
                 code,
             }
         } else {
+            let text = match case {
+                Case::EmptyText => "",
+                Case::BlankText => " \n ",
+                _ => "Olá.",
+            };
             Frame::AudioResult {
                 request_id: id,
-                text: "Olá.".into(),
+                text: text.into(),
                 language: Language::Pt,
             }
         };
@@ -810,9 +818,17 @@ impl Peer<'_> {
                 }
             }
         }
+        // A job that has its one terminal reply is finished: no audioCancel
+        // follows it, even when its result is not used (WithdrawMidJob).
         if !matches!(
             case,
-            Case::Success | Case::Refused(_) | Case::HeartbeatMidJob | Case::HeartbeatBurst
+            Case::Success
+                | Case::Refused(_)
+                | Case::EmptyText
+                | Case::BlankText
+                | Case::HeartbeatMidJob
+                | Case::HeartbeatBurst
+                | Case::WithdrawMidJob
         ) {
             let cancel = self.packet().await;
             let json = noise.decrypt(&cancel).unwrap();
@@ -830,6 +846,8 @@ async fn exchange_and_cleanup_over_existing_relay_events() {
     // gateway does not know).
     let cases = [
         Case::Success,
+        Case::EmptyText,
+        Case::BlankText,
         Case::DuplicateField,
         Case::WrongReady,
         Case::WrongSender,
@@ -904,6 +922,10 @@ async fn exchange_and_cleanup_over_existing_relay_events() {
                 matches!(result, Ok(t) if t.text == "Olá." && t.language == Language::Pt),
                 "{case:?}"
             );
+        } else if matches!(case, Case::EmptyText | Case::BlankText) {
+            // No speech, not a refusal; the node stays in the pool.
+            assert!(matches!(result, Err(Failure::NoSpeech)), "{case:?}");
+            assert!(registry.audio_transcribe_supply(PEER).is_some());
         } else if matches!(
             case,
             Case::OtherIdMidJob | Case::UnknownTypeMidJob | Case::AckMidJob | Case::BadFrameMidJob

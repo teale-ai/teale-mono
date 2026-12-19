@@ -238,9 +238,10 @@ impl Frame {
                     && pcm.len() <= MAX_PCM.div_ceil(3) * 4
                     && STANDARD.decode(pcm).is_ok_and(|v| valid_pcm(v.len()))
             }
+            // Empty or blank text is Whisper hearing nothing: still a reply.
             Self::AudioResult {
                 request_id, text, ..
-            } => valid_id(request_id) && !text.trim().is_empty() && text.len() <= MAX_REPLY,
+            } => valid_id(request_id) && text.len() <= MAX_REPLY,
             Self::AudioCancel { request_id } | Self::AudioError { request_id, .. } => {
                 valid_id(request_id)
             }

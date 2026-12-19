@@ -36,7 +36,6 @@ fn rejects_wrong_shape_duplicates_unknown_fields_and_truncation() {
         request.replace("-8000-", "-0000-"),
         request.replace("00000001\"", "0000000A\""),
         request.replace("auto", "pt"),
-        result.replace("Olá.", " "),
         result.replace("\"pt\"", "\"auto\""),
         result.replace("\"language\"", "\"_0\":{},\"language\""),
         format!(
@@ -53,6 +52,34 @@ fn rejects_wrong_shape_duplicates_unknown_fields_and_truncation() {
         assert!(Frame::decode(bad.as_bytes(), MAX_REQUEST).is_err());
     }
     assert!(Frame::decode(&[0xff], MAX_REPLY).is_err());
+}
+
+#[test]
+fn a_result_with_empty_or_blank_text_is_a_reply() {
+    // Whisper heard nothing: the Mac replies `code=ok` with no text.
+    let result = EXAMPLES.lines().nth(2).unwrap();
+    for (json, text) in [
+        ("", ""),
+        (" ", " "),
+        ("\\n\\t ", "\n\t "),
+        ("\u{3000}", "\u{3000}"),
+    ] {
+        let line = result.replace("Olá.", json);
+        let Ok(Frame::AudioResult {
+            request_id,
+            text: decoded,
+            ..
+        }) = Frame::decode(line.as_bytes(), MAX_REPLY)
+        else {
+            panic!("blank result did not decode")
+        };
+        assert!(request_id == "00000000-0000-4000-8000-000000000001" && decoded == text);
+    }
+    // The id check and the size bound still hold.
+    let bad_id = result.replace("Olá.", "").replace("-4000-", "-1000-");
+    assert!(Frame::decode(bad_id.as_bytes(), MAX_REPLY).is_err());
+    let long = result.replace("Olá.", &" ".repeat(MAX_REPLY));
+    assert!(Frame::decode(long.as_bytes(), MAX_REQUEST).is_err());
 }
 
 #[test]
