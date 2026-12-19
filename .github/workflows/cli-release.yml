@@ -1,0 +1,133 @@
+name: CLI Release
+
+# Builds the standalone `teale` CLI (crate teale-cli) for Linux x86_64 and
+# aarch64 on native runners, runs its tests on each, and publishes the
+# binaries with SHA-256 files. The macOS CLI ships in mac-app-release.yml.
+#
+# Triggered by:
+#   - `cli-v*` tags (e.g. cli-v2026.12.19.1200): build, test, then create the
+#     GitHub release. Not `teale-*`: desktop-release.yml owns that prefix.
+#   - manual dispatch: build and test, upload workflow artifacts only
+#
+# Cutting, verifying and rebuilding a release: docs/cli-release.md.
+
+on:
+  push:
+    tags: ['cli-v*']
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: cli-release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  RUST_BACKTRACE: 1
+
+jobs:
+  build:
+    name: Build ${{ matrix.target }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    strategy:
+      matrix:
+        include:
+          # Named images, not -latest: the image's glibc bounds what the
+          # binary requires, and cli/build-linux-release.sh checks the floor.
+          - target: x86_64-unknown-linux-gnu
+            runner: ubuntu-24.04
+            asset: teale-linux-x86_64
+          - target: aarch64-unknown-linux-gnu
+            runner: ubuntu-24.04-arm
+            asset: teale-linux-aarch64
+    env:
+      TARGET: ${{ matrix.target }}
+
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          # Dependency build scripts run in this job; keep the token off disk.
+          persist-credentials: false
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential
+
+      # Same action and ref as the other workflows; it provides rustup. The
+      # tests and the release build use the toolchain pinned in the build
+      # script, never this stable one.
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Install pinned Rust toolchain
+        run: |
+          RUST_TOOLCHAIN="$(cli/build-linux-release.sh --toolchain)"
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --no-self-update
+          echo "RUST_TOOLCHAIN=$RUST_TOOLCHAIN" >> "$GITHUB_ENV"
+
+      - name: Test teale-cli (including transcribe)
+        run: |
+          cargo "+$RUST_TOOLCHAIN" test --locked --target "$TARGET" -p teale-cli
+          # A cfg or module change must not silently drop the transcribe tests.
+          cargo "+$RUST_TOOLCHAIN" test --locked --target "$TARGET" -p teale-cli -- --list > "$RUNNER_TEMP/tests.txt"
+          grep -q '^transcribe::tests::' "$RUNNER_TEMP/tests.txt"
+
+      - name: Build release binary
+        run: cli/build-linux-release.sh "$TARGET" .build
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v7
+        with:
+          # ref_name can contain slashes on branch builds; use the run id.
+          name: ${{ matrix.asset }}-run-${{ github.run_id }}
+          path: |
+            .build/${{ matrix.asset }}
+            .build/${{ matrix.asset }}.sha256
+          if-no-files-found: error
+          retention-days: 90
+
+  publish:
+    name: Publish GitHub release
+    needs: build
+    # Only a pushed cli-v* tag publishes. Manual runs stop at the artifacts
+    # above, and pull requests do not trigger this workflow at all.
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/cli-v')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      actions: read
+
+    # No checkout: the job that holds the write token runs no repo code.
+    steps:
+      - name: Download this run's binaries
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          for asset in teale-linux-x86_64 teale-linux-aarch64; do
+            gh run download "$GITHUB_RUN_ID" --name "$asset-run-$GITHUB_RUN_ID" --dir dist
+          done
+          cd dist
+          sha256sum -c teale-linux-x86_64.sha256 teale-linux-aarch64.sha256
+
+      - name: Create GitHub release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          # --latest=false keeps releases/latest on the desktop and Mac
+          # releases. A tag publishes once: this fails if the release exists.
+          gh release create "$TAG" \
+            --verify-tag \
+            --latest=false \
+            --title "teale CLI $TAG" \
+            --notes "Standalone teale CLI for Linux (x86_64, aarch64) with SHA-256 files. Requirements, verification and rebuild steps: docs/cli-release.md at this tag." \
+            dist/teale-linux-x86_64 \
+            dist/teale-linux-x86_64.sha256 \
+            dist/teale-linux-aarch64 \
+            dist/teale-linux-aarch64.sha256
