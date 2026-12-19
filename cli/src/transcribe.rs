@@ -1,5 +1,5 @@
 //! `teale transcribe FILE [--json]` - the Linux requester for Teale's audio
-//! transcription. One POST of a local Ogg Opus file to the existing gateway
+//! transcription. Send a local Ogg Opus file to the existing gateway
 //! route, authorised by the box's protected audio-only grant. No daemon,
 //! wallet, config, other binary, or override of path, host or credential.
 //!
@@ -24,6 +24,8 @@ const MAX_FILE: u64 = 64 * 1024 * 1024;
 const MAX_REPLY: usize = 4 * 1024 * 1024;
 const MAX_TEXT: usize = 1024 * 1024;
 const DEADLINE: Duration = Duration::from_secs(1800);
+const RETRY_WINDOW: Duration = Duration::from_secs(90);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 const CREDENTIAL_DIRS: [&str; 2] = ["etc", "boxboxbox"];
 const CREDENTIAL_NAME: &str = "teale-audio-transcription.credential";
@@ -84,7 +86,7 @@ struct Endpoint {
 
 /// Transport settings shared by production and the tests' private mock:
 /// rustls with normal certificate and host validation, HTTPS only, no
-/// redirects, proxies, retries, referer or pooled reuse.
+/// redirects, proxies, automatic retries, referer or pooled reuse.
 fn client_builder() -> reqwest::ClientBuilder {
     reqwest::Client::builder()
         .use_rustls_tls()
@@ -100,7 +102,10 @@ fn client_builder() -> reqwest::ClientBuilder {
 
 fn production_endpoint() -> Result<Endpoint, Failure> {
     let url = reqwest::Url::parse(ENDPOINT).map_err(|_| Unavailable)?;
-    let client = client_builder().build().map_err(|_| Unavailable)?;
+    let client = client_builder()
+        .connect_timeout(CONNECT_TIMEOUT)
+        .build()
+        .map_err(|_| Unavailable)?;
     Ok(Endpoint { url, client })
 }
 
@@ -573,6 +578,7 @@ struct Record {
     no_speech: bool,
     text: String,
     language: Option<String>,
+    tries: u32,
 }
 
 fn render(record: &Record, json: bool) -> String {
@@ -583,8 +589,9 @@ fn render(record: &Record, json: bool) -> String {
             None => "null".to_string(),
         };
         format!(
-            "{{\"status\":\"{status}\",\"text\":{},\"language\":{language},\"cost\":0}}\n",
-            serde_json::Value::from(record.text.as_str())
+            "{{\"status\":\"{status}\",\"text\":{},\"language\":{language},\"cost\":0,\"tries\":{}}}\n",
+            serde_json::Value::from(record.text.as_str()),
+            record.tries
         )
     } else if record.no_speech {
         String::new()
@@ -597,20 +604,88 @@ async fn post(endpoint: &Endpoint, grant: &Grant, audio: Vec<u8>) -> Result<Reco
     use reqwest::header::{HeaderValue, ACCEPT, AUTHORIZATION, CONTENT_TYPE};
     let mut bearer = HeaderValue::from_str(&format!("Bearer {}", grant.0)).map_err(|_| Invalid)?;
     bearer.set_sensitive(true);
-    let response = endpoint
+    // Replays share the validated in-memory body and one opaque key. The
+    // gateway currently enforces zero cost but does not cache results by key.
+    let request = endpoint
         .client
         .post(endpoint.url.clone())
         .header(AUTHORIZATION, bearer)
+        .header("Idempotency-Key", uuid::Uuid::new_v4().to_string())
         .header("Teale-Max-Cost", "0")
         .header("Teale-Task", "audio.transcribe.v1")
         .header("Teale-Model", "teale/audio-auto")
         .header(CONTENT_TYPE, "audio/ogg")
         .header(ACCEPT, "application/json")
-        .body(audio)
-        .send()
-        .await
-        .map_err(|_| Unavailable)?;
-    read_reply(response).await
+        .body(audio);
+    // Budget from the first send, including failed attempts and backoff.
+    // Reserve time to connect. A live transcription can take much longer
+    // than the retry window and remains subject to the command deadline.
+    let deadline = tokio::time::Instant::now() + RETRY_WINDOW;
+    let mut tries = 0;
+    loop {
+        tries += 1;
+        let result = request.try_clone().ok_or(Unavailable)?.send().await;
+        let transient = match &result {
+            Ok(response) => matches!(response.status().as_u16(), 502..=504),
+            Err(error) => dropped_request(error),
+        };
+        let delay = match tries {
+            1 => 2,
+            2 => 5,
+            3 => 10,
+            _ => 20,
+        };
+        let next = tokio::time::Instant::now() + Duration::from_secs(delay);
+        if !transient || next + CONNECT_TIMEOUT > deadline {
+            return read_reply(result.map_err(|_| Unavailable)?, tries).await;
+        }
+        drop(result);
+        tokio::time::sleep_until(next).await;
+        if tokio::time::Instant::now() + CONNECT_TIMEOUT > deadline {
+            return Err(Unavailable);
+        }
+    }
+}
+
+/// Only called before response headers. A refused request, bad certificate
+/// or malformed reply must never become retryable just because it exits 3.
+fn dropped_request(error: &reqwest::Error) -> bool {
+    use std::error::Error;
+    use std::io::ErrorKind;
+
+    if error.is_timeout() {
+        return true;
+    }
+    let mut cause = error.source();
+    while let Some(err) = cause {
+        if let Some(mut io) = err.downcast_ref::<io::Error>() {
+            // The TLS connector wraps handshake I/O errors in ErrorKind::Other.
+            while let Some(inner) = io.get_ref().and_then(|e| e.downcast_ref::<io::Error>()) {
+                io = inner;
+            }
+            return match io.kind() {
+                ErrorKind::ConnectionRefused
+                | ErrorKind::ConnectionReset
+                | ErrorKind::ConnectionAborted
+                | ErrorKind::HostUnreachable
+                | ErrorKind::NetworkUnreachable
+                | ErrorKind::NetworkDown
+                | ErrorKind::BrokenPipe
+                | ErrorKind::TimedOut
+                | ErrorKind::UnexpectedEof => true,
+                ErrorKind::InvalidData | ErrorKind::InvalidInput => false,
+                _ => error.is_connect(),
+            };
+        }
+        if err
+            .downcast_ref::<hyper::Error>()
+            .is_some_and(hyper::Error::is_incomplete_message)
+        {
+            return true;
+        }
+        cause = err.source();
+    }
+    false
 }
 
 fn single_header<'a>(
@@ -644,7 +719,7 @@ fn json_media_type(value: &str) -> bool {
     )
 }
 
-async fn read_reply(mut response: reqwest::Response) -> Result<Record, Failure> {
+async fn read_reply(mut response: reqwest::Response, tries: u32) -> Result<Record, Failure> {
     let status = response.status().as_u16();
     if (300..400).contains(&status) {
         return Err(Unavailable);
@@ -685,7 +760,7 @@ async fn read_reply(mut response: reqwest::Response) -> Result<Record, Failure> 
     if length.is_some_and(|n| n != data.len()) {
         return Err(Unavailable);
     }
-    parse_reply(status, &data)
+    parse_reply(status, &data, tries)
 }
 
 /// A flat JSON object with no duplicate keys; values kept raw.
@@ -764,7 +839,7 @@ fn language_tag(tag: &str) -> bool {
         && parts.all(|p| (1..=8).contains(&p.len()) && p.bytes().all(|b| b.is_ascii_alphanumeric()))
 }
 
-fn parse_reply(status: u16, data: &[u8]) -> Result<Record, Failure> {
+fn parse_reply(status: u16, data: &[u8], tries: u32) -> Result<Record, Failure> {
     let text = std::str::from_utf8(data).map_err(|_| Unavailable)?;
     let record: RawObject = serde_json::from_str(text).map_err(|_| Unavailable)?;
     if !(200..300).contains(&status) {
@@ -799,6 +874,7 @@ fn parse_reply(status: u16, data: &[u8]) -> Result<Record, Failure> {
             no_speech: true,
             text: String::new(),
             language: None,
+            tries,
         });
     }
     let language = record.string("language").filter(|tag| language_tag(tag));
@@ -807,6 +883,7 @@ fn parse_reply(status: u16, data: &[u8]) -> Result<Record, Failure> {
             no_speech: false,
             text: transcript(&body)?,
             language: Some(language),
+            tries,
         }),
         _ => Err(Unavailable),
     }
