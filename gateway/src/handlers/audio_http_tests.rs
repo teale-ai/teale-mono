@@ -660,7 +660,7 @@ fn screen_cases() -> Vec<(&'static str, Vec<u8>, bool)> {
         (
             "hum and hiss",
             window(50, |f, n| {
-                if f % 2 == 0 {
+                if f.is_multiple_of(2) {
                     2500.0 * hum(f, n)
                 } else {
                     3000.0 * noise(f, n)
@@ -678,7 +678,8 @@ fn screen_cases() -> Vec<(&'static str, Vec<u8>, bool)> {
             window(50, |f, n| swell(f) * noise(f, n)),
             true,
         ),
-        // Refused before (too few voiced frames).
+        // Refused before (too few voiced frames): none, and 5 of the 50
+        // sampled frames (every second one) as in a real phone note.
         (
             "whisper",
             window(100, |f, n| syllable(f) * noise(f, n)),
@@ -687,7 +688,7 @@ fn screen_cases() -> Vec<(&'static str, Vec<u8>, bool)> {
         (
             "mostly unvoiced",
             window(100, |f, n| {
-                syllable(f) * if f % 10 == 5 { hum(f, n) } else { noise(f, n) }
+                syllable(f) * if f % 20 == 4 { hum(f, n) } else { noise(f, n) }
             }),
             true,
         ),
@@ -702,7 +703,7 @@ fn screen_cases() -> Vec<(&'static str, Vec<u8>, bool)> {
             "voiced syllables",
             window(100, |f, n| {
                 syllable(f)
-                    * if f / 10 % 2 == 0 {
+                    * if (f / 10).is_multiple_of(2) {
                         hum(f, n)
                     } else {
                         high(f, n)
@@ -726,7 +727,7 @@ fn sweep() -> impl Iterator<Item = Vec<u8>> {
         [40.0, 400.0, 4000.0, 30000.0].map(move |level| {
             let (noise, pitch) = (hiss(frames as u64), tone(hz));
             window(frames, move |f, n| {
-                let source = if hz == 0.0 || (shape == 5 && f % 3 == 0) {
+                let source = if hz == 0.0 || (shape == 5 && f.is_multiple_of(3)) {
                     noise(f, n)
                 } else {
                     pitch(f, n)

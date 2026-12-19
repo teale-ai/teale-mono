@@ -528,13 +528,58 @@ async fn mac_heartbeat_ack_is_neither_advert_nor_withdrawal() {
     );
 }
 
+/// This thread's warn lines: the message, then ` name=` for every other
+/// field (values left out).
+#[derive(Clone, Default)]
+struct Warnings(Arc<std::sync::Mutex<Vec<String>>>);
+
+impl Warnings {
+    fn take(&self) -> Vec<String> {
+        std::mem::take(&mut self.0.lock().unwrap())
+    }
+}
+
+impl tracing::Subscriber for Warnings {
+    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn event(&self, event: &tracing::Event<'_>) {
+        struct Line(String, String);
+        impl tracing::field::Visit for Line {
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                if field.name() == "message" {
+                    self.0 = format!("{value:?}");
+                } else {
+                    self.1 += &format!(" {}=", field.name());
+                }
+            }
+        }
+        if *event.metadata().level() == tracing::Level::WARN {
+            let mut line = Line(String::new(), String::new());
+            event.record(&mut line);
+            self.0.lock().unwrap().push(line.0 + &line.1);
+        }
+    }
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Case {
     Success,
     Refused(ErrorCode),
-    // Whisper heard nothing: the Mac replies code=ok with empty or blank text.
+    // Whisper heard nothing: the Mac replies code=ok with empty or blank text,
+    // in pt, or with no language ("") when Whisper returned no result.
     EmptyText,
     BlankText,
+    EmptyOtherLanguage,
+    // Speech in a language outside pt/en: refused.
+    OtherLanguage,
     WrongReady,
     WrongSender,
     WrongDestination,
@@ -712,8 +757,9 @@ impl Peer<'_> {
             }
         } else {
             let text = match case {
-                Case::EmptyText => "",
+                Case::EmptyText | Case::EmptyOtherLanguage => "",
                 Case::BlankText => " \n ",
+                Case::OtherLanguage => "Hola.",
                 _ => "Olá.",
             };
             Frame::AudioResult {
@@ -734,6 +780,17 @@ impl Peer<'_> {
             json = String::from_utf8(json)
                 .unwrap()
                 .replace("\"language\":", "\"language\":\"pt\",\"language\":")
+                .into_bytes();
+        }
+        let other = match case {
+            Case::EmptyOtherLanguage => Some(""),
+            Case::OtherLanguage => Some("es"),
+            _ => None,
+        };
+        if let Some(code) = other {
+            json = String::from_utf8(json)
+                .unwrap()
+                .replace("\"language\":\"pt\"", &format!("\"language\":\"{code}\""))
                 .into_bytes();
         }
         // Sealed in send order: the counters must run 1, 2, 3, ...
@@ -819,13 +876,16 @@ impl Peer<'_> {
             }
         }
         // A job that has its one terminal reply is finished: no audioCancel
-        // follows it, even when its result is not used (WithdrawMidJob).
+        // follows it, even when its result is not used (OtherLanguage,
+        // WithdrawMidJob).
         if !matches!(
             case,
             Case::Success
                 | Case::Refused(_)
                 | Case::EmptyText
                 | Case::BlankText
+                | Case::EmptyOtherLanguage
+                | Case::OtherLanguage
                 | Case::HeartbeatMidJob
                 | Case::HeartbeatBurst
                 | Case::WithdrawMidJob
@@ -848,6 +908,8 @@ async fn exchange_and_cleanup_over_existing_relay_events() {
         Case::Success,
         Case::EmptyText,
         Case::BlankText,
+        Case::EmptyOtherLanguage,
+        Case::OtherLanguage,
         Case::DuplicateField,
         Case::WrongReady,
         Case::WrongSender,
@@ -879,6 +941,8 @@ async fn exchange_and_cleanup_over_existing_relay_events() {
     .into_iter()
     .chain(ErrorCode::ALL.map(Case::Refused));
     for case in cases {
+        let warnings = Warnings::default();
+        let _log = tracing::subscriber::set_default(warnings.clone());
         let registry = Registry::new(ReliabilityConfig::default());
         let scheduler = Scheduler::new(SchedulerConfig::default());
         let (relay, out) = relay_with_outbox(&Default::default());
@@ -914,6 +978,7 @@ async fn exchange_and_cleanup_over_existing_relay_events() {
             id: String::new(),
         };
         let ((result, elapsed), ()) = tokio::join!(job, peer.simulate(case, sender, abort));
+        let invalid = usize::from(matches!(result, Err(Failure::Invalid)));
         if matches!(
             case,
             Case::Success | Case::HeartbeatMidJob | Case::HeartbeatBurst
@@ -922,9 +987,16 @@ async fn exchange_and_cleanup_over_existing_relay_events() {
                 matches!(result, Ok(t) if t.text == "Olá." && t.language == Language::Pt),
                 "{case:?}"
             );
-        } else if matches!(case, Case::EmptyText | Case::BlankText) {
+        } else if matches!(
+            case,
+            Case::EmptyText | Case::BlankText | Case::EmptyOtherLanguage
+        ) {
             // No speech, not a refusal; the node stays in the pool.
             assert!(matches!(result, Err(Failure::NoSpeech)), "{case:?}");
+            assert!(registry.audio_transcribe_supply(PEER).is_some());
+        } else if case == Case::OtherLanguage {
+            // Refused (422 for the caller) as before, now with its own line.
+            assert!(matches!(result, Err(Failure::Invalid)));
             assert!(registry.audio_transcribe_supply(PEER).is_some());
         } else if matches!(
             case,
@@ -962,6 +1034,36 @@ async fn exchange_and_cleanup_over_existing_relay_events() {
             );
         } else {
             assert!(result.is_err());
+        }
+        // No refusal is silent and none is logged twice: every Invalid (a 422
+        // for the caller) writes exactly one static line where it starts.
+        let lines = warnings.take();
+        let count = |line: &str| lines.iter().filter(|l| l.starts_with(line)).count();
+        // Static words only: each such line is one of these, whole, with no
+        // field.
+        let rejections = [
+            "audio rejected: supplier reply",
+            "audio rejected: request frame",
+            "audio rejected: language",
+        ];
+        assert!(
+            lines
+                .iter()
+                .filter(|l| l.starts_with("audio rejected: "))
+                .all(|l| rejections.contains(&l.as_str())),
+            "{case:?}: {lines:?}"
+        );
+        if let Case::Refused(code) = case {
+            assert!(
+                count("audio job refused by supplier") == 1,
+                "{case:?}: {lines:?}"
+            );
+            assert!(count("audio rejected: ") == 0, "{}", code.as_str());
+        } else {
+            assert!(count("audio rejected: ") == invalid, "{case:?}: {lines:?}");
+        }
+        if case == Case::OtherLanguage {
+            assert!(count("audio rejected: language") == 1, "{lines:?}");
         }
         assert!(registry.in_flight(PEER) == 0 && relay.audio.lock().is_none());
         assert!(relay.ready_waiters.lock().is_empty() && relay.sessions.is_empty());

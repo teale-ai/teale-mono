@@ -15,11 +15,16 @@ pub const MAX_HELLO: usize = 1_024;
 #[error("invalid audio frame")]
 pub struct InvalidFrame;
 
+/// Only `Pt` and `En` are accepted. An audioResult may name any other code
+/// (Whisper's guess on a window without speech is arbitrary); it decodes as
+/// `Other`. An audioHello naming one is invalid.
 #[derive(Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Language {
     Pt,
     En,
+    #[serde(other)]
+    Other,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
@@ -225,6 +230,7 @@ impl Frame {
                     && model == MODEL
                     && *max_cost == 0
                     && languages[0] != languages[1]
+                    && !languages.contains(&Language::Other)
             }
             Self::AudioRequest {
                 request_id,
