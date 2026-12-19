@@ -1,15 +1,20 @@
-use super::audio_http::{
-    Access, AdmittedPcm, AudioGrant, AudioGrants, AudioPeer, Failure, Segment,
-};
-use crate::audio::{AudioDispatcher, AuthorizedWindow};
+use super::audio_http::{Access, AudioGrant, AudioGrants};
+use crate::audio::Limits;
+#[path = "audio_pool.rs"]
+pub(crate) mod pool;
+#[path = "audio_pool_config.rs"]
+mod pool_config;
 use crate::db::DbPool;
 use crate::state::AppState;
-use async_trait::async_trait;
+use crate::{registry::Registry, relay_client::RelayHandle, scheduler::Scheduler};
 use axum::{Extension, Router};
+use pool::{Eligible, Pool, Route, Supplier};
+use pool_config::{decode, PinSettings, SupplierPin};
 use serde::Deserialize;
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use teale_protocol::audio::{Failure as PeerFailure, Language, TASK};
+use teale_protocol::audio::TASK;
 use tokio::sync::{watch, Semaphore};
 use tokio::time::Instant;
 use x25519_dalek::{PublicKey, StaticSecret};
@@ -22,20 +27,6 @@ struct Settings {
     gateway_secret_hex: String,
     grant_sha256: String,
     expires_unix: u64,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct PinSettings {
-    pin_id: String,
-    requesters: Vec<Requester>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Requester {
-    device_id: String,
-    grant_sha256: String,
 }
 
 fn active_pair(pool: &DbPool, network: &str, requester: &str, supplier: &str, key: &str) -> bool {
@@ -57,80 +48,25 @@ fn active_pair(pool: &DbPool, network: &str, requester: &str, supplier: &str, ke
         .unwrap_or(false)
 }
 
-impl PinSettings {
-    fn parse(raw: &[u8], pilot: [u8; 32], supplier: &str) -> anyhow::Result<Self> {
-        let settings: Self = serde_json::from_slice(raw)
-            .map_err(|_| anyhow::anyhow!("invalid private audio configuration"))?;
-        anyhow::ensure!(uuid::Uuid::parse_str(&settings.pin_id)?.to_string() == settings.pin_id);
-        anyhow::ensure!((1..=64).contains(&settings.requesters.len()));
-        let mut devices = std::collections::HashSet::from([decode(supplier)?]);
-        let mut grants = std::collections::HashSet::from([pilot]);
-        for requester in &settings.requesters {
-            let device = decode(&requester.device_id)?;
-            anyhow::ensure!(hex::encode(device) == requester.device_id && devices.insert(device));
-            anyhow::ensure!(grants.insert(decode(&requester.grant_sha256)?));
-        }
-        Ok(settings)
-    }
+fn supplier(pin: &SupplierPin) -> anyhow::Result<Supplier> {
+    Ok(Supplier {
+        id: pin.supplier_id.clone(),
+        key: PublicKey::from(decode(&pin.supplier_public_hex)?),
+    })
 }
 
-struct Supplier {
-    state: AppState,
-    id: String,
-    pin: PublicKey,
-    identity: StaticSecret,
-}
-
-impl Supplier {
-    fn dispatcher(&self) -> Result<AudioDispatcher<'_>, PeerFailure> {
-        AudioDispatcher::new(
-            &self.state.registry,
-            &self.state.scheduler,
-            &self.state.relay,
-            &self.id,
-            self.pin,
-            &self.identity,
-        )
-    }
-}
-
-#[async_trait]
-impl AudioPeer for Supplier {
-    async fn transcribe(&self, pcm: AdmittedPcm<'_>) -> Result<Segment, Failure> {
-        let window = AuthorizedWindow::from_admission(
-            pcm.task,
-            pcm.model,
-            pcm.max_cost,
-            pcm.pcm,
-            pcm.lifetime,
-        )
-        .map_err(|_| Failure::Denied)?;
-        let dispatcher = self.dispatcher().map_err(|_| Failure::Unavailable)?;
-        match dispatcher.transcribe(window).await {
-            Ok(result) => Ok(Segment::Speech {
-                text: result.text,
-                language: match result.language {
-                    Language::Pt => "pt",
-                    Language::En => "en",
-                    // Unreachable: the dispatcher refuses it first (422).
-                    // Note::submit would refuse it too, as a transcript (503).
-                    Language::Other => "other",
-                }
-                .into(),
-            }),
-            Err(PeerFailure::NoSpeech) => Ok(Segment::NoSpeech),
-            Err(PeerFailure::Invalid) => Err(Failure::Invalid),
-            Err(_) => Err(Failure::Unavailable),
-        }
-    }
-}
-
-fn decode(value: &str) -> anyhow::Result<[u8; 32]> {
-    let mut bytes = [0; 32];
-    hex::decode_to_slice(value, &mut bytes)
-        .map_err(|_| anyhow::anyhow!("invalid audio configuration"))?;
-    anyhow::ensure!(bytes != [0; 32], "empty audio configuration field");
-    Ok(bytes)
+/// A PIN requester's pairs: active in the PIN with the exact configured key.
+fn member(db: &DbPool, network: &str, requester: String, route: &[SupplierPin]) -> Eligible {
+    let db = db.clone();
+    let network = network.to_owned();
+    let keys: HashMap<String, String> = route
+        .iter()
+        .map(|s| (s.supplier_id.clone(), s.supplier_public_hex.clone()))
+        .collect();
+    Arc::new(move |supplier: &Supplier| {
+        keys.get(&supplier.id)
+            .is_some_and(|key| active_pair(&db, &network, &requester, &supplier.id, key))
+    })
 }
 
 fn expiry(unix: u64, now: SystemTime) -> anyhow::Result<Instant> {
@@ -150,9 +86,19 @@ pub fn attach(router: Router<AppState>, state: &AppState) -> Router<AppState> {
     match configured_grants(
         raw.as_encoded_bytes(),
         network.as_deref().map(std::ffi::OsStr::as_encoded_bytes),
-        state,
+        &state.registry,
+        &state.scheduler,
+        &state.relay,
+        state.db.as_ref(),
     ) {
         Ok(grants) => router.layer(Extension(grants)),
+        Err(error) if error.is::<pool_config::UnsupportedSupplierLimit>() => {
+            tracing::warn!(
+                "audio pilot disabled: {}",
+                pool_config::UnsupportedSupplierLimit
+            );
+            router
+        }
         Err(_) => {
             tracing::warn!("audio pilot disabled: check configuration and expiry");
             router
@@ -160,58 +106,80 @@ pub fn attach(router: Router<AppState>, state: &AppState) -> Router<AppState> {
     }
 }
 
-fn configured_grants(
+pub(crate) fn configured_grants(
     raw: &[u8],
     network: Option<&[u8]>,
-    state: &AppState,
+    registry: &Arc<Registry>,
+    scheduler: &Arc<Scheduler>,
+    relay: &RelayHandle,
+    db: Option<&DbPool>,
 ) -> anyhow::Result<AudioGrants> {
     let settings: Settings =
         serde_json::from_slice(raw).map_err(|_| anyhow::anyhow!("invalid audio configuration"))?;
     let expires = expiry(settings.expires_unix, SystemTime::now());
     let verifier = decode(&settings.grant_sha256)?;
-    let mut policies = Vec::new();
-    if let Some(raw) = network {
-        let config = PinSettings::parse(raw, verifier, &settings.supplier_id)?;
-        let db = state
-            .db
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("missing PIN database"))?;
+    let primary = SupplierPin {
+        supplier_id: settings.supplier_id,
+        supplier_public_hex: settings.supplier_public_hex,
+    };
+    let config = network
+        .map(|raw| PinSettings::parse(raw, verifier, &primary))
+        .transpose()?;
+    let pooled = config.as_ref().is_some_and(|c| {
+        c.requesters
+            .iter()
+            .any(|r| !r.fallback_suppliers.is_empty())
+    });
+    let pool = Arc::new(Pool {
+        registry: registry.clone(),
+        scheduler: scheduler.clone(),
+        relay: relay.clone(),
+        identity: StaticSecret::from(decode(&settings.gateway_secret_hex)?),
+        limits: Limits {
+            per_supplier: config.as_ref().map_or(1, |c| c.per_supplier_limit),
+            total: if pooled { Limits::MAX_ACTIVE } else { 1 },
+        },
+    });
+    let pilot = Route {
+        pool: pool.clone(),
+        suppliers: vec![supplier(&primary)?],
+        eligible: Arc::new(|_: &Supplier| true),
+    };
+    let pilot_deadline = if config.is_some() {
+        expires.unwrap_or_else(|_| Instant::now())
+    } else {
+        expires?
+    };
+    let mut policies = vec![(verifier, Access::Pilot(pilot_deadline), Arc::new(pilot))];
+    if let Some(config) = config {
+        let db = db.ok_or_else(|| anyhow::anyhow!("missing PIN database"))?;
         for requester in config.requesters {
-            let pool = db.clone();
-            let network = config.pin_id.clone();
-            let supplier = settings.supplier_id.clone();
-            let key = settings.supplier_public_hex.clone();
             let digest = decode(&requester.grant_sha256)?;
-            let active =
-                move || active_pair(&pool, &network, &requester.device_id, &supplier, &key);
-            policies.push((digest, Access::Member(Arc::new(active))));
+            let pins: Vec<SupplierPin> = std::iter::once(primary.clone())
+                .chain(requester.fallback_suppliers)
+                .collect();
+            let route = Arc::new(Route {
+                pool: pool.clone(),
+                suppliers: pins.iter().map(supplier).collect::<anyhow::Result<_>>()?,
+                eligible: member(db, &config.pin_id, requester.device_id, &pins),
+            });
+            let check = route.clone();
+            let access = Access::Member(Arc::new(move || check.any_eligible()));
+            policies.push((digest, access, route));
         }
     }
-    let deadline = if policies.is_empty() {
-        expires?
-    } else {
-        expires.unwrap_or_else(|_| Instant::now())
-    };
-    policies.push((verifier, Access::Pilot(deadline)));
-    let supplier = Supplier {
-        state: state.clone(),
-        id: settings.supplier_id,
-        pin: PublicKey::from(decode(&settings.supplier_public_hex)?),
-        identity: StaticSecret::from(decode(&settings.gateway_secret_hex)?),
-    };
-    anyhow::ensure!(
-        supplier.pin != PublicKey::from(&supplier.identity),
-        "invalid supplier pin"
-    );
-    supplier
-        .dispatcher()
-        .map_err(|_| anyhow::anyhow!("invalid audio supplier"))?;
+    // All trust material, at startup, including equivalent key encodings.
+    pool::validate(
+        &pool.identity,
+        policies.iter().flat_map(|(_, _, route)| &route.suppliers),
+    )?;
     let (revoke, lifetime) = watch::channel(());
-    let slot = Arc::new(Semaphore::new(1));
-    let peer = Arc::new(supplier);
+    let slot = Arc::new(Semaphore::new(pool.limits.total));
     let grants = policies
         .into_iter()
-        .map(|(verifier, access)| {
+        .map(|(verifier, access, peer)| {
+            let pilot_slot = (pooled && matches!(&access, Access::Pilot(_)))
+                .then(|| Arc::new(Semaphore::new(1)));
             Arc::new(AudioGrant {
                 verifier,
                 scope: "audio-transcription".into(),
@@ -221,7 +189,8 @@ fn configured_grants(
                 access,
                 lifetime: lifetime.clone(),
                 slot: slot.clone(),
-                peer: peer.clone(),
+                pilot_slot,
+                peer,
             })
         })
         .collect::<Vec<_>>();
@@ -260,7 +229,15 @@ mod tests {
                 .unwrap()
         };
         let valid = |members: &[(&str, &str)]| {
-            PinSettings::parse(&config(members), [0x11; 32], &"22".repeat(32)).is_ok()
+            PinSettings::parse(
+                &config(members),
+                [0x11; 32],
+                &SupplierPin {
+                    supplier_id: "22".repeat(32),
+                    supplier_public_hex: "77".repeat(32),
+                },
+            )
+            .is_ok()
         };
         assert!(valid(&[("33", "44"), ("55", "66")]));
         assert!(!valid(&[]));

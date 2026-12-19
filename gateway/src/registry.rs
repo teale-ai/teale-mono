@@ -11,6 +11,7 @@ use std::time::Instant;
 
 use dashmap::DashMap;
 use parking_lot::RwLock;
+use tokio::sync::watch;
 
 use teale_protocol::{HeartbeatPayload, NodeCapabilities, ThermalLevel};
 
@@ -208,7 +209,7 @@ pub struct Registry {
     /// `audio.transcribe.v1` (Whisper) under `audioCapabilities`. Kept
     /// apart from `capabilities.loaded_models`, so an audio-only node is
     /// never chat supply and Whisper never enters the model index.
-    audio_transcribe: DashMap<String, ()>,
+    audio_transcribe: DashMap<String, watch::Sender<()>>,
     /// Nodes whose latest heartbeat withdrew the audio capability. The hold
     /// outlives discovery: the relay re-serves a node's SAVED registration
     /// (relay/server.ts:80-89,189-198) and refreshes its lastSeen on any
@@ -340,10 +341,20 @@ impl Registry {
     /// for a node the registry does not hold.
     fn set_audio_transcribe(&self, node_id: &str, advertised: bool) {
         if advertised && self.devices.contains_key(node_id) {
-            self.audio_transcribe.insert(node_id.to_string(), ());
+            self.audio_transcribe
+                .entry(node_id.to_string())
+                .or_insert_with(|| watch::channel(()).0);
         } else {
             self.audio_transcribe.remove(node_id);
         }
+    }
+
+    /// Closing this channel withdraws the current advert, even if the node
+    /// re-advertises before a job next runs.
+    pub(crate) fn audio_advert(&self, node_id: &str) -> Option<watch::Receiver<()>> {
+        self.audio_transcribe
+            .get(node_id)
+            .map(|advert| advert.subscribe())
     }
 
     /// `node_id` when it may take an audio job now: it advertises the audio

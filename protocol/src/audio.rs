@@ -15,6 +15,13 @@ pub const MAX_HELLO: usize = 1_024;
 #[error("invalid audio frame")]
 pub struct InvalidFrame;
 
+/// A decoded hello that violates the advertised service policy ends a job.
+#[derive(Debug)]
+pub enum SupplierFrameError {
+    Unreadable,
+    HelloPolicy,
+}
+
 /// Only `Pt` and `En` are accepted. An audioResult may name any other code
 /// (Whisper's guess on a window without speech is arbitrary); it decodes as
 /// `Other`. An audioHello naming one is invalid.
@@ -266,18 +273,32 @@ impl Frame {
     }
 
     pub fn decode(data: &[u8], phase_limit: usize) -> Result<Self, InvalidFrame> {
+        Self::decode_supplier(data, phase_limit).map_err(|_| InvalidFrame)
+    }
+
+    /// Preserve an authenticated but unacceptable hello as a distinct outcome
+    /// for an in-flight job. The ordinary decoder rejects both error classes.
+    pub fn decode_supplier(data: &[u8], phase_limit: usize) -> Result<Self, SupplierFrameError> {
+        use SupplierFrameError::{HelloPolicy, Unreadable};
         if data.len() > phase_limit.min(MAX_REQUEST) {
-            return Err(InvalidFrame);
+            return Err(Unreadable);
         }
         // Serde also accepts positional arrays for structs. The audio protocol
         // requires a keyed payload; every valid tag has no colon in its name.
-        let payload = data.splitn(2, |b| *b == b':').nth(1).ok_or(InvalidFrame)?;
+        let payload = data.splitn(2, |b| *b == b':').nth(1).ok_or(Unreadable)?;
         if payload.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{') {
-            return Err(InvalidFrame);
+            return Err(Unreadable);
         }
-        let frame: Self = serde_json::from_slice(data).map_err(|_| InvalidFrame)?;
-        if data.len() > frame.limit() || !frame.valid() {
-            return Err(InvalidFrame);
+        let frame: Self = serde_json::from_slice(data).map_err(|_| Unreadable)?;
+        if data.len() > frame.limit() {
+            return Err(Unreadable);
+        }
+        if !frame.valid() {
+            return Err(if matches!(frame, Self::AudioHello { .. }) {
+                HelloPolicy
+            } else {
+                Unreadable
+            });
         }
         Ok(frame)
     }

@@ -1,9 +1,8 @@
-use super::{AudioGrant, Failure, Note};
+use super::{AudioGrant, Failure, Note, NoteSlots};
 use std::{process::Stdio, sync::Arc};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     process::{Child, Command},
-    sync::OwnedSemaphorePermit,
 };
 
 const WINDOW: usize = 16 * 16_000 * 2;
@@ -225,7 +224,7 @@ fn valid_tags(packet: &[u8]) -> bool {
 
 struct DecoderChild {
     child: Option<Child>,
-    slot: Arc<OwnedSemaphorePermit>,
+    slot: Arc<NoteSlots>,
 }
 
 impl Drop for DecoderChild {
@@ -251,7 +250,7 @@ pub(super) async fn decode(
     ogg: &[u8],
     grant: &AudioGrant,
     lifetime: &tokio::sync::watch::Receiver<()>,
-    slot: &Arc<OwnedSemaphorePermit>,
+    slot: &Arc<NoteSlots>,
     note: &mut Note,
 ) -> Result<(), Failure> {
     for validate_only in [true, false] {

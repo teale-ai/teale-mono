@@ -20,7 +20,7 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use tokio::{
-    sync::{watch, Semaphore},
+    sync::{watch, OwnedSemaphorePermit, Semaphore},
     time::{self, Instant},
 };
 
@@ -51,7 +51,14 @@ pub(crate) struct AudioGrant {
     pub access: Access,
     pub lifetime: watch::Receiver<()>,
     pub slot: Arc<Semaphore>,
+    pub pilot_slot: Option<Arc<Semaphore>>,
     pub peer: Arc<dyn AudioPeer>,
+}
+
+// Decoder cleanup retains these permits until the subprocess is reaped.
+struct NoteSlots {
+    _aggregate: OwnedSemaphorePermit,
+    _pilot: Option<OwnedSemaphorePermit>,
 }
 
 #[derive(Clone)]
@@ -235,13 +242,20 @@ pub async fn inference(mut req: Request, next: Next) -> Response {
 async fn handle(mut req: Request, permit: Permit) -> Result<Response, Failure> {
     let grant = &permit.grant;
     grant.check()?;
-    let slot = Arc::new(
-        grant
+    let pilot = grant
+        .pilot_slot
+        .as_ref()
+        .map(|s| s.clone().try_acquire_owned())
+        .transpose()
+        .map_err(|_| Failure::Unavailable)?;
+    let slot = Arc::new(NoteSlots {
+        _aggregate: grant
             .slot
             .clone()
             .try_acquire_owned()
             .map_err(|_| Failure::Unavailable)?,
-    );
+        _pilot: pilot,
+    });
     let mut revoked = grant.lifetime.clone();
     let caller = req.extensions_mut().remove::<CallerGone>();
     let disconnected = async move {
