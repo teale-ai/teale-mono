@@ -26,6 +26,8 @@ const MAX_TEXT: usize = 1024 * 1024;
 const DEADLINE: Duration = Duration::from_secs(1800);
 const RETRY_WINDOW: Duration = Duration::from_secs(90);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const PROXY_READ_TIMEOUT: Duration = Duration::from_secs(10);
+const TIMER_SLACK: Duration = Duration::from_secs(1);
 
 const CREDENTIAL_DIRS: [&str; 2] = ["etc", "boxboxbox"];
 const CREDENTIAL_NAME: &str = "teale-audio-transcription.credential";
@@ -625,26 +627,28 @@ async fn post(endpoint: &Endpoint, grant: &Grant, audio: Vec<u8>) -> Result<Reco
     let mut tries = 0;
     loop {
         tries += 1;
-        match request.try_clone().ok_or(Unavailable)?.send().await {
-            Ok(response) => {
-                // A 502 to 504 is read like any reply first: a refusal in its
-                // body, such as a declined cost, still ends the call at once.
-                let proxy_error = matches!(response.status().as_u16(), 502..=504);
-                let reply = read_reply(response, tries).await;
-                if !proxy_error || reply != Err(Unavailable) {
-                    return reply;
-                }
-            }
-            Err(error) if dropped_request(&error) => {}
-            Err(_) => return Err(Unavailable),
-        }
-        let delay = match tries {
+        let delay = Duration::from_secs(match tries {
             1 => 2,
             2 => 5,
             3 => 10,
             _ => 20,
-        };
-        let next = tokio::time::Instant::now() + Duration::from_secs(delay);
+        });
+        match request.try_clone().ok_or(Unavailable)?.send().await {
+            // A 502 to 504 is read like any reply first: a refusal in its
+            // body, such as a declined cost, still ends the call at once.
+            // A body not read in time counts as unavailable.
+            Ok(response) if matches!(response.status().as_u16(), 502..=504) => {
+                let limit = proxy_read_limit(tokio::time::Instant::now(), deadline, delay);
+                match tokio::time::timeout_at(limit, read_reply(response, tries)).await {
+                    Ok(Err(Unavailable)) | Err(_) => {}
+                    Ok(reply) => return reply,
+                }
+            }
+            Ok(response) => return read_reply(response, tries).await,
+            Err(error) if dropped_request(&error) => {}
+            Err(_) => return Err(Unavailable),
+        }
+        let next = tokio::time::Instant::now() + delay;
         if next + CONNECT_TIMEOUT > deadline {
             return Err(Unavailable);
         }
@@ -652,6 +656,23 @@ async fn post(endpoint: &Endpoint, grant: &Grant, audio: Vec<u8>) -> Result<Reco
         if tokio::time::Instant::now() + CONNECT_TIMEOUT > deadline {
             return Err(Unavailable);
         }
+    }
+}
+
+/// When the read of a 502 to 504 reply must end: PROXY_READ_TIMEOUT after
+/// its headers, and while another try can follow, no later than the last
+/// moment that leaves that try its backoff and connect time, with
+/// TIMER_SLACK to spare for a late timer. The last try has no later one to
+/// protect, so a slow refusal there is still read.
+fn proxy_read_limit(
+    now: tokio::time::Instant,
+    deadline: tokio::time::Instant,
+    delay: Duration,
+) -> tokio::time::Instant {
+    let limit = now + PROXY_READ_TIMEOUT;
+    match deadline.checked_sub(CONNECT_TIMEOUT + delay + TIMER_SLACK) {
+        Some(retry_by) if retry_by > now => limit.min(retry_by),
+        _ => limit,
     }
 }
 

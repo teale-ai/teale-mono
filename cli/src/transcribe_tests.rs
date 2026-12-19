@@ -240,10 +240,32 @@ async fn refused_before_request(scene: &Scene, path: &Path) -> Failure {
 const OK_REPLY: &str =
     r#"{"status":"ok","text":"Olá, tudo bem? Ação às três.","language":"pt-BR","cost":0}"#;
 
+/// What the mock gateway does with one attempt.
+enum Reply {
+    /// Write the whole reply, then close.
+    Whole(Vec<u8>),
+    /// Read half the tone, then drop the connection.
+    Dropped,
+    /// Write these bytes, then keep the connection open and silent until
+    /// the exchange is over.
+    Stalled(Vec<u8>),
+    /// Write the first bytes at once and the rest at the given time after
+    /// the first send, on the paused clock, then close.
+    Late(Vec<u8>, Duration, Vec<u8>),
+}
+
 /// Use real HTTPS for each attempt, with Tokio's paused clock for backoff.
 /// Returning None drops the connection after reading half the tone.
 async fn scripted(
     mut reply: impl FnMut(Duration) -> Option<Vec<u8>>,
+) -> (Result<Record, Failure>, Vec<(u64, Seen)>) {
+    replay(|elapsed| reply(elapsed).map_or(Reply::Dropped, Reply::Whole)).await
+}
+
+/// As `scripted`, with any `Reply`, under the command's deadline as main
+/// runs it.
+async fn replay(
+    mut reply: impl FnMut(Duration) -> Reply,
 ) -> (Result<Record, Failure>, Vec<(u64, Seen)>) {
     let scene = Scene::new();
     let audio = scene.audio("note.opus", TONE);
@@ -251,11 +273,14 @@ async fn scripted(
     let endpoint = endpoint(listener.local_addr().unwrap().port());
     let config = server_config(LEAF, LEAF_KEY);
     let start = tokio::time::Instant::now();
-    let request = exchange(
-        audio.as_os_str().as_bytes(),
-        scene.policy(),
-        &endpoint,
-        same_file,
+    let request = within(
+        DEADLINE,
+        exchange(
+            audio.as_os_str().as_bytes(),
+            scene.policy(),
+            &endpoint,
+            same_file,
+        ),
     );
     tokio::pin!(request);
     let mut attempts = Vec::new();
@@ -268,32 +293,114 @@ async fn scripted(
         assert!(attempts.len() < 12, "unbounded retries");
         let response = reply(elapsed);
         let config = config.clone();
-        attempts.push(tokio::task::spawn_blocking(move || {
-            let tcp = socket.into_std().unwrap();
-            tcp.set_nonblocking(false).unwrap();
-            tcp.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
-            let conn = rustls::ServerConnection::new(config).unwrap();
-            let mut tls = rustls::StreamOwned::new(conn, tcp);
-            let limit = if response.is_some() {
-                usize::MAX
-            } else {
-                TONE.len() / 2
+        attempts.push(tokio::spawn(async move {
+            // The paused clock stands still while a blocking task runs, so
+            // a stalled or late reply ends its blocking part early.
+            let (seen, open) = tokio::task::spawn_blocking(move || {
+                let tcp = socket.into_std().unwrap();
+                tcp.set_nonblocking(false).unwrap();
+                tcp.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+                // A reply that stays open is never pushed out by a close:
+                // without this, Nagle can hold its headers while the
+                // paused clock jumps ahead.
+                tcp.set_nodelay(true).unwrap();
+                let conn = rustls::ServerConnection::new(config).unwrap();
+                let mut tls = rustls::StreamOwned::new(conn, tcp);
+                let limit = if matches!(response, Reply::Dropped) {
+                    TONE.len() / 2
+                } else {
+                    usize::MAX
+                };
+                let seen = read_request(&mut tls, limit).unwrap();
+                let open = match response {
+                    Reply::Whole(response) => {
+                        tls.write_all(&response).unwrap();
+                        tls.flush().unwrap();
+                        tls.conn.send_close_notify();
+                        let _ = tls.flush();
+                        None
+                    }
+                    Reply::Dropped => None,
+                    Reply::Stalled(first) => {
+                        tls.write_all(&first).unwrap();
+                        tls.flush().unwrap();
+                        Some((tls, None))
+                    }
+                    Reply::Late(first, at, rest) => {
+                        tls.write_all(&first).unwrap();
+                        tls.flush().unwrap();
+                        Some((tls, Some((at, rest))))
+                    }
+                };
+                (seen, open)
+            })
+            .await
+            .unwrap();
+            // A stalled connection stays open in this result until the
+            // exchange is over; a late one sends its rest on time.
+            let held = match open {
+                Some((mut tls, Some((at, rest)))) => {
+                    tokio::time::sleep_until(start + at).await;
+                    tokio::task::spawn_blocking(move || {
+                        // The client may have stopped reading by now.
+                        let _ = tls.write_all(&rest);
+                        let _ = tls.flush();
+                        tls.conn.send_close_notify();
+                        let _ = tls.flush();
+                    })
+                    .await
+                    .unwrap();
+                    None
+                }
+                open => open.map(|(tls, _)| tls),
             };
-            let seen = read_request(&mut tls, limit).unwrap();
-            if let Some(response) = response {
-                tls.write_all(&response).unwrap();
-                tls.flush().unwrap();
-                tls.conn.send_close_notify();
-                let _ = tls.flush();
-            }
-            (elapsed.as_secs(), seen)
+            (elapsed.as_secs(), seen, held)
         }));
     };
     let mut seen = Vec::new();
     for attempt in attempts {
-        seen.push(attempt.await.unwrap());
+        let (elapsed, request, _held) = attempt.await.unwrap();
+        seen.push((elapsed, request));
     }
     (result, seen)
+}
+
+/// Run a script and finish it as main does: the exit code, what was
+/// printed, and the second of each send.
+async fn printed(reply: impl FnMut(Duration) -> Reply) -> (i32, String, Vec<u64>) {
+    let (result, attempts) = replay(reply).await;
+    let mut out = Vec::new();
+    let code = finish(result.map(|record| (record, false)), &mut out);
+    let sends = attempts.iter().map(|a| a.0).collect();
+    (code, String::from_utf8(out).unwrap(), sends)
+}
+
+/// Answer the first sends with `first`, in order, and every later send
+/// with a valid transcript.
+fn then_ok(first: Vec<Reply>) -> impl FnMut(Duration) -> Reply {
+    let mut first = first.into_iter();
+    move |_| {
+        first
+            .next()
+            .unwrap_or_else(|| Reply::Whole(json_reply("200 OK", OK_REPLY)))
+    }
+}
+
+const UNAVAILABLE: &str = r#"{"error":"unavailable"}"#;
+
+/// A JSON reply split `at` bytes into its body: the headers with the first
+/// bytes of the body, and the rest.
+fn split_reply(status: &str, body: &str, at: usize) -> (Vec<u8>, Vec<u8>) {
+    let mut first = json_reply(status, body);
+    let rest = first.split_off(first.len() - body.len() + at);
+    (first, rest)
+}
+
+/// `count` complete 503 "unavailable" replies.
+fn unavailable_replies(count: usize) -> Vec<Reply> {
+    (0..count)
+        .map(|_| Reply::Whole(json_reply("503 Service Unavailable", UNAVAILABLE)))
+        .collect()
 }
 
 fn outage(seconds: u64) -> impl Fn(Duration) -> Option<Vec<u8>> {
@@ -451,6 +558,56 @@ async fn cost_refusal_in_a_proxy_error_is_not_retried() {
         .map(|(status, error, ..)| (*status, *error, 1, String::new(), 4))
         .collect();
     assert_eq!(seen, expected);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stalled_proxy_reply_leaves_time_to_recover() {
+    // A 503 with JSON headers and one byte of its body, then nothing.
+    let (first, _) = split_reply("503 Service Unavailable", UNAVAILABLE, 1);
+    let outcome = printed(then_ok(vec![Reply::Stalled(first)])).await;
+    // The read ends at 10 s; the second send goes at 12 s and succeeds.
+    let expected = (0, "Olá, tudo bem? Ação às três.\n".to_string(), vec![0, 12]);
+    assert_eq!(outcome, expected);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_slow_proxy_reply_leaves_time_to_recover() {
+    // A 503 with JSON headers at once and its whole body at 81 s.
+    let (first, rest) = split_reply("503 Service Unavailable", UNAVAILABLE, 0);
+    let late = Reply::Late(first, Duration::from_secs(81), rest);
+    let outcome = printed(then_ok(vec![late])).await;
+    let expected = (0, "Olá, tudo bem? Ação às três.\n".to_string(), vec![0, 12]);
+    assert_eq!(outcome, expected);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_late_stalled_proxy_reply_keeps_time_for_the_next_try() {
+    // Five 503s, then at 57 s a stalled one. Ten seconds of reading would
+    // end at 67 s and push the next send to 87 s, past the window; the
+    // read ends at 59 s instead, so the next send goes at 79 s.
+    let (first, _) = split_reply("503 Service Unavailable", UNAVAILABLE, 1);
+    let mut script = unavailable_replies(5);
+    script.push(Reply::Stalled(first));
+    let outcome = printed(then_ok(script)).await;
+    let expected = (
+        0,
+        "Olá, tudo bem? Ação às três.\n".to_string(),
+        vec![0, 2, 7, 17, 37, 57, 79],
+    );
+    assert_eq!(outcome, expected);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_last_try_still_reads_a_slow_cost_refusal() {
+    // Six 503s, then at 77 s, the last send, a 503 whose cost refusal
+    // arrives at 80 s. No try follows, so the read still has time for it.
+    let refusal = r#"{"error":"cost_declined"}"#;
+    let (first, rest) = split_reply("503 Service Unavailable", refusal, 0);
+    let mut script = unavailable_replies(6);
+    script.push(Reply::Late(first, Duration::from_secs(80), rest));
+    let outcome = printed(then_ok(script)).await;
+    let expected = (4, String::new(), vec![0, 2, 7, 17, 37, 57, 77]);
+    assert_eq!(outcome, expected);
 }
 
 #[test]
