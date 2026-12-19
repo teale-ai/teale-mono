@@ -421,6 +421,47 @@ async fn refusals_make_exactly_one_request() {
     assert_eq!(attempts.len(), 1);
 }
 
+#[tokio::test(start_paused = true)]
+async fn cost_refusal_in_a_proxy_error_is_not_retried() {
+    let mut seen = Vec::new();
+    for status in [
+        "502 Bad Gateway",
+        "503 Service Unavailable",
+        "504 Gateway Timeout",
+    ] {
+        for error in ["cost_declined", "declined_cost"] {
+            let mut first = true;
+            let (result, attempts) = scripted(|_| {
+                Some(if std::mem::take(&mut first) {
+                    json_reply(status, &format!(r#"{{"error":"{error}"}}"#))
+                } else {
+                    json_reply("200 OK", OK_REPLY)
+                })
+            })
+            .await;
+            let mut out = Vec::new();
+            let code = finish(result.map(|record| (record, false)), &mut out);
+            let out = String::from_utf8(out).unwrap();
+            seen.push((status, error, attempts.len(), out, code));
+        }
+    }
+    // One request, nothing printed, exit 4: the refusal ends the call.
+    let expected: Vec<_> = seen
+        .iter()
+        .map(|(status, error, ..)| (*status, *error, 1, String::new(), 4))
+        .collect();
+    assert_eq!(seen, expected);
+}
+
+#[test]
+fn a_local_permission_error_is_not_retried() {
+    use std::io::ErrorKind;
+    assert!(!dropped_io(ErrorKind::PermissionDenied, true));
+    assert!(dropped_io(ErrorKind::ConnectionRefused, true));
+    assert!(dropped_io(ErrorKind::Other, true));
+    assert!(!dropped_io(ErrorKind::Other, false));
+}
+
 // ------------------------------------------------------------ working path
 
 #[tokio::test]

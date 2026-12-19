@@ -174,7 +174,8 @@ fn parse_args(args: &[OsString]) -> Result<(Vec<u8>, bool), Failure> {
     Ok((path, json))
 }
 
-/// The whole request: grant, file, one POST, verified reply.
+/// The whole request: grant, file, the POST (sent again while the gateway
+/// drops it), verified reply.
 async fn exchange<R: Read>(
     path: &[u8],
     policy: CredentialPolicy,
@@ -624,11 +625,19 @@ async fn post(endpoint: &Endpoint, grant: &Grant, audio: Vec<u8>) -> Result<Reco
     let mut tries = 0;
     loop {
         tries += 1;
-        let result = request.try_clone().ok_or(Unavailable)?.send().await;
-        let transient = match &result {
-            Ok(response) => matches!(response.status().as_u16(), 502..=504),
-            Err(error) => dropped_request(error),
-        };
+        match request.try_clone().ok_or(Unavailable)?.send().await {
+            Ok(response) => {
+                // A 502 to 504 is read like any reply first: a refusal in its
+                // body, such as a declined cost, still ends the call at once.
+                let proxy_error = matches!(response.status().as_u16(), 502..=504);
+                let reply = read_reply(response, tries).await;
+                if !proxy_error || reply != Err(Unavailable) {
+                    return reply;
+                }
+            }
+            Err(error) if dropped_request(&error) => {}
+            Err(_) => return Err(Unavailable),
+        }
         let delay = match tries {
             1 => 2,
             2 => 5,
@@ -636,10 +645,9 @@ async fn post(endpoint: &Endpoint, grant: &Grant, audio: Vec<u8>) -> Result<Reco
             _ => 20,
         };
         let next = tokio::time::Instant::now() + Duration::from_secs(delay);
-        if !transient || next + CONNECT_TIMEOUT > deadline {
-            return read_reply(result.map_err(|_| Unavailable)?, tries).await;
+        if next + CONNECT_TIMEOUT > deadline {
+            return Err(Unavailable);
         }
-        drop(result);
         tokio::time::sleep_until(next).await;
         if tokio::time::Instant::now() + CONNECT_TIMEOUT > deadline {
             return Err(Unavailable);
@@ -651,7 +659,6 @@ async fn post(endpoint: &Endpoint, grant: &Grant, audio: Vec<u8>) -> Result<Reco
 /// or malformed reply must never become retryable just because it exits 3.
 fn dropped_request(error: &reqwest::Error) -> bool {
     use std::error::Error;
-    use std::io::ErrorKind;
 
     if error.is_timeout() {
         return true;
@@ -663,19 +670,7 @@ fn dropped_request(error: &reqwest::Error) -> bool {
             while let Some(inner) = io.get_ref().and_then(|e| e.downcast_ref::<io::Error>()) {
                 io = inner;
             }
-            return match io.kind() {
-                ErrorKind::ConnectionRefused
-                | ErrorKind::ConnectionReset
-                | ErrorKind::ConnectionAborted
-                | ErrorKind::HostUnreachable
-                | ErrorKind::NetworkUnreachable
-                | ErrorKind::NetworkDown
-                | ErrorKind::BrokenPipe
-                | ErrorKind::TimedOut
-                | ErrorKind::UnexpectedEof => true,
-                ErrorKind::InvalidData | ErrorKind::InvalidInput => false,
-                _ => error.is_connect(),
-            };
+            return dropped_io(io.kind(), error.is_connect());
         }
         if err
             .downcast_ref::<hyper::Error>()
@@ -686,6 +681,26 @@ fn dropped_request(error: &reqwest::Error) -> bool {
         cause = err.source();
     }
     false
+}
+
+/// An I/O failure the gateway's side can cause and later clear. A local
+/// refusal, such as a firewall or sandbox denying the socket, never clears.
+fn dropped_io(kind: io::ErrorKind, connecting: bool) -> bool {
+    use std::io::ErrorKind;
+
+    match kind {
+        ErrorKind::ConnectionRefused
+        | ErrorKind::ConnectionReset
+        | ErrorKind::ConnectionAborted
+        | ErrorKind::HostUnreachable
+        | ErrorKind::NetworkUnreachable
+        | ErrorKind::NetworkDown
+        | ErrorKind::BrokenPipe
+        | ErrorKind::TimedOut
+        | ErrorKind::UnexpectedEof => true,
+        ErrorKind::InvalidData | ErrorKind::InvalidInput | ErrorKind::PermissionDenied => false,
+        _ => connecting,
+    }
 }
 
 fn single_header<'a>(
