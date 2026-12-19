@@ -619,6 +619,29 @@ fn tone(hz: f64) -> impl Fn(usize, usize) -> f64 {
     move |f, n| (std::f64::consts::TAU * hz * (f * 320 + n) as f64 / 16_000.0).sin()
 }
 
+/// Run decoded synthetic windows through the speech screen and the real note accumulator.
+pub(crate) async fn submit_windows(
+    grant: &AudioGrant,
+    lifetime: &watch::Receiver<()>,
+    voiced: &[bool],
+) -> Result<(String, Option<String>), Failure> {
+    let tone = tone(200.0);
+    let mut note = Note::default();
+    for &speech in voiced {
+        let pcm = window(10, |f, n| {
+            let level = if f < 5 { 800.0 } else { 3200.0 };
+            if speech {
+                level * tone(f, n)
+            } else {
+                0.0
+            }
+        });
+        assert_eq!(media::speech(&pcm), speech);
+        note.submit(&pcm, grant, lifetime).await?;
+    }
+    Ok((note.text, note.language))
+}
+
 // One window per branch of the old screen, with its verdict now: true goes
 // to the model, false is skipped. The old verdict is in each comment.
 fn screen_cases() -> Vec<(&'static str, Vec<u8>, bool)> {

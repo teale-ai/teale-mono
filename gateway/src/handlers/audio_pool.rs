@@ -2,7 +2,7 @@
 //! of a window lost in flight. Nothing here knows where a route's suppliers
 //! or eligibility come from; the PIN setting builds them today.
 use crate::audio::{
-    AttemptError, AudioDispatcher, AuthorizedWindow, Budget, Limits, WINDOW_TIMEOUT,
+    Answer, AttemptError, AudioDispatcher, AuthorizedWindow, Budget, Limits, Reask, WINDOW_TIMEOUT,
 };
 use crate::handlers::audio_http::{AdmittedPcm, AudioPeer, Failure, Segment};
 use crate::{registry::Registry, relay_client::RelayHandle, scheduler::Scheduler};
@@ -10,13 +10,15 @@ use async_trait::async_trait;
 use std::{collections::HashMap, sync::Arc, time::Duration};
 use subtle::ConstantTimeEq;
 use teale_protocol::audio::{Failure as PeerFailure, Language};
-use tokio::time::Instant;
+use tokio::{sync::watch, time::Instant};
 use x25519_dalek::{PublicKey, SharedSecret, StaticSecret};
 
 /// Relay open and handshake, while a later candidate waits.
 const SETUP: Duration = Duration::from_secs(5);
 /// The wait for a reply once the audio is sent, while a resend remains.
 const IN_FLIGHT: Duration = Duration::from_secs(20);
+/// Allow a one-second model reply and another second for relay overhead.
+const REASK_FLOOR: Duration = Duration::from_secs(2);
 
 /// A supplier's node ID and exchange public key from trusted enrollment.
 pub(crate) struct Supplier {
@@ -35,6 +37,7 @@ pub(crate) struct Pool {
     pub relay: RelayHandle,
     pub identity: StaticSecret,
     pub limits: Limits,
+    pub empty_reasks: u8,
 }
 
 pub(crate) struct Route {
@@ -67,7 +70,8 @@ impl Route {
 #[async_trait]
 impl AudioPeer for Route {
     /// One window, one 60-second budget. Suppliers are tried in order; only
-    /// an attempt that sent nothing, or a `busy` reply, moves on. A request
+    /// an attempt that sent nothing, or a `busy` reply, moves on. An empty
+    /// reply may start another ask at the supplier that answered. A request
     /// lost in flight is sent once more: to the next eligible supplier in
     /// order, else to the same one. One result per window, never two.
     async fn transcribe(&self, pcm: AdmittedPcm<'_>) -> Result<Segment, Failure> {
@@ -77,7 +81,7 @@ impl AudioPeer for Route {
             pcm.model,
             pcm.max_cost,
             pcm.pcm,
-            pcm.lifetime,
+            pcm.lifetime.clone(),
         )
         .map_err(|_| Failure::Denied)?;
         let mut eligible = false;
@@ -85,29 +89,64 @@ impl AudioPeer for Route {
         // The supplier that lost the window waits behind the rest.
         let mut again = None;
         let mut resend = true;
+        let mut reasks = 0;
+        // Set until the first actual send of a re-ask, including across setup failures.
+        let mut empty_from: Option<(usize, watch::Receiver<()>)> = None;
         while let Some(index) = order.next().or_else(|| again.take()) {
             let supplier = &self.suppliers[index];
-            if !(self.eligible)(supplier) {
+            let source = empty_from.as_ref().map(|(previous, _)| *previous);
+            let previous_pair_active = || {
+                source.is_none_or(|previous| {
+                    previous == index || (self.eligible)(&self.suppliers[previous])
+                })
+            };
+            let reask = if let Some((previous, advert)) = &empty_from {
+                if !matches!(pcm.lifetime.has_changed(), Ok(false))
+                    || !(self.eligible)(&self.suppliers[*previous])
+                {
+                    return Err(Failure::Denied);
+                }
+                if Instant::now() >= segment - REASK_FLOOR {
+                    return Ok(Segment::NoSpeech);
+                }
+                Some(Reask {
+                    answering_advert: (*previous == index).then_some(advert),
+                    previous_pair_active: &previous_pair_active,
+                    sent: false.into(),
+                })
+            } else {
+                None
+            };
+            if source != Some(index) && !(self.eligible)(supplier) {
                 continue;
             }
             eligible = true;
             let dispatcher = self.dispatcher(supplier).map_err(|_| Failure::Invalid)?;
             let active = || (self.eligible)(supplier);
+            let setup_end = if reask.is_some() {
+                segment - REASK_FLOOR
+            } else {
+                segment
+            };
             let budget = Budget {
                 segment,
                 // Reserve time for a later candidate if setup stalls.
                 setup: if order.is_empty() && again.is_none() {
-                    segment
+                    setup_end
                 } else {
-                    segment.min(Instant::now() + SETUP)
+                    setup_end.min(Instant::now() + SETUP)
                 },
                 // A stalled supplier must leave time for the resend.
                 in_flight: resend.then_some(IN_FLIGHT),
             };
-            match dispatcher
-                .attempt(&window, budget, self.pool.limits, &active)
-                .await
-            {
+            let result = dispatcher
+                .attempt(&window, budget, self.pool.limits, &active, reask.as_ref())
+                .await;
+            if reask.is_some_and(|ask| ask.sent.into_inner()) {
+                reasks += 1;
+                empty_from = None;
+            }
+            match result {
                 Err(AttemptError::TryNext) => continue,
                 Err(AttemptError::Lost) if resend => {
                     tracing::warn!("audio request lost in flight: resending");
@@ -119,10 +158,27 @@ impl AudioPeer for Route {
                     return Err(Failure::Unavailable);
                 }
                 Err(AttemptError::Denied) => return Err(Failure::Denied),
+                Err(AttemptError::Stop(_)) if empty_from.is_some() => {
+                    tracing::warn!("audio empty window: re-ask session failed before send");
+                    return Ok(Segment::NoSpeech);
+                }
                 Err(AttemptError::Stop(PeerFailure::Invalid)) => return Err(Failure::Invalid),
-                Err(AttemptError::Stop(PeerFailure::NoSpeech)) => return Ok(Segment::NoSpeech),
+                Ok(Answer::Empty(advert)) => {
+                    if reasks == self.pool.empty_reasks {
+                        return Ok(Segment::NoSpeech);
+                    }
+                    // Let the caller cancel between sessions. Revoking the pair that
+                    // just answered must abort even when another supplier is available.
+                    empty_from = Some((index, advert));
+                    order = index..self.suppliers.len();
+                    again = None;
+                    tokio::task::yield_now().await;
+                }
                 Err(AttemptError::Stop(_)) => return Err(Failure::Unavailable),
-                Ok(result) => {
+                Ok(Answer::Speech(result)) => {
+                    if reasks > 0 {
+                        tracing::warn!("audio empty window: recovered text");
+                    }
                     return Ok(Segment::Speech {
                         text: result.text,
                         language: match result.language {
@@ -136,6 +192,10 @@ impl AudioPeer for Route {
                     });
                 }
             }
+        }
+        if empty_from.is_some() {
+            // No supplier could take another ask. Keep the authenticated empty result.
+            return Ok(Segment::NoSpeech);
         }
         Err(if eligible {
             Failure::Unavailable

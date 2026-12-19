@@ -37,7 +37,7 @@ Each speech segment starts at the primary and visits eligible backups in their c
 
 With any backup configured, the gateway admits at most two simultaneous notes across all grants, including uploads and decoder cleanup. It caps active relay sessions at two across the pool and one per supplier. `per_supplier_limit` defaults to 1 and must be 1. The Mac receiver replaces its existing session when the same gateway opens another. The pool can accommodate a higher limit once receivers support concurrent sessions from one gateway. Without backups the original aggregate limit of one applies. Admission is immediate. A saturated gateway or an exhausted route returns HTTP 503.
 
-All attempts for one segment share 60 seconds. If another candidate follows, connection and handshake setup get at most five seconds. The last candidate gets the remaining time. The existing overall note deadline still applies. Offline suppliers, failed relay opens and setup timeouts, all before any audio is sent, advance the route. After the audio is sent, an authenticated, matching `busy` refusal advances the route; the receiver sends it before it starts transcription. A request lost in flight is resent once, as described below. Every other outcome ends the segment: a failed handshake or a supplier that rejects the gateway's key, a hello that is invalid or not free, invalid input, any other supplier error, and the segment's own deadline. Caller loss or revocation drops the active session and sends best-effort cancellation for outstanding work.
+All attempts for one segment share 60 seconds. If another candidate follows, connection and handshake setup get at most five seconds. The last candidate gets the remaining time. The existing overall note deadline still applies. Offline suppliers, failed relay opens and setup timeouts, all before any audio is sent, advance the route. After the audio is sent, an authenticated, matching `busy` refusal advances the route; the receiver sends it before it starts transcription. A request lost in flight is resent once, as described below. An empty result can start another ask. These outcomes end the segment: a failed handshake or a supplier that rejects the gateway's key, a hello that is invalid or not free, invalid input, any other supplier error, and the segment's own deadline. Caller loss or revocation drops the active session and sends best-effort cancellation for outstanding work.
 
 Only one result per segment enters the note, in segment order. A later terminal failure discards partial text. A new HTTP submission is a new note. The gateway and relay remain shared availability dependencies.
 
@@ -53,11 +53,25 @@ A matching terminal reply already queued before transport loss, departure or adv
 
 The abandoned attempt gets its cancellation and its relay session is closed. Anything it sends later arrives on a closed session and is dropped, so a segment yields at most one result and its text enters the note once.
 
-A supplier's result, its no-speech answer and every supplier error except `busy` are final for the segment and are never resent. `busy` moves on to the next supplier as before and does not use up the resend. Authentication, grant, cost and revocation failures are never retried. Caller cancellation and grant or pair revocation stop everything at once.
+A result with text and every supplier error except `busy` are final for the segment. An authenticated empty result follows the separate re-ask rule below. `busy` moves on to the next supplier as before and does not use up the resend. Authentication, grant, cost and revocation failures are never retried. Caller cancellation and grant or pair revocation stop everything at once.
 
 The resend is safe for audio because transcription changes nothing and costs nothing. A supplier that receives the same window twice has at worst transcribed it twice; the caller still gets one result.
 
 Each lost request writes one static log line. `audio request lost in flight: resending` means the gateway now tries the window once more, on the next eligible supplier or the same one; if none of them can take it, the segment fails with HTTP 503 and no second line. `audio request lost in flight: not resent` means the resend was already used, and the segment fails with HTTP 503.
+
+## When the supplier hears no speech
+
+The gateway screens each window before sending it. Sometimes the supplier returns empty or blank text for a window that passed the screen, even though the same model can hear words on a second pass. The gateway can ask for that window again so words in the middle of a note are preserved. This workaround retires when the Mac app fixes the inconsistent empty answers.
+
+Set `empty_reasks` in the existing `TEALE_AUDIO_PILOT` JSON. It applies to all pilot and PIN routes. The default allows two extra asks. Set it to 1 for one extra ask or 0 to accept the first empty answer. Values outside 0 through 2 disable audio at startup.
+
+The gateway tries the supplier that answered while its original audio advert is still active. If the supplier withdraws and advertises again, or has no capacity, the gateway tries later authorized suppliers in order. Revoking the answering pair before the next send ends the note.
+
+All asks share the window's original minute. The gateway needs more than two seconds left to open a new ask and to send its audio. That allows about one second for the model and one for relay overhead. If no supplier can take the re-ask in time, the previous empty answer stands. A re-ask whose session fails before its audio is sent also leaves the empty answer standing. Once the audio is sent, the usual rules for errors, busy suppliers and lost requests apply. Each ask waits at most 20 seconds for its reply while the resend is available. A reply timeout can spend that one resend for the entire window. After it is spent, later attempts get the time left in the minute.
+
+Asks run one at a time under the same note admission and cost limit. The first result with text enters the note once. If every answer is empty, the gateway skips the window and continues.
+
+Count `audio empty window: asking again` for the number of additional asks sent. Count `audio empty window: recovered text` for the number of initially empty windows that yielded text on a later ask. A window can generate two ask lines and at most one recovery line. Both messages have fixed text and no fields.
 
 ## Verify and roll back
 
@@ -69,4 +83,4 @@ cargo test --locked -p teale-gateway --lib audio_dispatch
 cargo test --locked -p teale-gateway --lib audio_relay
 ```
 
-To restore the single-supplier route, remove every `fallback_suppliers` array and the optional `per_supplier_limit`, then restart the gateway with its original configuration. The resend has no setting: with the original configuration a lost request is still resent once, to the same supplier. Only an older gateway build removes it. For immediate grant revocation, the existing Unix `SIGUSR1` handler revokes audio grants in the running process. Restarting recreates grants from configuration, so remove or rotate revoked credentials before restart. An older gateway requires the original field set.
+Set `empty_reasks` to 0 to accept the first empty result. To restore the single-supplier route, remove every `fallback_suppliers` array and the optional `per_supplier_limit`, then restart the gateway with its original configuration. The resend has no setting: with the original configuration a lost request is still resent once, to the same supplier. Only an older gateway build removes it. For immediate grant revocation, the existing Unix `SIGUSR1` handler revokes audio grants in the running process. Restarting recreates grants from configuration, so remove or rotate revoked credentials before restart. An older gateway requires the original field set.
