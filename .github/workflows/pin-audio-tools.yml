@@ -1,0 +1,62 @@
+name: pin audio tools
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "tools/pin-audio/**"
+      - ".github/workflows/pin-audio-tools.yml"
+  pull_request:
+    paths:
+      - "tools/pin-audio/**"
+      - ".github/workflows/pin-audio-tools.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pin-audio-tools-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: tools/pin-audio
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          package-manager-cache: false
+      - name: install libsodium
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libsodium23
+      - name: check libsodium
+        run: |
+          python3 -I - <<'PY'
+          import ctypes
+          lib = ctypes.CDLL("libsodium.so.23")
+          if lib.sodium_init() < 0 or lib.crypto_box_sealbytes() != 48:
+              raise SystemExit("libsodium.so.23 failed the sealed box check")
+          PY
+      - name: check runtime versions
+        run: |
+          node --version
+          python3 --version
+          node -e 'if (Number(process.versions.node.split(".")[0]) < 22) throw new Error("Node 22 or later is required")'
+      - name: wire
+        run: node wire.cjs
+      - name: pair
+        run: node test-pair.cjs
+      - name: pair cli
+        run: node test-pair-cli.cjs
+      - name: three labels
+        run: node test-three-labels.cjs
+      - name: roster
+        run: node test-roster.cjs

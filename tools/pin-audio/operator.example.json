@@ -1,0 +1,25 @@
+{
+  "network": "example-network",
+  "ownerEmails": ["owner@example.com"],
+  "apiKeyFile": "api-key",
+  "stateDir": "audio-enrollment",
+  "contactFile": "enrollment-public.json",
+  "pilotVerifierFile": "pilot-verifier.txt",
+  "supplier": {
+    "name": "example-supplier",
+    "deviceId": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+  },
+  "release": {
+    "command": ["ssh", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes", "-o", "ConnectTimeout=8",
+                "-o", "ClearAllForwardings=yes", "-o", "ForwardAgent=no", "release-host.example"],
+    "path": ["~/.fly/bin", "/usr/local/bin", "/usr/bin", "/bin"],
+    "flyApp": "example-gateway",
+    "githubRepo": "example-org/example-repo",
+    "requiredCommit": "0123456789abcdef0123456789abcdef01234567",
+    "requiredPulls": [1],
+    "minRelease": 1,
+    "supplierCli": ["/Applications/Teale.app/Contents/MacOS/teale-cli"],
+    "supplierAppVersion": "example-build",
+    "healthUrl": "https://gateway.example/health"
+  }
+}
