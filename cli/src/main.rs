@@ -13,6 +13,7 @@ mod gguf_inspect;
 mod mcp;
 mod pin_cmds;
 mod source_audit;
+mod transcribe;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
@@ -71,6 +72,12 @@ enum Command {
     Pin(pin_cmds::PinCommand),
     /// Run a stdio MCP server so agents can drive Teale natively.
     Mcp,
+    /// Transcribe a local Ogg Opus file through the Teale gateway:
+    /// teale transcribe FILE [--json] (Linux requester, no daemon).
+    Transcribe {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        words: Vec<std::ffi::OsString>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -129,7 +136,20 @@ enum SettingsCommand {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    // `teale transcribe FILE [--json]` is handled before clap and before
+    // LocalApi::connect: no --addr, TEALE_ADDR, daemon or config, and its
+    // exit codes are the transcribe contract's (never clap's usage 2).
+    let argv: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    if argv.get(1).is_some_and(|word| word == "transcribe") {
+        std::process::exit(transcribe::main(&argv[2..]).await);
+    }
     let args = Args::parse();
+    if let Command::Transcribe { .. } = args.command {
+        // Reached only with global flags before it (--addr, --json): refused.
+        let invalid = transcribe::Failure::Invalid;
+        eprintln!("{}", invalid.message());
+        std::process::exit(invalid.code());
+    }
     if let Command::Connections(command) = args.command {
         return connections::run(command, args.json);
     }
@@ -144,7 +164,7 @@ async fn main() -> Result<()> {
     }
     let api = LocalApi::connect(args.addr.as_deref(), args.json).await?;
     match args.command {
-        Command::Connections(_) => unreachable!(),
+        Command::Connections(_) | Command::Transcribe { .. } => unreachable!(),
         Command::Status => status(&api).await,
         Command::Supply { state } => supply(&api, &state).await,
         Command::Models(cmd) => models(&api, cmd).await,

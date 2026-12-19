@@ -16,10 +16,15 @@ fs2 = "0.4.3"
 jsonc-parser = { version = "0.34.0", features = ["cst", "serde"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 serde = { workspace = true, features = ["derive"] }
-serde_json.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
 sha2.workspace = true
+libc.workspace = true
 serde_yaml = "0.9.34"
 tempfile = "3.27.0"
 tokio.workspace = true
 toml_edit = { version = "0.25.15", features = ["serde"] }
 yaml-edit = "0.3.2"
+
+[dev-dependencies]
+# Test-only TLS server for the private mock gateway; already in Cargo.lock via reqwest.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
