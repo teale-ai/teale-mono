@@ -128,6 +128,7 @@ fn setup(mode: usize) -> (Arc<AudioGrant>, Arc<Peer>, watch::Sender<()>) {
         access: Access::Pilot(Instant::now() + Duration::from_secs(900)),
         lifetime,
         slot: Arc::new(Semaphore::new(1)),
+        pilot_slot: None,
         peer: peer.clone(),
     });
     (grant, peer, sender)
@@ -814,4 +815,51 @@ async fn long_note_aggregates_every_admitted_window_in_order() {
     let ordered: Vec<_> = (0..count).map(|i| format!("segment-{i}")).collect();
     assert!(result == json!({"status":"ok","text":ordered.join(" "),"language":"pt","cost":0}));
     reaped(&grant).await;
+}
+
+#[tokio::test]
+async fn audio_pool_rejects_excess_pilot_and_member_notes_before_reading_the_body() {
+    let (mut pilot, _, _pilot_live) = setup(0);
+    let (mut member, _, _member_live) = setup(0);
+    let aggregate = Arc::new(Semaphore::new(2));
+    let pilot_limit = Arc::new(Semaphore::new(1));
+    let record = Arc::get_mut(&mut pilot).unwrap();
+    record.slot = aggregate.clone();
+    record.pilot_slot = Some(pilot_limit.clone());
+    let record = Arc::get_mut(&mut member).unwrap();
+    record.slot = aggregate.clone();
+    record.access = Access::Member(Arc::new(|| true));
+
+    let pending_note = |grant: &Arc<AudioGrant>| {
+        let polled = Arc::new(Notify::new());
+        let signal = polled.clone();
+        let body = Body::from_stream(stream::poll_fn(move |_| {
+            signal.notify_one();
+            std::task::Poll::Pending::<Option<Result<Bytes, io::Error>>>
+        }));
+        (tokio::spawn(run(request(grant, 1, body))), polled)
+    };
+    let (first, started) = pending_note(&pilot);
+    time::timeout(STARTUP_BUDGET, started.notified())
+        .await
+        .unwrap();
+    assert_eq!(
+        run(request(&pilot, 1, unread())).await.0,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(aggregate.available_permits(), 1);
+    let (second, started) = pending_note(&member);
+    time::timeout(STARTUP_BUDGET, started.notified())
+        .await
+        .unwrap();
+    assert_eq!(
+        run(request(&member, 1, unread())).await.0,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    first.abort();
+    second.abort();
+    assert!(first.await.unwrap_err().is_cancelled());
+    assert!(second.await.unwrap_err().is_cancelled());
+    assert_eq!(aggregate.available_permits(), 2);
+    assert_eq!(pilot_limit.available_permits(), 1);
 }

@@ -71,7 +71,7 @@ pub enum SessionEvent {
 #[derive(Clone)]
 pub struct RelayHandle {
     node_id: String,
-    pub(crate) audio: Arc<Mutex<Option<crate::audio::Inbox>>>,
+    pub(crate) audio: Arc<Mutex<HashMap<String, crate::audio::Inbox>>>,
     sessions: Arc<DashMap<String, PendingSession>>,
     /// Waiters registered before `relayReady` arrives (by session_id).
     ready_waiters: Arc<Mutex<HashMap<String, ReadyWaiter>>>,
@@ -637,8 +637,9 @@ async fn handle_incoming(
                 return;
             };
             // Every heartbeat restates the audio capability: one without it
-            // withdraws the node from audio dispatch at once. A heartbeatAck
-            // is neither (the Mac builds it from defaults).
+            // withdraws the node from audio dispatch at once, jobs open on it
+            // included. A heartbeatAck is neither (the Mac builds it from
+            // defaults).
             if let (ClusterMessage::Heartbeat(_), Some(advertised)) =
                 (&msg, teale_protocol::audio::heartbeat(&raw))
             {

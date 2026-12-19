@@ -4,7 +4,8 @@ use base64::{engine::general_purpose::STANDARD, Engine};
 use std::time::Duration;
 use teale_protocol::audio::{self, Failure, Frame, Language, TASK};
 use teale_protocol::{ClusterMessage, RelayDataPayload};
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{mpsc, watch};
+use tokio::time::Instant;
 use uuid::Uuid;
 use x25519_dalek::{PublicKey, StaticSecret};
 
@@ -18,7 +19,7 @@ pub(crate) mod noise;
 
 const NOISE_OVERHEAD: usize = 24;
 const MSG2_BYTES: usize = 1 + 32 + 12 + 16; // marker, ephemeral, timestamp, tag
-const TIMEOUT: Duration = Duration::from_secs(60);
+pub(crate) const WINDOW_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Invalid ends the caller's note with 422, so each one is logged where it
 /// starts, in static words: no frame, text, id or size.
@@ -26,6 +27,10 @@ fn refused() -> Failure {
     tracing::warn!("audio rejected: supplier reply");
     Failure::Invalid
 }
+
+/// A packet or frame this job cannot use: wrong counter, size or
+/// authentication, or not a frame it expects.
+struct Unreadable;
 
 pub struct Transcript {
     pub text: String,
@@ -72,60 +77,166 @@ pub struct AudioDispatcher<'a> {
     identity: &'a StaticSecret,
 }
 
-// One slot across all dispatchers sharing the gateway's relay handle.
+/// How one attempt ended, for a grant's ordered route. TryNext: nothing was
+/// sent, or the supplier answered `busy` before starting work. Lost: the
+/// request was sent, then lost before an authenticated terminal reply; only
+/// a resend may follow. Denied: the caller, the grant or the selected pair
+/// is gone. Stop: final for the window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AttemptError {
+    TryNext,
+    Lost,
+    Denied,
+    Stop(Failure),
+}
+
+impl From<Failure> for AttemptError {
+    fn from(error: Failure) -> Self {
+        Self::Stop(error)
+    }
+}
+
+impl AttemptError {
+    pub(crate) fn failure(self) -> Failure {
+        match self {
+            Self::TryNext | Self::Lost => Failure::Unavailable,
+            Self::Denied => Failure::Cancelled,
+            Self::Stop(failure) => failure,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Limits {
+    pub per_supplier: usize,
+    pub total: usize,
+}
+
+impl Limits {
+    pub const SINGLE: Self = Self {
+        per_supplier: 1,
+        total: 1,
+    };
+    pub const MAX_ACTIVE: usize = 2;
+}
+
+/// One attempt's time. `segment` ends every attempt for the window; `setup`
+/// ends the relay open and handshake; `in_flight` caps the wait for the
+/// reply once the request is sent (None: until `segment`).
+#[derive(Clone, Copy)]
+pub(crate) struct Budget {
+    pub segment: Instant,
+    pub setup: Instant,
+    pub in_flight: Option<Duration>,
+}
+
+struct Packet {
+    received: Instant,
+    bytes: Vec<u8>,
+}
+
+// The relay serializes packet admission and transport loss for a session.
+// Dropping the registry's current advert also closes admission to that session.
 pub(crate) struct Inbox {
-    id: String,
     peer: String,
-    packets: mpsc::Sender<Vec<u8>>,
-    failure: Option<oneshot::Sender<()>>,
+    packets: mpsc::Sender<Packet>,
+    failure: watch::Sender<Option<AttemptError>>,
+    advert: watch::Receiver<()>,
 }
 
 impl Inbox {
-    fn fail(&mut self) {
-        if let Some(signal) = self.failure.take() {
-            let _ = signal.send(());
+    fn status(&self) -> Result<(), AttemptError> {
+        if let Some(error) = *self.failure.borrow() {
+            return Err(error);
         }
+        self.advert
+            .has_changed()
+            .map(|_| ())
+            .map_err(|_| AttemptError::TryNext)
+    }
+
+    fn fail(&self, error: AttemptError) {
+        self.failure.send_if_modified(|previous| {
+            if previous.is_some() {
+                return false;
+            }
+            *previous = Some(error);
+            true
+        });
+    }
+}
+
+struct Incoming {
+    packets: mpsc::Receiver<Packet>,
+    failure: watch::Receiver<Option<AttemptError>>,
+    advert: watch::Receiver<()>,
+}
+
+impl Incoming {
+    async fn failed(
+        failure: &mut watch::Receiver<Option<AttemptError>>,
+        advert: &mut watch::Receiver<()>,
+    ) -> AttemptError {
+        tokio::select! {
+            biased;
+            result = failure.wait_for(Option::is_some) =>
+                result.ok().and_then(|value| *value).unwrap_or(AttemptError::Stop(Failure::Unavailable)),
+            _ = advert.changed() => AttemptError::TryNext,
+        }
+    }
+
+    async fn next_reply(&mut self, deadline: Instant) -> Result<Packet, AttemptError> {
+        let packet = tokio::select! {
+            biased;
+            packet = self.packets.recv() => packet,
+            _ = Self::failed(&mut self.failure, &mut self.advert) => self.packets.try_recv().ok(),
+            _ = tokio::time::sleep_until(deadline) => self.packets.try_recv().ok(),
+        };
+        packet
+            .filter(|p| p.received < deadline)
+            .ok_or(AttemptError::Lost)
     }
 }
 
 impl RelayHandle {
     pub(crate) fn fail_audio(&self, peer: Option<&str>) {
-        if let Some(slot) = self
+        for slot in self
             .audio
             .lock()
-            .as_mut()
+            .values()
             .filter(|s| peer.is_none_or(|p| p == s.peer))
         {
-            slot.fail();
+            slot.fail(AttemptError::TryNext);
         }
     }
 
     pub(crate) fn audio_address_ok(&self, id: &str, from: &str, to: &str) -> bool {
-        let mut inbox = self.audio.lock();
-        let Some(slot) = inbox.as_mut().filter(|s| s.id == id) else {
+        let inbox = self.audio.lock();
+        let Some(slot) = inbox.get(id) else {
             return true;
         };
         if slot.peer != from || self.node_id() != to {
-            slot.fail();
+            slot.fail(AttemptError::Stop(Failure::Unavailable));
         }
-        slot.failure.is_some()
+        slot.status().is_ok()
     }
 
     pub(crate) fn close_audio_incoming(&self, id: &str) -> bool {
-        let mut inbox = self.audio.lock();
-        let Some(slot) = inbox.as_mut().filter(|s| s.id == id) else {
+        let inbox = self.audio.lock();
+        let Some(slot) = inbox.get(id) else {
             return false;
         };
-        slot.fail();
+        // An explicit close can also mean the peer rejected authentication.
+        slot.fail(AttemptError::Stop(Failure::Unavailable));
         true
     }
 
     pub(crate) fn receive_audio(&self, data: &RelayDataPayload) -> bool {
-        let mut inbox = self.audio.lock();
-        let Some(slot) = inbox.as_mut().filter(|s| s.id == data.session_id) else {
+        let inbox = self.audio.lock();
+        let Some(slot) = inbox.get(&data.session_id) else {
             return false;
         };
-        if slot.failure.is_none() {
+        if slot.status().is_err() {
             return true;
         }
         let cap = audio::MAX_REPLY + NOISE_OVERHEAD;
@@ -136,9 +247,18 @@ impl RelayHandle {
                 .as_str()
                 .filter(|s| s.len() <= cap.div_ceil(3) * 4)
                 .and_then(|s| STANDARD.decode(s).ok())
-                .is_some_and(|p| p.len() <= cap && slot.packets.try_send(p).is_ok());
+                .is_some_and(|p| {
+                    p.len() <= cap
+                        && slot
+                            .packets
+                            .try_send(Packet {
+                                received: Instant::now(),
+                                bytes: p,
+                            })
+                            .is_ok()
+                });
         if !valid {
-            slot.fail();
+            slot.fail(AttemptError::Stop(Failure::Unavailable));
         }
         true
     }
@@ -171,34 +291,15 @@ impl Session<'_> {
             .encrypt(&json))
     }
     /// `packet` decrypted; it must carry `counter`.
-    fn unseal(&mut self, packet: &[u8], limit: usize, counter: u64) -> Result<Vec<u8>, Failure> {
+    fn unseal(&mut self, packet: &[u8], limit: usize, counter: u64) -> Result<Vec<u8>, Unreadable> {
         if packet.len() > limit + NOISE_OVERHEAD || !packet.starts_with(&counter.to_le_bytes()) {
-            return Err(refused());
+            return Err(Unreadable);
         }
         self.cipher
             .as_mut()
-            .ok_or(Failure::Unavailable)?
+            .ok_or(Unreadable)?
             .decrypt(packet)
-            .map_err(|_| refused())
-    }
-    /// The next packet, which must carry `counter`, decrypted.
-    async fn open(
-        &mut self,
-        packets: &mut mpsc::Receiver<Vec<u8>>,
-        limit: usize,
-        counter: u64,
-    ) -> Result<Vec<u8>, Failure> {
-        let packet = packets.recv().await.ok_or(Failure::Unavailable)?;
-        self.unseal(&packet, limit, counter)
-    }
-    async fn read(
-        &mut self,
-        packets: &mut mpsc::Receiver<Vec<u8>>,
-        limit: usize,
-        counter: u64,
-    ) -> Result<Frame, Failure> {
-        let plain = self.open(packets, limit, counter).await?;
-        Frame::decode(&plain, limit).map_err(|_| refused())
+            .map_err(|_| Unreadable)
     }
 }
 
@@ -211,7 +312,7 @@ impl Drop for Session<'_> {
         }
         self.relay.close_audio_session(self.peer, &self.id);
         self.registry.dec_in_flight(self.peer, false);
-        self.relay.audio.lock().take();
+        self.relay.audio.lock().remove(&self.id);
     }
 }
 
@@ -250,29 +351,68 @@ impl<'a> AudioDispatcher<'a> {
             .is_some_and(|d| self.scheduler.permits_audio(&d, self.registry, reserved))
     }
 
+    /// One attempt on this supplier alone, with the whole 60 seconds.
     pub async fn transcribe(&self, window: AuthorizedWindow<'_>) -> Result<Transcript, Failure> {
-        let deadline = tokio::time::Instant::now() + TIMEOUT;
-        let available = self.available(false);
-        if !matches!(window.lifetime.has_changed(), Ok(false)) {
-            return Err(Failure::Cancelled);
-        }
-        if !available {
-            return Err(Failure::Unavailable);
+        let deadline = Instant::now() + WINDOW_TIMEOUT;
+        let budget = Budget {
+            segment: deadline,
+            setup: deadline,
+            in_flight: None,
+        };
+        self.attempt(&window, budget, Limits::SINGLE, &|| true)
+            .await
+            .map_err(AttemptError::failure)
+    }
+
+    pub(crate) async fn attempt(
+        &self,
+        window: &AuthorizedWindow<'_>,
+        budget: Budget,
+        limits: Limits,
+        active: &(dyn Fn() -> bool + Sync),
+    ) -> Result<Transcript, AttemptError> {
+        let check = || {
+            if !matches!(window.lifetime.has_changed(), Ok(false)) || !active() {
+                return Err(AttemptError::Denied);
+            }
+            if Instant::now() >= budget.segment {
+                return Err(AttemptError::Stop(Failure::Unavailable));
+            }
+            Ok(())
+        };
+        check()?;
+        if !self.available(false) {
+            return Err(AttemptError::TryNext);
         }
         let id = Uuid::new_v4().to_string();
-        let (tx, mut packets) = mpsc::channel(2); // msg2 and encrypted hello can arrive together
-        let (failure, mut failed) = oneshot::channel();
+        let advert = self
+            .registry
+            .audio_advert(self.peer)
+            .ok_or(AttemptError::TryNext)?;
+        let (tx, packets) = mpsc::channel(2); // msg2 and encrypted hello can arrive together
+        let (failure, failed) = watch::channel(None);
+        let mut incoming = Incoming {
+            packets,
+            failure: failed,
+            advert: advert.clone(),
+        };
         {
             let mut slot = self.relay.audio.lock();
-            if slot.is_some() || !self.registry.admit(self.peer, false, None) {
-                return Err(Failure::Unavailable);
+            if slot.len() >= limits.total.min(Limits::MAX_ACTIVE)
+                || slot.values().filter(|s| s.peer == self.peer).count() >= limits.per_supplier
+                || !self.registry.admit(self.peer, false, None)
+            {
+                return Err(AttemptError::TryNext);
             }
-            *slot = Some(Inbox {
-                id: id.clone(),
-                peer: self.peer.into(),
-                packets: tx,
-                failure: Some(failure),
-            });
+            slot.insert(
+                id.clone(),
+                Inbox {
+                    peer: self.peer.into(),
+                    packets: tx,
+                    failure,
+                    advert,
+                },
+            );
         }
         let mut session = Session {
             relay: self.relay,
@@ -283,27 +423,33 @@ impl<'a> AudioDispatcher<'a> {
             outstanding: None,
         };
         let mut lifetime = window.lifetime.clone();
-        tokio::select! {
+        let revoked = async {
+            loop {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                if !active() {
+                    return;
+                }
+            }
+        };
+        let exchange = async {
+            tokio::select! {
+                biased;
+                error = Incoming::failed(&mut incoming.failure, &mut incoming.advert) => return Err(error),
+                _ = tokio::time::sleep_until(budget.setup) => return Err(AttemptError::TryNext),
+                result = self.handshake(&mut session, &mut incoming.packets, budget.setup) => result?,
+            }
+            self.exchange(&mut session, &mut incoming, window, budget, &check)
+                .await
+        };
+        let result = tokio::select! {
             biased;
-            _ = lifetime.changed() => Err(Failure::Cancelled),
-            _ = &mut failed => Err(Failure::Unavailable),
-            _ = tokio::time::sleep_until(deadline) => Err(Failure::Unavailable),
-            result = self.exchange(&mut session, &mut packets, &window, deadline) => result,
-        }
-    }
-
-    fn live(
-        &self,
-        window: &AuthorizedWindow<'_>,
-        deadline: tokio::time::Instant,
-    ) -> Result<(), Failure> {
-        if !matches!(window.lifetime.has_changed(), Ok(false)) {
-            return Err(Failure::Cancelled);
-        }
-        if tokio::time::Instant::now() >= deadline || !self.available(true) {
-            return Err(Failure::Unavailable);
-        }
-        Ok(())
+            _ = lifetime.changed() => Err(AttemptError::Denied),
+            _ = revoked => Err(AttemptError::Denied),
+            _ = tokio::time::sleep_until(budget.segment) => Err(Failure::Unavailable.into()),
+            result = exchange => result,
+        };
+        check()?;
+        result
     }
 
     /// One authenticated packet (decrypted, in counter order) while job
@@ -312,22 +458,26 @@ impl<'a> AudioDispatcher<'a> {
     /// audioError is the reply (Some). Skipped, at fd80aa93:
     /// - `heartbeat`: the Mac's loop writes one to every connected peer,
     ///   this relay session included (mac-app/Sources/WANKit/WANManager.swift:1285-1297);
-    ///   its advert is applied at once.
+    ///   its advert is applied at once, and a withdrawal ends the job.
     /// - `audioHello`: re-announced on every authenticated relay session when
     ///   a Whisper receiver is installed (WANManager.swift:327-336).
     ///
-    /// Anything else fails the job at once (Invalid): a reply with another
+    /// Anything else is unreadable for this job: a reply with another
     /// request id, any other message type (a heartbeatAck too: this gateway
     /// sends no heartbeat here, WANManager.swift:894-907) or a frame that
     /// does not decode.
-    fn reply_for(&self, plain: &[u8], id: &str) -> Result<Option<Frame>, Failure> {
+    fn reply_for(&self, plain: &[u8], id: &str) -> Result<Option<Frame>, AttemptError> {
         if let (Some(ClusterMessage::Heartbeat(_)), Some(advertised)) =
             (ClusterMessage::parse(plain), audio::heartbeat(plain))
         {
             self.registry.audio_heartbeat(self.peer, advertised);
             return Ok(None);
         }
-        let frame = Frame::decode(plain, audio::MAX_REPLY).map_err(|_| refused())?;
+        let frame =
+            Frame::decode_supplier(plain, audio::MAX_REPLY).map_err(|error| match error {
+                audio::SupplierFrameError::HelloPolicy => AttemptError::Stop(refused()),
+                audio::SupplierFrameError::Unreadable => AttemptError::Lost,
+            })?;
         match &frame {
             Frame::AudioHello { .. } => Ok(None),
             Frame::AudioResult { request_id, .. } | Frame::AudioError { request_id, .. }
@@ -335,23 +485,22 @@ impl<'a> AudioDispatcher<'a> {
             {
                 Ok(Some(frame))
             }
-            _ => Err(refused()),
+            _ => Err(AttemptError::Lost),
         }
     }
 
-    async fn exchange(
+    async fn handshake(
         &self,
         session: &mut Session<'_>,
-        packets: &mut mpsc::Receiver<Vec<u8>>,
-        window: &AuthorizedWindow<'_>,
-        deadline: tokio::time::Instant,
-    ) -> Result<Transcript, Failure> {
+        packets: &mut mpsc::Receiver<Packet>,
+        deadline: Instant,
+    ) -> Result<(), AttemptError> {
         self.relay
             .begin_open(self.peer, &session.id)
-            .map_err(|_| Failure::Unavailable)?
+            .map_err(|_| AttemptError::TryNext)?
             .await
-            .map_err(|_| Failure::Unavailable)?
-            .map_err(|_| Failure::Unavailable)?;
+            .map_err(|_| AttemptError::TryNext)?
+            .map_err(|_| AttemptError::TryNext)?;
         let ephemeral = StaticSecret::from(rand::random::<[u8; 32]>());
         let (msg1, state) = noise::initiator_begin(
             self.identity,
@@ -361,69 +510,126 @@ impl<'a> AudioDispatcher<'a> {
         );
         let mut handshake = vec![0x01];
         handshake.extend_from_slice(&msg1);
-        session.send(&handshake)?;
-        let reply = packets.recv().await.ok_or(Failure::Unavailable)?;
+        if Instant::now() >= deadline {
+            return Err(AttemptError::TryNext);
+        }
+        session
+            .send(&handshake)
+            .map_err(|_| AttemptError::TryNext)?;
+        let reply = Self::setup_packet(packets, deadline).await?;
         if reply.len() != MSG2_BYTES || reply[0] != 0x02 {
-            return Err(refused());
+            return Err(refused().into());
         }
         let keys = noise::initiator_finish(state, &reply[1..]).map_err(|_| refused())?;
         session.cipher = Some(noise::NoiseSession::new(keys));
+        let hello = Self::setup_packet(packets, deadline).await?;
+        let plain = session
+            .unseal(&hello, audio::MAX_HELLO, 0)
+            .map_err(|_| refused())?;
         if !matches!(
-            session.read(packets, audio::MAX_HELLO, 0).await?,
-            Frame::AudioHello { .. }
+            Frame::decode(&plain, audio::MAX_HELLO),
+            Ok(Frame::AudioHello { .. })
         ) {
-            return Err(refused());
+            return Err(refused().into());
         }
+        Ok(())
+    }
+
+    async fn setup_packet(
+        packets: &mut mpsc::Receiver<Packet>,
+        deadline: Instant,
+    ) -> Result<Vec<u8>, AttemptError> {
+        let packet = packets.recv().await.ok_or(AttemptError::TryNext)?;
+        if Instant::now() >= deadline {
+            return Err(AttemptError::TryNext);
+        }
+        Ok(packet.bytes)
+    }
+
+    /// Job `id`'s terminal reply. Any packet that cannot be read as one
+    /// loses the request.
+    async fn reply(
+        &self,
+        session: &mut Session<'_>,
+        incoming: &mut Incoming,
+        id: &str,
+        counter: &mut u64,
+        deadline: Instant,
+    ) -> Result<Frame, AttemptError> {
+        loop {
+            let packet = incoming.next_reply(deadline).await?;
+            let plain = session
+                .unseal(&packet.bytes, audio::MAX_REPLY, *counter)
+                .map_err(|_| AttemptError::Lost)?;
+            *counter += 1;
+            if let Some(frame) = self.reply_for(&plain, id)? {
+                return Ok(frame);
+            }
+        }
+    }
+
+    async fn exchange(
+        &self,
+        session: &mut Session<'_>,
+        incoming: &mut Incoming,
+        window: &AuthorizedWindow<'_>,
+        budget: Budget,
+        check: &(dyn Fn() -> Result<(), AttemptError> + Sync),
+    ) -> Result<Transcript, AttemptError> {
         let id = Uuid::new_v4();
         let request = Frame::request(id, window.pcm).map_err(|_| {
             tracing::warn!("audio rejected: request frame");
             Failure::Invalid
         })?;
         let bytes = session.seal(request)?;
-        {
+        check()?;
+        let sent = {
             let slot = self.relay.audio.lock();
-            if !slot
-                .as_ref()
-                .is_some_and(|s| s.id == session.id && s.failure.is_some())
-            {
-                return Err(Failure::Unavailable);
+            slot.get(&session.id)
+                .ok_or(AttemptError::TryNext)?
+                .status()?;
+            if !matches!(window.lifetime.has_changed(), Ok(false)) {
+                return Err(AttemptError::Denied);
             }
-            self.live(window, deadline)?;
-            session.send(&bytes)?;
-        }
+            if !self.available(true) {
+                return Err(AttemptError::TryNext);
+            }
+            let sent = Instant::now();
+            if sent >= budget.setup {
+                return Err(AttemptError::TryNext);
+            }
+            session.send(&bytes).map_err(|_| AttemptError::TryNext)?;
+            sent
+        };
+        let deadline = budget
+            .in_flight
+            .map_or(budget.segment, |limit| budget.segment.min(sent + limit));
         let id = id.to_string();
         session.outstanding = Some(id.clone());
         // The Mac counts this session among its connected peers, so its
         // heartbeat loop writes here too, encrypted, in counter order.
         // `reply_for` skips only its expected unprompted control messages;
-        // skipped frames never extend the job's original deadline, which
-        // `transcribe` holds over this whole exchange.
+        // skipped frames never extend the attempt's time, which `attempt`
+        // and the in-flight cap below hold over this whole exchange.
         let mut counter = 1;
-        let response = loop {
-            let plain = session.open(packets, audio::MAX_REPLY, counter).await?;
-            counter += 1;
-            if let Some(frame) = self.reply_for(&plain, &id)? {
-                break frame;
-            }
-        };
-        // This job's terminal reply is taken: the supplier is done with it, so
-        // no audioCancel follows from here, whatever happens to its result.
+        let response = self
+            .reply(session, incoming, &id, &mut counter, deadline)
+            .await?;
         session.outstanding = None;
-        let slot = self.relay.audio.lock();
-        if !slot
-            .as_ref()
-            .is_some_and(|s| s.id == session.id && s.failure.is_some())
-        {
-            return Err(Failure::Unavailable);
-        }
-        self.live(window, deadline)?;
-        // Packets already queued behind the reply follow the same rule; a
-        // second reply, or one that fails its counter or decryption, is not.
-        while let Ok(packet) = packets.try_recv() {
-            let plain = session.unseal(&packet, audio::MAX_REPLY, counter)?;
-            counter += 1;
-            if self.reply_for(&plain, &id)?.is_some() {
-                return Err(refused());
+        check()?;
+        // Observe already queued heartbeat adverts. Later packets cannot
+        // replace a completed job, and arrivals cannot extend this snapshot.
+        for packet_counter in (counter..).take(incoming.packets.len()) {
+            let Ok(packet) = incoming.packets.try_recv() else {
+                break;
+            };
+            let Ok(plain) = session.unseal(&packet.bytes, audio::MAX_REPLY, packet_counter) else {
+                break;
+            };
+            if let (Some(ClusterMessage::Heartbeat(_)), Some(advertised)) =
+                (ClusterMessage::parse(&plain), audio::heartbeat(&plain))
+            {
+                self.registry.audio_heartbeat(self.peer, advertised);
             }
         }
         match response {
@@ -431,14 +637,14 @@ impl<'a> AudioDispatcher<'a> {
             // whatever language it guessed.
             Frame::AudioResult {
                 request_id, text, ..
-            } if request_id == id && text.trim().is_empty() => Err(Failure::NoSpeech),
+            } if request_id == id && text.trim().is_empty() => Err(Failure::NoSpeech.into()),
             Frame::AudioResult {
                 request_id,
                 language: Language::Other,
                 ..
             } if request_id == id => {
                 tracing::warn!("audio rejected: language");
-                Err(Failure::Invalid)
+                Err(Failure::Invalid.into())
             }
             Frame::AudioResult {
                 request_id,
@@ -452,9 +658,16 @@ impl<'a> AudioDispatcher<'a> {
                     code = code.as_str(),
                     "audio job refused by supplier"
                 );
-                Err(code.failure())
+                if code == audio::ErrorCode::Busy {
+                    // Authenticated, matching terminal refusal before the receiver starts work.
+                    Err(AttemptError::TryNext)
+                } else if code.failure() == Failure::Invalid {
+                    Err(refused().into())
+                } else {
+                    Err(code.failure().into())
+                }
             }
-            _ => Err(refused()),
+            _ => Err(refused().into()),
         }
     }
 }
