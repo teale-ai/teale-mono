@@ -10,8 +10,10 @@ const WINDOW: usize = 16 * 16_000 * 2;
 const LOOKAHEAD: usize = WINDOW / 2;
 
 // V11's 20 ms frames, level/crossing modulation and periodicity screen.
-// Ambiguous windows terminate the note before dispatch.
-pub(super) fn speech(pcm: &[u8]) -> Result<bool, Failure> {
+// It only skips plain silence (including under 160 ms above the floor) and
+// steady noise; every other window goes to the model, which decides the rest.
+// It never refuses a window.
+pub(super) fn speech(pcm: &[u8]) -> bool {
     const WIDTH: usize = 320;
     let (pairs, _) = pcm.as_chunks::<2>();
     let samples: Vec<f64> = pairs
@@ -33,14 +35,14 @@ pub(super) fn speech(pcm: &[u8]) -> Result<bool, Failure> {
         .collect();
     let peak = frames.iter().map(|frame| frame.0).fold(0.0, f64::max);
     if peak < 32.0 {
-        return Ok(false);
+        return false;
     }
     let active: Vec<_> = frames
         .iter()
         .filter(|f| f.0 >= (0.05 * peak).max(32.0) && f.2.len() == WIDTH)
         .collect();
     if active.len() < 8 {
-        return Err(Failure::Invalid);
+        return false;
     }
     let mut levels: Vec<_> = active.iter().map(|f| f.0).collect();
     let mut crossings: Vec<_> = active.iter().map(|f| f.1).collect();
@@ -50,13 +52,12 @@ pub(super) fn speech(pcm: &[u8]) -> Result<bool, Failure> {
     let modulation = levels[hi] / levels[lo];
     let variation = crossings[hi] - crossings[lo];
     if modulation < 1.45 && variation < 0.13 {
-        return Ok(false);
+        return false;
     }
-    let selected = active.iter().step_by(active.len().div_ceil(96));
-    let count = selected.len() as f64;
-    let voiced = selected.filter(|f| periodic(f.2)).count() as f64;
-    if modulation < 1.8 {
-        if voiced == 0.0 && variation < 0.13 && frames.len() >= 25 {
+    // Steady noise: no periodic frame and even power in every 100 ms.
+    if modulation < 1.8 && variation < 0.13 && frames.len() >= 25 {
+        let mut selected = active.iter().step_by(active.len().div_ceil(96));
+        if !selected.any(|f| periodic(f.2)) {
             let (groups, _) = frames.as_chunks::<5>();
             let powers = groups
                 .iter()
@@ -65,23 +66,11 @@ pub(super) fn speech(pcm: &[u8]) -> Result<bool, Failure> {
                 (lo.min(p), hi.max(p))
             });
             if low > 0.0 && high <= 1.4 * 1.4 * low {
-                return Ok(false);
+                return false;
             }
         }
-        return Err(Failure::Invalid);
     }
-    let voice = if variation >= 0.025 {
-        voiced >= (count * 0.2).max(3.0)
-    } else {
-        variation * WIDTH as f64 >= 4.0
-            && crossings[hi] >= 1.5 * crossings[lo]
-            && voiced >= (count * 0.6).max(6.0)
-    };
-    if voice {
-        Ok(true)
-    } else {
-        Err(Failure::Invalid)
-    }
+    true
 }
 
 fn periodic(frame: &[f64]) -> bool {

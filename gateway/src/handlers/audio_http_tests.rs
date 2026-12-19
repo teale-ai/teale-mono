@@ -94,9 +94,16 @@ impl AudioPeer for Peer {
                 text: "x".into(),
                 language: "xx".into(),
             }),
-            7 => Ok(Segment::Speech {
+            // The long note's first, a middle and its last (eighth) window.
+            8 if matches!(index, 0 | 3 | 7) => Ok(Segment::NoSpeech),
+            7 | 8 => Ok(Segment::Speech {
                 text: format!("segment-{index}"),
                 language: "pt".into(),
+            }),
+            // Alternating languages, from en (9) or from pt (10).
+            9 | 10 => Ok(Segment::Speech {
+                text: format!("segment-{index}"),
+                language: ["pt", "en"][(index + self.mode) % 2].into(),
             }),
             _ => Ok(Segment::Speech {
                 text: "Olá.".into(),
@@ -551,7 +558,216 @@ async fn peer_errors_discard_partial_results_and_silence_is_typed() {
         }
         assert_eq!(grant.slot.available_permits(), 1);
     }
-    assert!(!media::speech(&[0; 640]).unwrap());
+    assert!(!media::speech(&[0; 640]));
+}
+
+#[tokio::test]
+async fn peer_no_speech_is_skipped_wherever_it_falls() {
+    let (grant, peer, _sender) = setup(8);
+    let data = fixture(LONG_DIR, LONG);
+    let (status, result) = run(request(&grant, data.len(), chunks(data.clone()))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(peer.calls.load(Ordering::SeqCst), 8);
+    let text = [1, 2, 4, 5, 6].map(|i| format!("segment-{i}")).join(" ");
+    assert!(result == json!({"status":"ok","text":text,"language":"pt","cost":0}));
+    reaped(&grant).await;
+    let (grant, peer, _sender) = setup(3);
+    let (status, result) = run(request(&grant, data.len(), chunks(data))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(peer.calls.load(Ordering::SeqCst), 8);
+    assert!(result == json!({"status":"no_speech","text":"","language":null,"cost":0}));
+    reaped(&grant).await;
+}
+
+#[tokio::test]
+async fn a_later_window_in_the_other_language_keeps_the_first() {
+    for (mode, first) in [(9, "en"), (10, "pt")] {
+        let (grant, peer, _sender) = setup(mode);
+        let data = fixture(LONG_DIR, LONG);
+        let (status, result) = run(request(&grant, data.len(), chunks(data))).await;
+        assert_eq!(status, StatusCode::OK);
+        let count = peer.calls.load(Ordering::SeqCst);
+        assert_eq!(count, 8);
+        let text: Vec<_> = (0..count).map(|i| format!("segment-{i}")).collect();
+        assert!(
+            result == json!({"status":"ok","text":text.join(" "),"language":first,"cost":0}),
+            "{mode}"
+        );
+        reaped(&grant).await;
+    }
+}
+
+// Synthetic 16 kHz windows: `sample(f, n)` is sample n (0..320) of 20 ms frame f.
+fn window(frames: usize, sample: impl Fn(usize, usize) -> f64) -> Vec<u8> {
+    (0..frames * 320)
+        .flat_map(|i| (sample(i / 320, i % 320) as i16).to_le_bytes())
+        .collect()
+}
+
+// Deterministic white noise in [-1, 1).
+fn hiss(seed: u64) -> impl Fn(usize, usize) -> f64 {
+    move |f, n| {
+        let mut x = (seed << 32 | (f * 320 + n) as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        (x ^ (x >> 31)) as f64 / 2f64.powi(63) - 1.0
+    }
+}
+
+fn tone(hz: f64) -> impl Fn(usize, usize) -> f64 {
+    move |f, n| (std::f64::consts::TAU * hz * (f * 320 + n) as f64 / 16_000.0).sin()
+}
+
+// One window per branch of the old screen, with its verdict now: true goes
+// to the model, false is skipped. The old verdict is in each comment.
+fn screen_cases() -> Vec<(&'static str, Vec<u8>, bool)> {
+    let (noise, hum, high) = (hiss(1), tone(200.0), tone(600.0));
+    let syllable = |f: usize| 300.0 + 3000.0 * (std::f64::consts::PI * f as f64 / 10.0).sin().abs();
+    let swell = |f: usize| if f / 5 % 2 == 0 { 2000.0 } else { 3200.0 };
+    let drift = [2000.0, 2400.0, 3200.0, 2800.0, 2600.0];
+    vec![
+        // Skipped before and now: silence, steady and slowly drifting noise.
+        ("silence", window(50, |_, _| 0.0), false),
+        (
+            "steady noise",
+            window(50, |f, n| 3000.0 * noise(f, n)),
+            false,
+        ),
+        (
+            "drifting noise",
+            window(50, |f, n| drift[f % 5] * noise(f, n)),
+            false,
+        ),
+        // Refused before (fewer than 8 active frames); skipped now.
+        (
+            "140 ms blip",
+            window(50, |f, n| {
+                if (20..27).contains(&f) {
+                    3000.0 * noise(f, n)
+                } else {
+                    0.0
+                }
+            }),
+            false,
+        ),
+        // Refused before (modulation under 1.8, not the steady case).
+        (
+            "hum and hiss",
+            window(50, |f, n| {
+                if f % 2 == 0 {
+                    2500.0 * hum(f, n)
+                } else {
+                    3000.0 * noise(f, n)
+                }
+            }),
+            true,
+        ),
+        (
+            "swelling hum",
+            window(50, |f, n| swell(f) * hum(f, n)),
+            true,
+        ),
+        (
+            "swelling noise",
+            window(50, |f, n| swell(f) * noise(f, n)),
+            true,
+        ),
+        // Refused before (too few voiced frames).
+        (
+            "whisper",
+            window(100, |f, n| syllable(f) * noise(f, n)),
+            true,
+        ),
+        (
+            "mostly unvoiced",
+            window(100, |f, n| {
+                syllable(f) * if f % 10 == 5 { hum(f, n) } else { noise(f, n) }
+            }),
+            true,
+        ),
+        // Refused before (narrow crossings).
+        (
+            "syllabic hum",
+            window(100, |f, n| syllable(f) * hum(f, n)),
+            true,
+        ),
+        // Speech before and now.
+        (
+            "voiced syllables",
+            window(100, |f, n| {
+                syllable(f)
+                    * if f / 10 % 2 == 0 {
+                        hum(f, n)
+                    } else {
+                        high(f, n)
+                    }
+            }),
+            true,
+        ),
+    ]
+}
+
+// Noise, tones and mixes under many levels, lengths and envelopes.
+fn sweep() -> impl Iterator<Item = Vec<u8>> {
+    let sources = [0.0, 90.0, 150.0, 300.0, 1000.0, 4000.0];
+    let shapes = 0..6;
+    let product = sources.into_iter().flat_map(move |hz| {
+        shapes
+            .clone()
+            .flat_map(move |shape| [6, 12, 40].map(move |frames| (hz, shape, frames)))
+    });
+    product.flat_map(|(hz, shape, frames)| {
+        [40.0, 400.0, 4000.0, 30000.0].map(move |level| {
+            let (noise, pitch) = (hiss(frames as u64), tone(hz));
+            window(frames, move |f, n| {
+                let source = if hz == 0.0 || (shape == 5 && f % 3 == 0) {
+                    noise(f, n)
+                } else {
+                    pitch(f, n)
+                };
+                let envelope = match shape {
+                    0 => 1.0,
+                    1 => [1.0, 1.25, 1.5][f % 3],
+                    2 => 1.0 + (f / 4 % 2) as f64,
+                    3 => 0.1 + (std::f64::consts::PI * f as f64 / 7.0).sin().abs(),
+                    4 => f64::from(u8::from(f % 9 < 2)),
+                    _ => 0.2 + (f % 5) as f64 / 4.0,
+                };
+                level * envelope * source
+            })
+        })
+    })
+}
+
+#[tokio::test]
+async fn old_screen_refusals_now_reach_the_model_or_are_skipped() {
+    let (grant, peer, _sender) = setup(0);
+    let (_alive, lifetime) = watch::channel(());
+    let mut dispatched = 0;
+    for (name, pcm, verdict) in screen_cases() {
+        assert_eq!(media::speech(&pcm), verdict, "{name}");
+        let mut note = Note::default();
+        assert!(note.submit(&pcm, &grant, &lifetime).await.is_ok(), "{name}");
+        dispatched += usize::from(verdict);
+        assert_eq!(peer.calls.load(Ordering::SeqCst), dispatched, "{name}");
+        assert_eq!(note.language.is_some(), verdict, "{name}");
+    }
+}
+
+#[tokio::test]
+async fn speech_screen_never_refuses_a_window() {
+    let (grant, peer, _sender) = setup(0);
+    let (_alive, lifetime) = watch::channel(());
+    let (mut windows, mut dispatched) = (0, 0);
+    for pcm in sweep() {
+        let mut note = Note::default();
+        assert!(note.submit(&pcm, &grant, &lifetime).await.is_ok());
+        dispatched += usize::from(media::speech(&pcm));
+        windows += 1;
+        assert_eq!(peer.calls.load(Ordering::SeqCst), dispatched);
+    }
+    assert_eq!(windows, 432);
+    assert!(dispatched > 0 && dispatched < windows);
 }
 
 #[tokio::test]

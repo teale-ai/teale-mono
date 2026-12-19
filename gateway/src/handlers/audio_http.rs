@@ -303,11 +303,18 @@ async fn handle(mut req: Request, permit: Permit) -> Result<Response, Failure> {
     }
 }
 
+// The first speech window's language is the note's. A window with no speech,
+// from the screen or the model, is skipped wherever it falls.
 #[derive(Default)]
 struct Note {
     text: String,
     language: Option<String>,
-    peer_no_speech: bool,
+}
+
+// Static words only: no text, ids, sizes or names.
+fn transcript_rejected() -> Failure {
+    tracing::warn!("audio rejected: transcript");
+    Failure::Unavailable
 }
 
 impl Note {
@@ -319,9 +326,10 @@ impl Note {
     ) -> Result<(), Failure> {
         grant.check()?;
         if pcm.is_empty() || pcm.len() > 960_000 || !pcm.len().is_multiple_of(2) {
+            tracing::warn!("audio rejected: window");
             return Err(Failure::Invalid);
         }
-        if !media::speech(pcm).inspect_err(|_| tracing::warn!("audio rejected: speech screen"))? {
+        if !media::speech(pcm) {
             return Ok(());
         }
         let segment = grant
@@ -336,21 +344,10 @@ impl Note {
             .await?;
         grant.check()?;
         let Segment::Speech { text, language } = segment else {
-            if self.language.is_some() {
-                return Err(Failure::Unavailable);
-            }
-            self.peer_no_speech = true;
             return Ok(());
         };
-        if self.peer_no_speech
-            || !matches!(language.as_str(), "pt" | "en")
-            || text.len() > 16_768
-            || self
-                .language
-                .as_ref()
-                .is_some_and(|first| first != &language)
-        {
-            return Err(Failure::Unavailable);
+        if !matches!(language.as_str(), "pt" | "en") || text.len() > 16_768 {
+            return Err(transcript_rejected());
         }
         let text = text.replace(['\r', '\n', '\t'], " ");
         let categories = CodePointMapData::<G>::new();
@@ -372,7 +369,7 @@ impl Note {
                 category,
                 G::Control | G::Format | G::LineSeparator | G::ParagraphSeparator
             ) {
-                return Err(Failure::Unavailable);
+                return Err(transcript_rejected());
             }
             prev_word = word.contains(category);
         }
@@ -380,13 +377,13 @@ impl Note {
         if text.is_empty()
             || self.text.len() + usize::from(!self.text.is_empty()) + text.len() > MAX_TEXT
         {
-            return Err(Failure::Unavailable);
+            return Err(transcript_rejected());
         }
         if !self.text.is_empty() {
             self.text.push(' ');
         }
         self.text.push_str(text);
-        self.language = Some(language);
+        self.language.get_or_insert(language);
         Ok(())
     }
 }
