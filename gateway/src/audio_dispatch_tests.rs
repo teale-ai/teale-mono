@@ -15,7 +15,7 @@ use crate::{
 use base64::{engine::general_purpose::STANDARD, Engine};
 use std::sync::Arc;
 use teale_protocol::{
-    audio::{ErrorCode, Failure, Frame, Language, MAX_REPLY, MAX_REQUEST, MODEL, TASK},
+    audio::{ErrorCode, Failure, Frame, MAX_REPLY, MAX_REQUEST, MODEL, TASK},
     IncomingRelayMessage, RelayDataPayload, RelaySessionPayload,
 };
 use tokio::sync::{mpsc, oneshot, watch};
@@ -594,8 +594,7 @@ enum Case {
     EmptyText,
     BlankText,
     EmptyOtherLanguage,
-    // Speech in a language outside pt/en: refused.
-    OtherLanguage,
+    MalformedLanguage,
     WrongReady,
     WrongSender,
     WrongDestination,
@@ -803,13 +802,18 @@ impl Peer<'_> {
             let text = match case {
                 Case::EmptyText | Case::EmptyOtherLanguage => "",
                 Case::BlankText => " \n ",
-                Case::OtherLanguage => "Hola.",
+                Case::MalformedLanguage => "Hola.",
                 _ => "Olá.",
+            };
+            let language = match case {
+                Case::EmptyOtherLanguage => "",
+                Case::MalformedLanguage => "other",
+                _ => "pt",
             };
             Frame::AudioResult {
                 request_id: id,
                 text: text.into(),
-                language: Language::Pt,
+                language: language.into(),
             }
         };
         let mut json = result.encode().unwrap();
@@ -826,17 +830,6 @@ impl Peer<'_> {
                 .replace("\"language\":", "\"language\":\"pt\",\"language\":")
                 .into_bytes();
         }
-        let other = match case {
-            Case::EmptyOtherLanguage => Some(""),
-            Case::OtherLanguage => Some("es"),
-            _ => None,
-        };
-        if let Some(code) = other {
-            json = String::from_utf8(json)
-                .unwrap()
-                .replace("\"language\":\"pt\"", &format!("\"language\":\"{code}\""))
-                .into_bytes();
-        }
         // Sealed in send order: the counters must run 1, 2, 3, ...
         let before: Vec<Vec<u8>> = match case {
             Case::HeartbeatMidJob => vec![
@@ -851,7 +844,7 @@ impl Peer<'_> {
                 &Frame::AudioResult {
                     request_id: "3f8e2a71-5c4d-4b6e-9a1f-7d2c8b0e4a95".into(),
                     text: "Outro.".into(),
-                    language: Language::Pt,
+                    language: "pt".into(),
                 }
                 .encode()
                 .unwrap(),
@@ -923,7 +916,7 @@ impl Peer<'_> {
             }
         }
         // A job that has its one terminal reply is finished: no audioCancel
-        // follows it, even when its result is not used (OtherLanguage).
+        // follows it, even when its language code is malformed.
         // WithdrawMidJob is lost before its reply, so it is cancelled.
         if !matches!(
             case,
@@ -933,7 +926,7 @@ impl Peer<'_> {
                 | Case::EmptyText
                 | Case::BlankText
                 | Case::EmptyOtherLanguage
-                | Case::OtherLanguage
+                | Case::MalformedLanguage
                 | Case::HeartbeatMidJob
                 | Case::WithdrawBehindReply
                 | Case::HeartbeatBurst
@@ -957,7 +950,7 @@ async fn exchange_and_cleanup_over_existing_relay_events() {
         Case::EmptyText,
         Case::BlankText,
         Case::EmptyOtherLanguage,
-        Case::OtherLanguage,
+        Case::MalformedLanguage,
         Case::DuplicateField,
         Case::WrongReady,
         Case::WrongSender,
@@ -1063,7 +1056,7 @@ async fn exchange_and_cleanup_over_existing_relay_events() {
                 | Case::WithdrawBehindReply
         ) {
             assert!(
-                matches!(result, Ok(t) if t.text == "Olá." && t.language == Language::Pt),
+                matches!(result, Ok(t) if t.text == "Olá." && t.language == "pt"),
                 "{case:?}"
             );
             assert_eq!(
@@ -1077,8 +1070,8 @@ async fn exchange_and_cleanup_over_existing_relay_events() {
             // No speech, not a refusal; the node stays in the pool.
             assert!(matches!(result, Err(Failure::NoSpeech)), "{case:?}");
             assert!(registry.audio_transcribe_supply(PEER).is_some());
-        } else if case == Case::OtherLanguage {
-            // Refused (422 for the caller) as before, now with its own line.
+        } else if case == Case::MalformedLanguage {
+            // A malformed code on speech is a terminal refusal (422).
             assert!(matches!(result, Err(Failure::Invalid)));
             assert!(registry.audio_transcribe_supply(PEER).is_some());
         } else if matches!(
@@ -1139,7 +1132,10 @@ async fn exchange_and_cleanup_over_existing_relay_events() {
         );
         if let Case::Refused(code) = case {
             assert!(
-                count("audio job refused by supplier") == 1,
+                lines
+                    .iter()
+                    .any(|line| line == "audio job refused by supplier code=")
+                    && count("audio job refused by supplier") == 1,
                 "{case:?}: {lines:?}"
             );
             assert_eq!(
@@ -1151,7 +1147,7 @@ async fn exchange_and_cleanup_over_existing_relay_events() {
         } else {
             assert!(count("audio rejected: ") == invalid, "{case:?}: {lines:?}");
         }
-        if case == Case::OtherLanguage {
+        if case == Case::MalformedLanguage {
             assert!(count("audio rejected: language") == 1, "{lines:?}");
         }
         assert!(registry.in_flight(PEER) == 0 && relay.audio.lock().is_empty());
@@ -1970,10 +1966,7 @@ async fn busy_then_success_leaves_the_resend_unused() {
         supplier
     );
     assert!(speech(&result, "Olá.", "pt"));
-    assert_eq!(
-        warnings.take(),
-        ["audio job refused by supplier node= code="]
-    );
+    assert_eq!(warnings.take(), ["audio job refused by supplier code="]);
     // Busy, then the backup loses the request: the resend is still there,
     // and with no one after the backup it goes back to the backup.
     let supplier = async {
@@ -1996,7 +1989,7 @@ async fn busy_then_success_leaves_the_resend_unused() {
     assert!(speech(&result, "Olá.", "pt"));
     assert_eq!(
         warnings.take(),
-        ["audio job refused by supplier node= code=", RESENDING]
+        ["audio job refused by supplier code=", RESENDING]
     );
     assert!(wire.out.try_recv().is_err() && relay.audio.lock().is_empty());
 }
@@ -2109,6 +2102,78 @@ async fn a_supplier_that_leaves_or_withdraws_mid_job_loses_the_request() {
     }
 }
 
+#[tokio::test]
+async fn detected_language_codes_and_scripts_through_http() {
+    use crate::handlers::audio_http::{post_short_note, TEST_TOKEN};
+    use axum::http::StatusCode;
+    use serde_json::json;
+    use sha2::{Digest, Sha256};
+
+    let registry = Registry::new(ReliabilityConfig::default());
+    let (relay, out) = relay_with_outbox(&Default::default());
+    let verifier = Sha256::digest(TEST_TOKEN).into();
+    let (grants, _db) = synthetic_pin_with_limit(&registry, &relay, verifier, Some(0)).unwrap();
+    let grant = grants.0.iter().find(|g| g.verifier == verifier).unwrap();
+    let mut wire = Peer::new(&registry, &relay, out);
+    let warnings = Warnings::default();
+    let _log = tracing::subscriber::set_default(warnings.clone());
+
+    // Each reply goes through the wire decoder, dispatcher, pool and HTTP text screen.
+    for (code, sentence) in [
+        ("pt", Some("A mesa é baixa.")),
+        ("en", Some("The lamp is green.")),
+        ("zh", Some("窗边开着两朵花。")),
+        ("es", Some("La caja está vacía.")),
+        ("haw", Some("He liʻiliʻi ka pahu.")),
+        ("yue", Some("今日落雨喇。")),
+        ("ja", Some("この箱にはペンが三本あります。")),
+        ("ar", Some("فتحت الب\u{200d}اب.")),
+        ("he", Some("א\u{200c}ל תשכחו את התיק.")),
+        ("hi", Some("खिड़की खुली है।")),
+        ("th", Some("บนโต๊ะมีแก้วสองใบ")),
+        ("ko", Some("창가에 꽃이 피었어요.")),
+        ("ru", Some("За окном тихо.")),
+        ("zz", Some("A new code.")),
+        ("", None),
+        ("PT", None),
+        ("engl", None),
+        ("p1", None),
+        ("zh-CN", None),
+        ("other", None),
+        ("a", None),
+        ("é", None),
+    ] {
+        for text in [sentence.unwrap_or("A word."), " \t\n"] {
+            advertise(&registry, PRIMARY);
+            let ((status, body), ()) =
+                tokio::join!(post_short_note(grant), wire.answer(PRIMARY, 31, text, code));
+            let (expected_status, expected_body) = if text.trim().is_empty() {
+                (
+                    StatusCode::OK,
+                    json!({"status":"no_speech", "text":"", "language":null, "cost":0}),
+                )
+            } else if sentence.is_some() {
+                (
+                    StatusCode::OK,
+                    json!({"status":"ok", "text":text, "language":code, "cost":0}),
+                )
+            } else {
+                (
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    json!({"error":"invalid_audio"}),
+                )
+            };
+            assert_eq!((status, body), (expected_status, expected_body), "{code:?}");
+            let lines = warnings.take();
+            if expected_status == StatusCode::UNPROCESSABLE_ENTITY {
+                assert_eq!(lines, ["audio rejected: language"], "{code:?}");
+            } else {
+                assert!(lines.is_empty(), "{code:?}: {lines:?}");
+            }
+        }
+    }
+}
+
 /// PR 434's note rules, end to end through a pool route: a window without
 /// speech is skipped first, in the middle and last; the first speech
 /// window's language is the note's; empty text is no speech in any
@@ -2200,7 +2265,7 @@ async fn check_pool_note(empty_reasks: Option<u8>) {
         for window in 0..8 {
             let (mut noise, request) = wire.accept(PRIMARY, 31).await;
             let (text, language) = match window {
-                1 => ("segment-1", "en"),
+                1 => ("segment-1", "yue"),
                 2 => ("segment-2", "pt"),
                 3 => ("", ""),
                 4 => {
@@ -2261,9 +2326,9 @@ async fn check_pool_note(empty_reasks: Option<u8>) {
     assert_eq!(
         body,
         serde_json::json!({"status": "ok", "text": "segment-1 segment-2 segment-4 segment-5",
-            "language": "en", "cost": 0})
+            "language": "yue", "cost": 0})
     );
-    let refused = "audio job refused by supplier node= code=";
+    let refused = "audio job refused by supplier code=";
     let unsent = "audio empty window: re-ask session failed before send";
     if empty_reasks.is_none() {
         assert_eq!(
@@ -3151,7 +3216,7 @@ async fn busy_on_a_reask_advances_without_spending_the_resend_or_logging_two_ask
         warnings.take(),
         [
             REASK,
-            "audio job refused by supplier node= code=",
+            "audio job refused by supplier code=",
             RESENDING,
             RECOVERED
         ]

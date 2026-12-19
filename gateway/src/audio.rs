@@ -3,7 +3,7 @@
 use base64::{engine::general_purpose::STANDARD, Engine};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
-use teale_protocol::audio::{self, Failure, Frame, Language, TASK};
+use teale_protocol::audio::{self, Failure, Frame, TASK};
 use teale_protocol::{ClusterMessage, RelayDataPayload};
 use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
@@ -35,7 +35,7 @@ struct Unreadable;
 
 pub struct Transcript {
     pub text: String,
-    pub language: Language,
+    pub language: String,
 }
 
 pub(crate) enum Answer {
@@ -691,24 +691,18 @@ impl<'a> AudioDispatcher<'a> {
             }
             Frame::AudioResult {
                 request_id,
-                language: Language::Other,
-                ..
-            } if request_id == id => {
-                tracing::warn!("audio rejected: language");
-                Err(Failure::Invalid.into())
-            }
-            Frame::AudioResult {
-                request_id,
                 text,
                 language,
-            } if request_id == id => Ok(Answer::Speech(Transcript { text, language })),
+            } if request_id == id => {
+                if !audio::valid_language_code(&language) {
+                    tracing::warn!("audio rejected: language");
+                    return Err(Failure::Invalid.into());
+                }
+                Ok(Answer::Speech(Transcript { text, language }))
+            }
             Frame::AudioError { request_id, code } if request_id == id => {
                 // The code is one fixed word; no audio or transcript is logged.
-                tracing::warn!(
-                    node = self.peer,
-                    code = code.as_str(),
-                    "audio job refused by supplier"
-                );
+                tracing::warn!(code = code.as_str(), "audio job refused by supplier");
                 if code == audio::ErrorCode::Busy {
                     // Authenticated, matching terminal refusal before the receiver starts work.
                     Err(AttemptError::TryNext)

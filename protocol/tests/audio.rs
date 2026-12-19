@@ -16,6 +16,19 @@ fn supplier_examples_round_trip_byte_for_byte() {
 }
 
 #[test]
+fn installed_mac_hello_and_result_keep_their_wire_format() {
+    // ClusterMessage's labeled payloads, with a synthetic request UUID in the result.
+    let hello = r#"{"audioHello":{"capability":"audio.transcribe.v1","model":"whisper-large-v3-turbo","languages":["pt","en"],"maxCost":0}}"#;
+    let result = r#"{"audioResult":{"requestId":"00000000-0000-4000-8000-000000000001","text":"…","language":"pt"}}"#;
+    for (json, limit) in [(hello, MAX_HELLO), (result, MAX_REPLY)] {
+        let decoded = Frame::decode(json.as_bytes(), limit).unwrap();
+        assert_eq!(decoded.encode().unwrap(), json.as_bytes());
+    }
+    let reversed = hello.replace(r#"["pt","en"]"#, r#"["en","pt"]"#);
+    assert!(Frame::decode(reversed.as_bytes(), MAX_HELLO).is_ok());
+}
+
+#[test]
 fn rejects_wrong_shape_duplicates_unknown_fields_and_truncation() {
     let hello = EXAMPLES.lines().next().unwrap();
     let request = EXAMPLES.lines().nth(1).unwrap();
@@ -26,6 +39,8 @@ fn rejects_wrong_shape_duplicates_unknown_fields_and_truncation() {
         hello.replace("\"maxCost\":0", "\"maxCost\":1,\"maxCost\":0"),
         hello.replace("\"maxCost\":0", "\"maxCost\":1"),
         hello.replace("\"pt\",\"en\"", "\"pt\",\"pt\""),
+        hello.replace("\"pt\",\"en\"", "\"pt\""),
+        hello.replace("\"pt\",\"en\"", "\"pt\",\"en\",\"es\""),
         hello.replace("\"pt\",\"en\"", "\"pt\",\"es\""),
         hello.replace("\"pt\",\"en\"", "\"other\",\"en\""),
         hello.replace("audio.transcribe.v1", "chat"),
@@ -104,7 +119,7 @@ fn a_result_in_any_language_decodes_but_a_hello_names_only_pt_and_en() {
         assert!(
             matches!(
                 Frame::decode(line.as_bytes(), MAX_REPLY),
-                Ok(Frame::AudioResult { language: Language::Other, text: t, .. }) if t == text
+                Ok(Frame::AudioResult { language, text: t, .. }) if t == text && language == code
             ),
             "{code}"
         );

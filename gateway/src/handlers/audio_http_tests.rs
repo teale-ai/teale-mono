@@ -14,7 +14,7 @@ use std::{
 use tokio::sync::Notify;
 use tower::ServiceExt;
 
-const TEST_TOKEN: &str = "disposable-offline-audio-fixture";
+pub(crate) const TEST_TOKEN: &str = "disposable-offline-audio-fixture";
 const STARTUP_BUDGET: Duration = Duration::from_secs(120);
 const PT_DIR: &str = "tests/fixtures/teale-audio";
 const LONG_DIR: &str = PT_DIR;
@@ -92,7 +92,7 @@ impl AudioPeer for Peer {
             }),
             6 => Ok(Segment::Speech {
                 text: "x".into(),
-                language: "xx".into(),
+                language: "x1".into(),
             }),
             // The long note's first, a middle and its last (eighth) window.
             8 if matches!(index, 0 | 3 | 7) => Ok(Segment::NoSpeech),
@@ -182,6 +182,11 @@ async fn run(req: Request) -> (StatusCode, serde_json::Value) {
     let status = resp.status();
     let bytes = to_bytes(resp.into_body(), 4 << 20).await.unwrap();
     (status, serde_json::from_slice(&bytes).unwrap())
+}
+
+pub(crate) async fn post_short_note(grant: &Arc<AudioGrant>) -> (StatusCode, serde_json::Value) {
+    let data = fixture(PT_DIR, PT[0]);
+    run(request(grant, data.len(), chunks(data))).await
 }
 
 #[tokio::test]

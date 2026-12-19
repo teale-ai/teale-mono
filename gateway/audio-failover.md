@@ -39,9 +39,11 @@ With any backup configured, the gateway admits at most two simultaneous notes ac
 
 All attempts for one segment share 60 seconds. If another candidate follows, connection and handshake setup get at most five seconds. The last candidate gets the remaining time. The existing overall note deadline still applies. Offline suppliers, failed relay opens and setup timeouts, all before any audio is sent, advance the route. After the audio is sent, an authenticated, matching `busy` refusal advances the route; the receiver sends it before it starts transcription. A request lost in flight is resent once, as described below. An empty result can start another ask. These outcomes end the segment: a failed handshake or a supplier that rejects the gateway's key, a hello that is invalid or not free, invalid input, any other supplier error, and the segment's own deadline. Caller loss or revocation drops the active session and sends best-effort cancellation for outstanding work.
 
+The gateway requests automatic transcription in any language the model detects. The answer's `language` is the detected code from the first segment with speech, or `null` if the note has no speech.
+
 Only one result per segment enters the note, in segment order. A later terminal failure discards partial text. A new HTTP submission is a new note. The gateway and relay remain shared availability dependencies.
 
-For a supplier refusal that maps to HTTP 422, the gateway logs the structured supplier code and one static `audio rejected: supplier reply` line. Invalid setup replies also use that static line. Local request encoding, unsupported transcript language, window validation, container validation and decoder exit failures have their own static lines. HTTP framing errors need no static line. The transcript aggregation guard can log `audio rejected: transcript` on HTTP 503.
+For a supplier refusal that maps to HTTP 422, the gateway logs only the structured error code on `audio job refused by supplier` and emits one static `audio rejected: supplier reply` line. Invalid setup replies also use that static line. A nonblank result must carry a code of two or three lowercase ASCII letters. A malformed code produces HTTP 422 and the fieldless line `audio rejected: language`. Local request encoding, window validation, container validation and decoder exit failures have their own static lines. HTTP framing errors need no static line. The transcript aggregation guard can log `audio rejected: transcript` on HTTP 503.
 
 ## Resend after a request lost in flight
 
