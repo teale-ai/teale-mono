@@ -406,8 +406,8 @@ impl<'a> AudioDispatcher<'a> {
                 break frame;
             }
         };
-        // The job's one terminal reply: the supplier is done with it, so no
-        // audioCancel follows, whatever happens to its result below.
+        // This job's terminal reply is taken: the supplier is done with it, so
+        // no audioCancel follows from here, whatever happens to its result.
         session.outstanding = None;
         let slot = self.relay.audio.lock();
         if !slot
@@ -427,10 +427,19 @@ impl<'a> AudioDispatcher<'a> {
             }
         }
         match response {
-            // Whisper heard nothing (the Mac logs code=ok): no speech.
+            // Whisper heard nothing (the Mac logs code=ok): no speech, in
+            // whatever language it guessed.
             Frame::AudioResult {
                 request_id, text, ..
             } if request_id == id && text.trim().is_empty() => Err(Failure::NoSpeech),
+            Frame::AudioResult {
+                request_id,
+                language: Language::Other,
+                ..
+            } if request_id == id => {
+                tracing::warn!("audio rejected: language");
+                Err(Failure::Invalid)
+            }
             Frame::AudioResult {
                 request_id,
                 text,

@@ -26,6 +26,8 @@ fn rejects_wrong_shape_duplicates_unknown_fields_and_truncation() {
         hello.replace("\"maxCost\":0", "\"maxCost\":1,\"maxCost\":0"),
         hello.replace("\"maxCost\":0", "\"maxCost\":1"),
         hello.replace("\"pt\",\"en\"", "\"pt\",\"pt\""),
+        hello.replace("\"pt\",\"en\"", "\"pt\",\"es\""),
+        hello.replace("\"pt\",\"en\"", "\"other\",\"en\""),
         hello.replace("audio.transcribe.v1", "chat"),
         hello.replace("whisper-large-v3-turbo", "teale/auto"),
         request.replace("AAA=", "AAA"),
@@ -36,7 +38,8 @@ fn rejects_wrong_shape_duplicates_unknown_fields_and_truncation() {
         request.replace("-8000-", "-0000-"),
         request.replace("00000001\"", "0000000A\""),
         request.replace("auto", "pt"),
-        result.replace("\"pt\"", "\"auto\""),
+        result.replace("\"pt\"", "7"),
+        result.replace("\"pt\"", "null"),
         result.replace("\"language\"", "\"_0\":{},\"language\""),
         format!(
             "{{{},{} }}",
@@ -75,11 +78,44 @@ fn a_result_with_empty_or_blank_text_is_a_reply() {
         };
         assert!(request_id == "00000000-0000-4000-8000-000000000001" && decoded == text);
     }
-    // The id check and the size bound still hold.
+    // The id check still holds, and the reply size bound still caps the text.
     let bad_id = result.replace("Olá.", "").replace("-4000-", "-1000-");
     assert!(Frame::decode(bad_id.as_bytes(), MAX_REPLY).is_err());
     let long = result.replace("Olá.", &" ".repeat(MAX_REPLY));
     assert!(Frame::decode(long.as_bytes(), MAX_REQUEST).is_err());
+}
+
+#[test]
+fn a_result_in_any_language_decodes_but_a_hello_names_only_pt_and_en() {
+    use audio::Language;
+    // Whisper's language guess on a window without speech is arbitrary, and
+    // the Mac sends "" when Whisper returns no result.
+    let result = EXAMPLES.lines().nth(2).unwrap();
+    for (text, code) in [
+        ("", "nn"),
+        ("", ""),
+        ("Hola.", "es"),
+        ("Olá.", "auto"),
+        ("Olá.", "other"),
+    ] {
+        let line = result
+            .replace("Olá.", text)
+            .replace("\"pt\"", &format!("\"{code}\""));
+        assert!(
+            matches!(
+                Frame::decode(line.as_bytes(), MAX_REPLY),
+                Ok(Frame::AudioResult { language: Language::Other, text: t, .. }) if t == text
+            ),
+            "{code}"
+        );
+    }
+    let hello = Frame::AudioHello {
+        capability: audio::TASK.into(),
+        model: audio::MODEL.into(),
+        languages: [Language::Pt, Language::Other],
+        max_cost: 0,
+    };
+    assert!(hello.encode().is_err());
 }
 
 #[test]

@@ -112,6 +112,9 @@ impl AudioPeer for Supplier {
                 language: match result.language {
                     Language::Pt => "pt",
                     Language::En => "en",
+                    // Unreachable: the dispatcher refuses it first (422).
+                    // Note::submit would refuse it too, as a transcript (503).
+                    Language::Other => "other",
                 }
                 .into(),
             }),
