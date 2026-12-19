@@ -1018,6 +1018,7 @@ async fn exchange_and_cleanup_over_existing_relay_events() {
                 whole(start + WINDOW_TIMEOUT),
                 Limits::SINGLE,
                 &|| true,
+                None,
             );
             let result = tokio::select! {
                 biased;
@@ -1037,7 +1038,12 @@ async fn exchange_and_cleanup_over_existing_relay_events() {
                 LOST.contains(&case),
                 "{case:?}"
             );
-            (result.map_err(AttemptError::failure), start.elapsed())
+            (
+                result
+                    .map_err(AttemptError::failure)
+                    .and_then(crate::audio::Answer::transcript),
+                start.elapsed(),
+            )
         };
         let mut peer = Peer {
             relay: &relay,
@@ -1387,16 +1393,16 @@ async fn audio_pool_capacity_and_departure_are_scoped_to_active_sessions() {
         total: 2,
     };
     let active = || true;
-    let mut first = Box::pin(primary.attempt(&window, end, limits, &active));
+    let mut first = Box::pin(primary.attempt(&window, end, limits, &active, None));
     assert!(futures_util::poll!(&mut first).is_pending());
     assert!(matches!(
-        primary.attempt(&window, end, limits, &active).await,
+        primary.attempt(&window, end, limits, &active, None).await,
         Err(AttemptError::TryNext)
     ));
-    let mut second = Box::pin(backup.attempt(&window, end, limits, &active));
+    let mut second = Box::pin(backup.attempt(&window, end, limits, &active, None));
     assert!(futures_util::poll!(&mut second).is_pending());
     assert!(matches!(
-        third.attempt(&window, end, limits, &active).await,
+        third.attempt(&window, end, limits, &active, None).await,
         Err(AttemptError::TryNext)
     ));
     assert_eq!(relay.audio.lock().len(), 2);
@@ -1433,6 +1439,15 @@ fn synthetic_pin(
     relay: &RelayHandle,
     routed: [u8; 32],
 ) -> (AudioGrants, crate::db::DbPool) {
+    synthetic_pin_with_limit(registry, relay, routed, None).unwrap()
+}
+
+fn synthetic_pin_with_limit(
+    registry: &Arc<Registry>,
+    relay: &RelayHandle,
+    routed: [u8; 32],
+    empty_reasks: Option<u8>,
+) -> anyhow::Result<(AudioGrants, crate::db::DbPool)> {
     use crate::pins;
     use serde_json::json;
     let scheduler = Arc::new(Scheduler::new(SchedulerConfig::default()));
@@ -1455,9 +1470,12 @@ fn synthetic_pin(
             pins::update_member(&db, &pin, id, None, Some(false)).unwrap();
         }
     }
-    let pilot = json!({"supplier_id":PRIMARY,"supplier_public_hex":exchange_key(31),
+    let mut pilot = json!({"supplier_id":PRIMARY,"supplier_public_hex":exchange_key(31),
         "gateway_secret_hex":hex::encode([11;32]),"grant_sha256":hex::encode(PILOT),
         "expires_unix":(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs()+300)});
+    if let Some(limit) = empty_reasks {
+        pilot["empty_reasks"] = json!(limit);
+    }
     let private = json!({"pin_id":pin,"requesters":[
         {"device_id":client,"grant_sha256":hex::encode(routed),"fallback_suppliers":[
             {"supplier_id":BACKUP,"supplier_public_hex":exchange_key(22)}]},
@@ -1469,9 +1487,8 @@ fn synthetic_pin(
         &scheduler,
         relay,
         Some(&db),
-    )
-    .unwrap();
-    (grants, db)
+    )?;
+    Ok((grants, db))
 }
 
 fn advertise(registry: &Registry, id: &str) {
@@ -1510,6 +1527,29 @@ fn result_json(request_id: &str, text: &str, language: &str) -> Vec<u8> {
 }
 
 impl<'a> Peer<'a> {
+    fn new(
+        registry: &'a Arc<Registry>,
+        relay: &'a RelayHandle,
+        out: mpsc::UnboundedReceiver<Message>,
+    ) -> Self {
+        Self {
+            registry,
+            relay,
+            out,
+            target: PRIMARY,
+            id: String::new(),
+        }
+    }
+
+    async fn answer(&mut self, target: &'a str, seed: u8, text: &str, language: &str) {
+        let (mut noise, request) = self.accept(target, seed).await;
+        assert_eq!(self.relay.audio.lock().len(), 1);
+        assert_eq!(self.registry.in_flight(target), 1);
+        self.reply(&mut noise, &result_json(&request, text, language))
+            .await;
+        self.outgoing("relayClose").await;
+    }
+
     /// The next job for `target`, served up to its audio request: the relay
     /// open, the handshake as the supplier with key seed `seed`, its hello.
     /// Returns the supplier's transport and the request id.
@@ -1575,6 +1615,8 @@ impl<'a> Peer<'a> {
     }
 }
 
+const REASK: &str = "audio empty window: asking again";
+const RECOVERED: &str = "audio empty window: recovered text";
 const RESENDING: &str = "audio request lost in flight: resending";
 const NOT_RESENT: &str = "audio request lost in flight: not resent";
 /// The wait for a reply while a resend remains.
@@ -1825,15 +1867,21 @@ async fn terminal_replies_are_never_resent() {
         target: PRIMARY,
         id: String::new(),
     };
-    // Every audioError but busy, no speech, and a transcript: final for the
-    // window, with a backup ready and the resend unused.
+    // With a backup ready and the resend unused, only an empty result is asked again.
     let replies = ErrorCode::ALL
         .into_iter()
         .filter(|code| *code != ErrorCode::Busy)
-        .map(|code| (Some(code), ""))
-        .chain([(None, ""), (None, " \n "), (None, "Olá.")]);
-    for (code, text) in replies {
+        .flat_map(|code| [(Some(code), "", false), (Some(code), "", true)])
+        .chain([
+            (None, "", false),
+            (None, " \n ", false),
+            (None, "Olá.", false),
+        ]);
+    for (code, text, after_empty) in replies {
         let supplier = async {
+            if after_empty {
+                wire.answer(PRIMARY, 31, "", "pt").await;
+            }
             let (mut noise, request) = wire.accept(PRIMARY, 31).await;
             let reply = match code {
                 Some(code) => Frame::AudioError {
@@ -1847,6 +1895,11 @@ async fn terminal_replies_are_never_resent() {
             wire.reply(&mut noise, &reply).await;
             // No audioCancel, and no relayOpen to the backup after the close.
             wire.outgoing("relayClose").await;
+            if code.is_none() && text.trim().is_empty() {
+                for _ in 0..2 {
+                    wire.answer(PRIMARY, 31, text, "pt").await;
+                }
+            }
         };
         let (result, ()) = tokio::join!(
             route(&grants, ROUTED).transcribe(segment(&lifetime)),
@@ -1860,6 +1913,15 @@ async fn terminal_replies_are_never_resent() {
         }
         assert!(wire.out.try_recv().is_err(), "{code:?} {text:?}");
         let lines = warnings.take();
+        let reasks = lines.iter().filter(|line| line.as_str() == REASK).count();
+        assert_eq!(
+            reasks,
+            if code.is_none() && text.trim().is_empty() {
+                2
+            } else {
+                usize::from(after_empty)
+            }
+        );
         assert!(
             !lines.iter().any(|l| l.starts_with("audio request lost")),
             "{code:?}: {lines:?}"
@@ -2053,6 +2115,15 @@ async fn a_supplier_that_leaves_or_withdraws_mid_job_loses_the_request() {
 /// language. One window is lost and resent, one meets `busy`.
 #[tokio::test]
 async fn pr434_note_cases_pass_through_the_pool() {
+    check_pool_note(Some(0)).await;
+}
+
+#[tokio::test]
+async fn the_default_http_route_skips_empty_windows_when_reask_setup_fails() {
+    check_pool_note(None).await;
+}
+
+async fn check_pool_note(empty_reasks: Option<u8>) {
     use crate::handlers::audio_http::{admit, inference};
     use axum::{
         body::{to_bytes, Body},
@@ -2076,7 +2147,13 @@ async fn pr434_note_cases_pass_through_the_pool() {
     let _log = tracing::subscriber::set_default(warnings.clone());
     let registry = Registry::new(ReliabilityConfig::default());
     let (relay, out) = relay_with_outbox(&Default::default());
-    let (grants, _db) = synthetic_pin(&registry, &relay, Sha256::digest(TOKEN).into());
+    let (grants, _db) = synthetic_pin_with_limit(
+        &registry,
+        &relay,
+        Sha256::digest(TOKEN).into(),
+        empty_reasks,
+    )
+    .unwrap();
     advertise(&registry, PRIMARY);
     advertise(&registry, BACKUP);
     // The pinned synthetic eight-window note of the HTTP tests.
@@ -2159,6 +2236,12 @@ async fn pr434_note_cases_pass_through_the_pool() {
             wire.reply(&mut noise, &result_json(&request, text, language))
                 .await;
             wire.outgoing("relayClose").await;
+            if empty_reasks.is_none() && text.trim().is_empty() {
+                wire.offer(PRIMARY, 31).await;
+                wire.inbound(IncomingRelayMessage::RelayClose(wire.address()))
+                    .await;
+                wire.outgoing("relayClose").await;
+            }
         }
     };
     // These synthetic suppliers stay online while the real decoder processes the note.
@@ -2180,10 +2263,16 @@ async fn pr434_note_cases_pass_through_the_pool() {
         serde_json::json!({"status": "ok", "text": "segment-1 segment-2 segment-4 segment-5",
             "language": "en", "cost": 0})
     );
-    assert_eq!(
-        warnings.take(),
-        [RESENDING, "audio job refused by supplier node= code="]
-    );
+    let refused = "audio job refused by supplier node= code=";
+    let unsent = "audio empty window: re-ask session failed before send";
+    if empty_reasks.is_none() {
+        assert_eq!(
+            warnings.take(),
+            [unsent, unsent, RESENDING, refused, unsent, unsent]
+        );
+    } else {
+        assert_eq!(warnings.take(), [RESENDING, refused]);
+    }
     assert!(wire.out.try_recv().is_err());
 }
 
@@ -2458,6 +2547,7 @@ mod cross_family_ordering {
                 relay: relay.clone(),
                 identity: StaticSecret::from([11; 32]),
                 limits: Limits::SINGLE,
+                empty_reasks: 2,
             }),
             suppliers: [(PRIMARY, 31), (BACKUP, 22)]
                 .into_iter()
@@ -2607,12 +2697,13 @@ mod cross_family_ordering {
         }
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn legacy_configs_keep_one_slot_and_retry_the_primary() {
-        let registry = Registry::new(ReliabilityConfig::default());
+    fn primary_only_grants(
+        registry: &Arc<Registry>,
+        relay: &RelayHandle,
+        empty_reasks: Option<u8>,
+    ) -> [(AudioGrants, [u8; 32]); 2] {
         let scheduler = Arc::new(Scheduler::new(SchedulerConfig::default()));
-        let (relay, out) = relay_with_outbox(&Default::default());
-        let (_, db) = synthetic_pin(&registry, &relay, ROUTED);
+        let (_, db) = synthetic_pin(registry, relay, ROUTED);
         let pin_id: String = db
             .lock()
             .query_row("SELECT pin_id FROM pins", [], |row| row.get(0))
@@ -2622,17 +2713,31 @@ mod cross_family_ordering {
             .unwrap()
             .as_secs()
             + 300;
-        let pilot = serde_json::to_vec(&serde_json::json!({
+        let mut pilot = serde_json::json!({
             "supplier_id": PRIMARY, "supplier_public_hex": exchange_key(31),
             "gateway_secret_hex": hex::encode([11;32]), "grant_sha256": hex::encode(PILOT),
             "expires_unix": expiry
-        }))
-        .unwrap();
+        });
+        if let Some(limit) = empty_reasks {
+            pilot["empty_reasks"] = limit.into();
+        }
+        let pilot = serde_json::to_vec(&pilot).unwrap();
         let pin = serde_json::to_vec(&serde_json::json!({
             "pin_id": pin_id,
             "requesters":[{"device_id": "33".repeat(32), "grant_sha256": hex::encode(ROUTED)}]
         }))
         .unwrap();
+        [(None, PILOT), (Some(pin.as_slice()), ROUTED)].map(|(network, credential)| {
+            let grants =
+                configured_grants(&pilot, network, registry, &scheduler, relay, Some(&db)).unwrap();
+            (grants, credential)
+        })
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn legacy_configs_keep_one_slot_and_retry_the_primary() {
+        let registry = Registry::new(ReliabilityConfig::default());
+        let (relay, out) = relay_with_outbox(&Default::default());
         advertise(&registry, PRIMARY);
         let (_live, lifetime) = watch::channel(());
         let mut wire = Peer {
@@ -2642,10 +2747,7 @@ mod cross_family_ordering {
             target: PRIMARY,
             id: String::new(),
         };
-        for (network, credential) in [(None, PILOT), (Some(pin.as_slice()), ROUTED)] {
-            let grants =
-                configured_grants(&pilot, network, &registry, &scheduler, &relay, Some(&db))
-                    .unwrap();
+        for (grants, credential) in primary_only_grants(&registry, &relay, None) {
             assert!(grants.0.iter().all(|g| g.pilot_slot.is_none()
                 && g.slot.available_permits() == 1
                 && Arc::ptr_eq(&grants.0[0].slot, &g.slot)));
@@ -2666,6 +2768,43 @@ mod cross_family_ordering {
             );
             assert!(speech(&result, "once", "en"));
             assert!(relay.audio.lock().is_empty() && relay.ready_waiters.lock().is_empty());
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn disabled_reasks_preserve_single_supplier_timeouts_and_empty_results() {
+        let warnings = Warnings::default();
+        let _log = tracing::subscriber::set_default(warnings.clone());
+        let registry = Registry::new(ReliabilityConfig::default());
+        let (relay, out) = relay_with_outbox(&Default::default());
+        advertise(&registry, PRIMARY);
+        let (_live, lifetime) = watch::channel(());
+        let mut wire = Peer::new(&registry, &relay, out);
+        for (grants, credential) in primary_only_grants(&registry, &relay, Some(0)) {
+            assert!(grants.0.iter().all(|g| g.pilot_slot.is_none()
+                && g.slot.available_permits() == 1
+                && Arc::ptr_eq(&grants.0[0].slot, &g.slot)));
+            for stall in [false, true] {
+                let supplier = async {
+                    if stall {
+                        let (mut transport, id) = wire.accept(PRIMARY, 31).await;
+                        let sent = tokio::time::Instant::now();
+                        wire.cancelled(&mut transport, &id).await;
+                        assert_eq!(sent.elapsed(), IN_FLIGHT);
+                    }
+                    wire.answer(PRIMARY, 31, "  ", "pt").await;
+                };
+                let (result, ()) = tokio::join!(
+                    route(&grants, credential).transcribe(segment(&lifetime)),
+                    supplier
+                );
+                assert!(matches!(result, Ok(Segment::NoSpeech)));
+                assert_eq!(
+                    warnings.take(),
+                    if stall { vec![RESENDING] } else { vec![] }
+                );
+                assert!(wire.out.try_recv().is_err() && relay.audio.lock().is_empty());
+            }
         }
     }
 
@@ -2752,4 +2891,544 @@ mod cross_family_ordering {
     async fn reply_first_available_after_attempt_deadline_is_late() {
         check(Scenario::LateFirstReply).await;
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn reasks_preserve_note_order_and_the_first_accepted_language() {
+    use crate::handlers::audio_http::submit_windows;
+    let warnings = Warnings::default();
+    let _log = tracing::subscriber::set_default(warnings.clone());
+    let registry = Registry::new(ReliabilityConfig::default());
+    let (relay, out) = relay_with_outbox(&Default::default());
+    let (grants, _db) = synthetic_pin(&registry, &relay, ROUTED);
+    advertise(&registry, PRIMARY);
+    let grant = grants.0.iter().find(|g| g.verifier == ROUTED).unwrap();
+    let (_live, lifetime) = watch::channel(());
+    let mut wire = Peer::new(&registry, &relay, out);
+    let supplier = async {
+        for (text, language) in [
+            ("", "pt"),
+            ("first", "en"),
+            (" ", ""),
+            ("middle", "pt"),
+            ("", "pt"),
+            ("", "pt"),
+            ("last", "pt"),
+        ] {
+            wire.answer(PRIMARY, 31, text, language).await;
+        }
+    };
+    let (note, ()) = tokio::join!(submit_windows(grant, &lifetime, &[true; 3]), supplier);
+    assert_eq!(
+        note.unwrap(),
+        ("first middle last".into(), Some("en".into()))
+    );
+    assert_eq!(
+        warnings.take(),
+        [REASK, RECOVERED, REASK, RECOVERED, REASK, REASK, RECOVERED]
+    );
+    assert!(wire.out.try_recv().is_err());
+}
+
+#[tokio::test(start_paused = true)]
+async fn three_empty_answers_skip_one_window_and_silence_is_never_sent() {
+    use crate::handlers::audio_http::submit_windows;
+    let warnings = Warnings::default();
+    let _log = tracing::subscriber::set_default(warnings.clone());
+    let registry = Registry::new(ReliabilityConfig::default());
+    let (relay, out) = relay_with_outbox(&Default::default());
+    let (grants, _db) = synthetic_pin(&registry, &relay, ROUTED);
+    advertise(&registry, PRIMARY);
+    let grant = grants.0.iter().find(|g| g.verifier == PILOT).unwrap();
+    let (_live, lifetime) = watch::channel(());
+    let mut wire = Peer::new(&registry, &relay, out);
+    let silent = submit_windows(grant, &lifetime, &[false]).await;
+    assert_eq!(silent.unwrap(), (String::new(), None));
+    assert!(wire.out.try_recv().is_err());
+    let supplier = async {
+        for text in ["", " ", "", "next"] {
+            wire.answer(PRIMARY, 31, text, "pt").await;
+        }
+    };
+    let (note, ()) = tokio::join!(
+        submit_windows(grant, &lifetime, &[true, false, true]),
+        supplier
+    );
+    assert_eq!(note.unwrap(), ("next".into(), Some("pt".into())));
+    assert_eq!(warnings.take(), [REASK, REASK]);
+    assert!(wire.out.try_recv().is_err());
+}
+
+#[tokio::test(start_paused = true)]
+async fn empty_reask_limit_is_checked_at_load_and_applies_to_the_pilot() {
+    let registry = Registry::new(ReliabilityConfig::default());
+    let (relay, out) = relay_with_outbox(&Default::default());
+    assert!(synthetic_pin_with_limit(&registry, &relay, ROUTED, Some(3)).is_err());
+    advertise(&registry, PRIMARY);
+    let (_live, lifetime) = watch::channel(());
+    let mut wire = Peer::new(&registry, &relay, out);
+    for limit in 0..=2 {
+        let (grants, _db) =
+            synthetic_pin_with_limit(&registry, &relay, ROUTED, Some(limit)).unwrap();
+        let supplier = async {
+            for _ in 0..=limit {
+                wire.answer(PRIMARY, 31, "", "pt").await;
+            }
+        };
+        let (result, ()) = tokio::join!(
+            route(&grants, PILOT).transcribe(segment(&lifetime)),
+            supplier
+        );
+        assert!(matches!(result, Ok(Segment::NoSpeech)));
+        assert!(wire.out.try_recv().is_err());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_reask_shares_the_windows_one_in_flight_resend() {
+    let warnings = Warnings::default();
+    let _log = tracing::subscriber::set_default(warnings.clone());
+    let registry = Registry::new(ReliabilityConfig::default());
+    let (relay, out) = relay_with_outbox(&Default::default());
+    let (grants, _db) = synthetic_pin(&registry, &relay, ROUTED);
+    advertise(&registry, PRIMARY);
+    advertise(&registry, BACKUP);
+    let (_live, lifetime) = watch::channel(());
+    let mut wire = Peer::new(&registry, &relay, out);
+    for second_loss in [false, true] {
+        let supplier = async {
+            wire.answer(PRIMARY, 31, "", "pt").await;
+            let (mut noise, request) = wire.accept(PRIMARY, 31).await;
+            wire.inbound(IncomingRelayMessage::RelayClose(wire.address()))
+                .await;
+            wire.cancelled(&mut noise, &request).await;
+            if second_loss {
+                wire.answer(BACKUP, 22, "", "pt").await;
+                let (mut noise, request) = wire.accept(BACKUP, 22).await;
+                wire.inbound(IncomingRelayMessage::RelayClose(wire.address()))
+                    .await;
+                wire.cancelled(&mut noise, &request).await;
+            } else {
+                wire.answer(BACKUP, 22, "once", "en").await;
+            }
+        };
+        let (result, ()) = tokio::join!(
+            route(&grants, ROUTED).transcribe(segment(&lifetime)),
+            supplier
+        );
+        if second_loss {
+            assert!(matches!(result, Err(HttpFailure::Unavailable)));
+            assert_eq!(warnings.take(), [REASK, RESENDING, REASK, NOT_RESENT]);
+        } else {
+            assert!(speech(&result, "once", "en"));
+            assert_eq!(warnings.take(), [REASK, RESENDING, RECOVERED]);
+        }
+        assert!(wire.out.try_recv().is_err() && relay.audio.lock().is_empty());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancellation_or_pair_revocation_between_asks_stops_before_open() {
+    let warnings = Warnings::default();
+    let _log = tracing::subscriber::set_default(warnings.clone());
+    for revoke_pair in [false, true] {
+        let registry = Registry::new(ReliabilityConfig::default());
+        let (relay, out) = relay_with_outbox(&Default::default());
+        let (grants, db) = synthetic_pin(&registry, &relay, ROUTED);
+        advertise(&registry, PRIMARY);
+        advertise(&registry, BACKUP);
+        let (live, lifetime) = watch::channel(());
+        let mut wire = Peer::new(&registry, &relay, out);
+        let supplier = async {
+            wire.answer(PRIMARY, 31, "", "pt").await;
+            if revoke_pair {
+                db.lock()
+                    .execute(
+                        "UPDATE pin_members SET status = 'disabled' WHERE device_id = ?1",
+                        [PRIMARY],
+                    )
+                    .unwrap();
+            } else {
+                live.send(()).unwrap();
+            }
+        };
+        let (result, ()) =
+            tokio::join!(biased; route(&grants, ROUTED).transcribe(segment(&lifetime)), supplier);
+        assert!(matches!(result, Err(HttpFailure::Denied)));
+        assert!(wire.out.try_recv().is_err() && relay.audio.lock().is_empty());
+        assert!(warnings.take().is_empty());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_unavailable_answering_supplier_passes_the_reask_to_the_next() {
+    let warnings = Warnings::default();
+    let _log = tracing::subscriber::set_default(warnings.clone());
+    let registry = Registry::new(ReliabilityConfig::default());
+    let (relay, out) = relay_with_outbox(&Default::default());
+    let (grants, _db) = synthetic_pin(&registry, &relay, ROUTED);
+    advertise(&registry, PRIMARY);
+    advertise(&registry, BACKUP);
+    let (_live, lifetime) = watch::channel(());
+    let mut wire = Peer::new(&registry, &relay, out);
+    let supplier = async {
+        wire.answer(PRIMARY, 31, "", "pt").await;
+        registry.audio_heartbeat(PRIMARY, false);
+        wire.answer(BACKUP, 22, "next supplier", "en").await;
+    };
+    let (result, ()) =
+        tokio::join!(biased; route(&grants, ROUTED).transcribe(segment(&lifetime)), supplier);
+    assert!(speech(&result, "next supplier", "en"));
+    assert_eq!(warnings.take(), [REASK, RECOVERED]);
+    assert!(wire.out.try_recv().is_err());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_nearly_spent_window_cannot_start_or_send_a_reask() {
+    use std::time::Duration;
+    let warnings = Warnings::default();
+    let _log = tracing::subscriber::set_default(warnings.clone());
+    let registry = Registry::new(ReliabilityConfig::default());
+    let (relay, out) = relay_with_outbox(&Default::default());
+    let (grants, _db) = synthetic_pin(&registry, &relay, ROUTED);
+    advertise(&registry, PRIMARY);
+    let (_live, lifetime) = watch::channel(());
+    let mut wire = Peer::new(&registry, &relay, out);
+    for delay in [59, 57] {
+        let start = tokio::time::Instant::now();
+        let supplier = async {
+            // A pilot has no later candidate and can spend this time in setup.
+            tokio::time::advance(Duration::from_secs(delay)).await;
+            wire.answer(PRIMARY, 31, "", "pt").await;
+            if delay == 57 {
+                // Enough time to open, but setup consumes the last usable second.
+                wire.id.clear();
+                let open = wire.outgoing("relayOpen").await;
+                wire.id = open["sessionID"].as_str().unwrap().into();
+                wire.outgoing("relayClose").await;
+            }
+        };
+        let (result, ()) =
+            tokio::join!(biased; route(&grants, PILOT).transcribe(segment(&lifetime)), supplier);
+        assert!(matches!(result, Ok(Segment::NoSpeech)));
+        assert!(start.elapsed() < WINDOW_TIMEOUT);
+        assert!(warnings.take().is_empty() && wire.out.try_recv().is_err());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn busy_on_a_reask_advances_without_spending_the_resend_or_logging_two_asks() {
+    let warnings = Warnings::default();
+    let _log = tracing::subscriber::set_default(warnings.clone());
+    let registry = Registry::new(ReliabilityConfig::default());
+    let (relay, out) = relay_with_outbox(&Default::default());
+    let (grants, _db) = synthetic_pin(&registry, &relay, ROUTED);
+    advertise(&registry, PRIMARY);
+    advertise(&registry, BACKUP);
+    let (_live, lifetime) = watch::channel(());
+    let mut wire = Peer::new(&registry, &relay, out);
+    let supplier = async {
+        wire.answer(PRIMARY, 31, "", "pt").await;
+        let (mut noise, request_id) = wire.accept(PRIMARY, 31).await;
+        let busy = Frame::AudioError {
+            request_id,
+            code: ErrorCode::Busy,
+        };
+        wire.reply(&mut noise, &busy.encode().unwrap()).await;
+        wire.outgoing("relayClose").await;
+        let (mut noise, request) = wire.accept(BACKUP, 22).await;
+        wire.inbound(IncomingRelayMessage::RelayClose(wire.address()))
+            .await;
+        wire.cancelled(&mut noise, &request).await;
+        wire.answer(BACKUP, 22, "once", "en").await;
+    };
+    let (result, ()) = tokio::join!(
+        route(&grants, ROUTED).transcribe(segment(&lifetime)),
+        supplier
+    );
+    assert!(speech(&result, "once", "en"));
+    assert_eq!(
+        warnings.take(),
+        [
+            REASK,
+            "audio job refused by supplier node= code=",
+            RESENDING,
+            RECOVERED
+        ]
+    );
+    assert!(wire.out.try_recv().is_err() && relay.audio.lock().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stalled_reask_spends_twenty_seconds_and_later_asks_get_the_remainder() {
+    use std::time::Duration;
+    let warnings = Warnings::default();
+    let _log = tracing::subscriber::set_default(warnings.clone());
+    let registry = Registry::new(ReliabilityConfig::default());
+    let (relay, out) = relay_with_outbox(&Default::default());
+    let (grants, _db) = synthetic_pin(&registry, &relay, ROUTED);
+    advertise(&registry, PRIMARY);
+    advertise(&registry, BACKUP);
+    let (_live, lifetime) = watch::channel(());
+    let mut wire = Peer::new(&registry, &relay, out);
+    for reply in [true, false] {
+        let start = tokio::time::Instant::now();
+        let supplier = async {
+            wire.answer(PRIMARY, 31, "", "pt").await;
+            let (mut transport, id) = wire.accept(PRIMARY, 31).await;
+            wire.cancelled(&mut transport, &id).await;
+            assert_eq!(start.elapsed(), IN_FLIGHT);
+            wire.answer(BACKUP, 22, "", "pt").await;
+            let (mut transport, id) = wire.accept(BACKUP, 22).await;
+            if reply {
+                // The resend was used. A later ask can take more than 20 seconds.
+                tokio::time::sleep_until(start + WINDOW_TIMEOUT - Duration::from_secs(1)).await;
+                wire.reply(&mut transport, &result_json(&id, "once", "en"))
+                    .await;
+                wire.finish().await;
+            } else {
+                wire.cancelled(&mut transport, &id).await;
+                assert_eq!(start.elapsed(), WINDOW_TIMEOUT);
+            }
+        };
+        let (result, ()) = tokio::join!(
+            route(&grants, ROUTED).transcribe(segment(&lifetime)),
+            supplier
+        );
+        if reply {
+            assert!(speech(&result, "once", "en"));
+            assert_eq!(warnings.take(), [REASK, RESENDING, REASK, RECOVERED]);
+        } else {
+            assert!(matches!(result, Err(HttpFailure::Unavailable)));
+            assert_eq!(warnings.take(), [REASK, RESENDING, REASK]);
+        }
+        assert!(wire.out.try_recv().is_err());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_timeout_before_an_empty_answer_leaves_no_resend_for_the_reask() {
+    let warnings = Warnings::default();
+    let _log = tracing::subscriber::set_default(warnings.clone());
+    let registry = Registry::new(ReliabilityConfig::default());
+    let (relay, out) = relay_with_outbox(&Default::default());
+    let (grants, _db) = synthetic_pin(&registry, &relay, ROUTED);
+    advertise(&registry, PRIMARY);
+    advertise(&registry, BACKUP);
+    let (_live, lifetime) = watch::channel(());
+    let mut wire = Peer::new(&registry, &relay, out);
+    let supplier = async {
+        let start = tokio::time::Instant::now();
+        let (mut first, id) = wire.accept(PRIMARY, 31).await;
+        wire.cancelled(&mut first, &id).await;
+        assert_eq!(start.elapsed(), IN_FLIGHT);
+        wire.answer(BACKUP, 22, "", "en").await;
+        let (mut last, id) = wire.accept(BACKUP, 22).await;
+        wire.inbound(IncomingRelayMessage::RelayClose(wire.address()))
+            .await;
+        wire.cancelled(&mut last, &id).await;
+    };
+    let (result, ()) = tokio::join!(
+        route(&grants, ROUTED).transcribe(segment(&lifetime)),
+        supplier
+    );
+    assert!(matches!(result, Err(HttpFailure::Unavailable)));
+    assert_eq!(warnings.take(), [RESENDING, REASK, NOT_RESENT]);
+    assert!(wire.out.try_recv().is_err() && relay.audio.lock().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_queued_empty_answer_survives_later_transport_events() {
+    let warnings = Warnings::default();
+    let _log = tracing::subscriber::set_default(warnings.clone());
+    let registry = Registry::new(ReliabilityConfig::default());
+    let (relay, out) = relay_with_outbox(&Default::default());
+    let (grants, _db) = synthetic_pin(&registry, &relay, ROUTED);
+    advertise(&registry, PRIMARY);
+    advertise(&registry, BACKUP);
+    let (_live, lifetime) = watch::channel(());
+    let mut wire = Peer::new(&registry, &relay, out);
+    let mut job = route(&grants, ROUTED).transcribe(segment(&lifetime));
+    let (mut transport, id) = tokio::select! {
+        _ = &mut job => panic!("expected a request"),
+        accepted = wire.accept(PRIMARY, 31) => accepted,
+    };
+    // No dispatcher poll between the blank answer, unreadable tail, and close.
+    wire.reply(&mut transport, &result_json(&id, " \t", "en"))
+        .await;
+    wire.data(&[0], wire.address()).await;
+    wire.inbound(IncomingRelayMessage::RelayClose(wire.address()))
+        .await;
+    let supplier = async {
+        wire.outgoing("relayClose").await;
+        wire.answer(PRIMARY, 31, "recovered", "en").await;
+    };
+    let (result, ()) = tokio::join!(job, supplier);
+    assert!(speech(&result, "recovered", "en"));
+    assert_eq!(warnings.take(), [REASK, RECOVERED]);
+    assert!(wire.out.try_recv().is_err());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_fresh_advert_cannot_take_its_predecessors_reask() {
+    let warnings = Warnings::default();
+    let _log = tracing::subscriber::set_default(warnings.clone());
+    let registry = Registry::new(ReliabilityConfig::default());
+    let (relay, out) = relay_with_outbox(&Default::default());
+    let (grants, _db) = synthetic_pin(&registry, &relay, ROUTED);
+    advertise(&registry, PRIMARY);
+    advertise(&registry, BACKUP);
+    let (_live, lifetime) = watch::channel(());
+    let mut wire = Peer::new(&registry, &relay, out);
+    for credential in [PILOT, ROUTED] {
+        let supplier = async {
+            wire.answer(PRIMARY, 31, "", "pt").await;
+            registry.audio_heartbeat(PRIMARY, false);
+            registry.audio_heartbeat(PRIMARY, true);
+            if credential == ROUTED {
+                wire.answer(BACKUP, 22, "backup", "en").await;
+            }
+        };
+        let (result, ()) = tokio::join!(biased; route(&grants, credential).transcribe(segment(&lifetime)), supplier);
+        if credential == ROUTED {
+            assert!(speech(&result, "backup", "en"));
+            assert_eq!(warnings.take(), [REASK, RECOVERED]);
+        } else {
+            assert!(matches!(result, Ok(Segment::NoSpeech)));
+            assert!(warnings.take().is_empty());
+        }
+        assert!(wire.out.try_recv().is_err() && relay.audio.lock().is_empty());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_late_poll_during_reask_setup_keeps_the_previous_empty_answer() {
+    use std::time::Duration;
+    let warnings = Warnings::default();
+    let _log = tracing::subscriber::set_default(warnings.clone());
+    let registry = Registry::new(ReliabilityConfig::default());
+    let (relay, out) = relay_with_outbox(&Default::default());
+    let (grants, _db) = synthetic_pin(&registry, &relay, ROUTED);
+    advertise(&registry, PRIMARY);
+    let (_live, lifetime) = watch::channel(());
+    let mut wire = Peer::new(&registry, &relay, out);
+    for delay in [58, 61] {
+        let mut job = route(&grants, PILOT).transcribe(segment(&lifetime));
+        let setup = async {
+            wire.answer(PRIMARY, 31, "", "en").await;
+            wire.offer(PRIMARY, 31).await;
+        };
+        tokio::select! {
+            _ = &mut job => panic!("expected re-ask setup"),
+            () = setup => (),
+        }
+        // The hello is queued, but the guarded send can no longer meet the floor.
+        tokio::time::advance(Duration::from_secs(delay)).await;
+        assert!(matches!(job.await, Ok(Segment::NoSpeech)));
+        wire.finish().await;
+        assert!(warnings.take().is_empty());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn revoking_the_answering_pair_during_backup_setup_denies_the_reask() {
+    let warnings = Warnings::default();
+    let _log = tracing::subscriber::set_default(warnings.clone());
+    let registry = Registry::new(ReliabilityConfig::default());
+    let (relay, out) = relay_with_outbox(&Default::default());
+    let (grants, db) = synthetic_pin(&registry, &relay, ROUTED);
+    advertise(&registry, PRIMARY);
+    advertise(&registry, BACKUP);
+    let (_live, lifetime) = watch::channel(());
+    let mut wire = Peer::new(&registry, &relay, out);
+    let mut job = route(&grants, ROUTED).transcribe(segment(&lifetime));
+    let setup = async {
+        wire.answer(PRIMARY, 31, "", "en").await;
+        registry.audio_heartbeat(PRIMARY, false);
+        wire.offer(BACKUP, 22).await;
+    };
+    tokio::select! {
+        biased;
+        _ = &mut job => panic!("expected backup setup"),
+        () = setup => (),
+    }
+    db.lock()
+        .execute(
+            "UPDATE pin_members SET status = 'disabled' WHERE device_id = ?1",
+            [PRIMARY],
+        )
+        .unwrap();
+    assert!(matches!(job.await, Err(HttpFailure::Denied)));
+    wire.finish().await;
+    assert!(warnings.take().is_empty());
+}
+
+// Review counterexample for reask-2.patch (append to gateway/src/audio_dispatch_tests.rs).
+//
+// The live shape: pilot only, one supplier, no PIN, default setting. The first
+// ask comes back empty; the re-ask's session ends in setup, before any PCM is
+// sent. On main this window is no speech (the first empty answer is final).
+// The ticket's rule: an unsent re-ask leaves the earlier empty answer standing.
+#[tokio::test(start_paused = true)]
+async fn an_unsent_reask_that_fails_in_setup_keeps_the_empty_answer() {
+    let warnings = Warnings::default();
+    let _log = tracing::subscriber::set_default(warnings.clone());
+    let registry = Registry::new(ReliabilityConfig::default());
+    let scheduler = Arc::new(Scheduler::new(SchedulerConfig::default()));
+    let (relay, out) = relay_with_outbox(&Default::default());
+    let expiry = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        + 300;
+    let pilot = serde_json::to_vec(&serde_json::json!({
+        "supplier_id": PRIMARY, "supplier_public_hex": exchange_key(31),
+        "gateway_secret_hex": hex::encode([11;32]), "grant_sha256": hex::encode(PILOT),
+        "expires_unix": expiry
+    }))
+    .unwrap();
+    let grants = configured_grants(&pilot, None, &registry, &scheduler, &relay, None).unwrap();
+    advertise(&registry, PRIMARY);
+    let (_live, lifetime) = watch::channel(());
+    let mut wire = Peer::new(&registry, &relay, out);
+    let mut outcomes = Vec::new();
+    for malformed_handshake in [false, true] {
+        let supplier = async {
+            wire.answer(PRIMARY, 31, "", "pt").await;
+            // The re-ask's session: opened and ready, msg1 sent, no PCM yet.
+            wire.id.clear();
+            let open = wire.outgoing("relayOpen").await;
+            wire.id = open["sessionID"].as_str().unwrap().into();
+            wire.inbound(IncomingRelayMessage::RelayReady(wire.address()))
+                .await;
+            let _msg1 = wire.packet().await;
+            if malformed_handshake {
+                wire.data(&[2, 0], wire.address()).await;
+            } else {
+                // What a supplier that drops or rejects the session sends.
+                wire.inbound(IncomingRelayMessage::RelayClose(wire.address()))
+                    .await;
+            }
+        };
+        let (result, ()) = tokio::join!(
+            route(&grants, PILOT).transcribe(segment(&lifetime)),
+            supplier
+        );
+        let mut sent_pcm = false;
+        while let Ok(message) = wire.out.try_recv() {
+            sent_pcm |= message.to_text().unwrap().contains("relayData");
+        }
+        assert!(
+            !sent_pcm,
+            "the re-ask must not have sent anything after msg1"
+        );
+        assert!(relay.audio.lock().is_empty());
+        outcomes.push(match result {
+            Ok(Segment::NoSpeech) => "no speech".to_string(),
+            Ok(Segment::Speech { .. }) => "speech".to_string(),
+            Err(failure) => format!("{failure:?}"),
+        });
+        warnings.take();
+    }
+    assert_eq!(outcomes, ["no speech", "no speech"]);
 }

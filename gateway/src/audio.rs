@@ -1,6 +1,7 @@
 //! In-process entry point for an admitted, free, audio-only PCM window.
 //! No HTTP registration, credential lookup, model fallback or relay listener.
 use base64::{engine::general_purpose::STANDARD, Engine};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use teale_protocol::audio::{self, Failure, Frame, Language, TASK};
 use teale_protocol::{ClusterMessage, RelayDataPayload};
@@ -35,6 +36,31 @@ struct Unreadable;
 pub struct Transcript {
     pub text: String,
     pub language: Language,
+}
+
+pub(crate) enum Answer {
+    Speech(Transcript),
+    /// The exact advert on which the matching empty result arrived.
+    Empty(watch::Receiver<()>),
+}
+
+impl Answer {
+    pub(crate) fn transcript(self) -> Result<Transcript, Failure> {
+        match self {
+            Self::Speech(text) => Ok(text),
+            Self::Empty(_) => Err(Failure::NoSpeech),
+        }
+    }
+}
+
+/// Only the first PCM send after an empty answer is a new ask. A busy
+/// fallback or transport resend continues that ask.
+pub(crate) struct Reask<'a> {
+    /// Present only when returning to the supplier that answered.
+    pub answering_advert: Option<&'a watch::Receiver<()>>,
+    pub previous_pair_active: &'a (dyn Fn() -> bool + Sync),
+    /// Shared by the cancellation check and the send, then read by the route.
+    pub sent: AtomicBool,
 }
 
 /// Construct only in the trusted admission layer, after authentication and
@@ -81,7 +107,7 @@ pub struct AudioDispatcher<'a> {
 /// sent, or the supplier answered `busy` before starting work. Lost: the
 /// request was sent, then lost before an authenticated terminal reply; only
 /// a resend may follow. Denied: the caller, the grant or the selected pair
-/// is gone. Stop: final for the window.
+/// is gone. Stop ends the attempt. An unsent re-ask keeps the previous empty answer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum AttemptError {
     TryNext,
@@ -359,9 +385,10 @@ impl<'a> AudioDispatcher<'a> {
             setup: deadline,
             in_flight: None,
         };
-        self.attempt(&window, budget, Limits::SINGLE, &|| true)
+        self.attempt(&window, budget, Limits::SINGLE, &|| true, None)
             .await
             .map_err(AttemptError::failure)
+            .and_then(Answer::transcript)
     }
 
     pub(crate) async fn attempt(
@@ -370,13 +397,20 @@ impl<'a> AudioDispatcher<'a> {
         budget: Budget,
         limits: Limits,
         active: &(dyn Fn() -> bool + Sync),
-    ) -> Result<Transcript, AttemptError> {
+        reask: Option<&Reask<'_>>,
+    ) -> Result<Answer, AttemptError> {
+        let pending = || reask.filter(|ask| !ask.sent.load(Ordering::Relaxed));
+        let authorized = || active() && pending().is_none_or(|ask| (ask.previous_pair_active)());
         let check = || {
-            if !matches!(window.lifetime.has_changed(), Ok(false)) || !active() {
+            if !matches!(window.lifetime.has_changed(), Ok(false)) || !authorized() {
                 return Err(AttemptError::Denied);
             }
             if Instant::now() >= budget.segment {
-                return Err(AttemptError::Stop(Failure::Unavailable));
+                return Err(if pending().is_some() {
+                    AttemptError::TryNext
+                } else {
+                    AttemptError::Stop(Failure::Unavailable)
+                });
             }
             Ok(())
         };
@@ -389,6 +423,12 @@ impl<'a> AudioDispatcher<'a> {
             .registry
             .audio_advert(self.peer)
             .ok_or(AttemptError::TryNext)?;
+        if reask
+            .and_then(|ask| ask.answering_advert)
+            .is_some_and(|previous| !previous.same_channel(&advert))
+        {
+            return Err(AttemptError::TryNext);
+        }
         let (tx, packets) = mpsc::channel(2); // msg2 and encrypted hello can arrive together
         let (failure, failed) = watch::channel(None);
         let mut incoming = Incoming {
@@ -426,19 +466,22 @@ impl<'a> AudioDispatcher<'a> {
         let revoked = async {
             loop {
                 tokio::time::sleep(Duration::from_secs(1)).await;
-                if !active() {
+                if !authorized() {
                     return;
                 }
             }
         };
         let exchange = async {
+            if reask.is_some() && Instant::now() >= budget.setup {
+                return Err(AttemptError::TryNext);
+            }
             tokio::select! {
                 biased;
                 error = Incoming::failed(&mut incoming.failure, &mut incoming.advert) => return Err(error),
                 _ = tokio::time::sleep_until(budget.setup) => return Err(AttemptError::TryNext),
                 result = self.handshake(&mut session, &mut incoming.packets, budget.setup) => result?,
             }
-            self.exchange(&mut session, &mut incoming, window, budget, &check)
+            self.exchange(&mut session, &mut incoming, window, budget, &check, reask)
                 .await
         };
         let result = tokio::select! {
@@ -575,7 +618,8 @@ impl<'a> AudioDispatcher<'a> {
         window: &AuthorizedWindow<'_>,
         budget: Budget,
         check: &(dyn Fn() -> Result<(), AttemptError> + Sync),
-    ) -> Result<Transcript, AttemptError> {
+        reask: Option<&Reask<'_>>,
+    ) -> Result<Answer, AttemptError> {
         let id = Uuid::new_v4();
         let request = Frame::request(id, window.pcm).map_err(|_| {
             tracing::warn!("audio rejected: request frame");
@@ -601,6 +645,10 @@ impl<'a> AudioDispatcher<'a> {
             session.send(&bytes).map_err(|_| AttemptError::TryNext)?;
             sent
         };
+        if let Some(ask) = reask {
+            ask.sent.store(true, Ordering::Relaxed);
+            tracing::warn!("audio empty window: asking again");
+        }
         let deadline = budget
             .in_flight
             .map_or(budget.segment, |limit| budget.segment.min(sent + limit));
@@ -612,6 +660,7 @@ impl<'a> AudioDispatcher<'a> {
         // skipped frames never extend the attempt's time, which `attempt`
         // and the in-flight cap below hold over this whole exchange.
         let mut counter = 1;
+        // Take the matching terminal reply, including an empty result, before trailing events.
         let response = self
             .reply(session, incoming, &id, &mut counter, deadline)
             .await?;
@@ -637,7 +686,9 @@ impl<'a> AudioDispatcher<'a> {
             // whatever language it guessed.
             Frame::AudioResult {
                 request_id, text, ..
-            } if request_id == id && text.trim().is_empty() => Err(Failure::NoSpeech.into()),
+            } if request_id == id && text.trim().is_empty() => {
+                Ok(Answer::Empty(incoming.advert.clone()))
+            }
             Frame::AudioResult {
                 request_id,
                 language: Language::Other,
@@ -650,7 +701,7 @@ impl<'a> AudioDispatcher<'a> {
                 request_id,
                 text,
                 language,
-            } if request_id == id => Ok(Transcript { text, language }),
+            } if request_id == id => Ok(Answer::Speech(Transcript { text, language })),
             Frame::AudioError { request_id, code } if request_id == id => {
                 // The code is one fixed word; no audio or transcript is logged.
                 tracing::warn!(

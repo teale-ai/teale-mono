@@ -403,5 +403,7 @@ impl Note {
 }
 
 #[cfg(test)]
+pub(crate) use tests::submit_windows;
+#[cfg(test)]
 #[path = "audio_http_tests.rs"]
 mod tests;

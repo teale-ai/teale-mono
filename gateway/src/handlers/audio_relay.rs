@@ -27,6 +27,12 @@ struct Settings {
     gateway_secret_hex: String,
     grant_sha256: String,
     expires_unix: u64,
+    #[serde(default = "max_empty_reasks")]
+    empty_reasks: u8,
+}
+
+fn max_empty_reasks() -> u8 {
+    2
 }
 
 fn active_pair(pool: &DbPool, network: &str, requester: &str, supplier: &str, key: &str) -> bool {
@@ -116,6 +122,10 @@ pub(crate) fn configured_grants(
 ) -> anyhow::Result<AudioGrants> {
     let settings: Settings =
         serde_json::from_slice(raw).map_err(|_| anyhow::anyhow!("invalid audio configuration"))?;
+    anyhow::ensure!(
+        settings.empty_reasks <= max_empty_reasks(),
+        "invalid empty re-ask limit"
+    );
     let expires = expiry(settings.expires_unix, SystemTime::now());
     let verifier = decode(&settings.grant_sha256)?;
     let primary = SupplierPin {
@@ -135,6 +145,7 @@ pub(crate) fn configured_grants(
         scheduler: scheduler.clone(),
         relay: relay.clone(),
         identity: StaticSecret::from(decode(&settings.gateway_secret_hex)?),
+        empty_reasks: settings.empty_reasks,
         limits: Limits {
             per_supplier: config.as_ref().map_or(1, |c| c.per_supplier_limit),
             total: if pooled { Limits::MAX_ACTIVE } else { 1 },
