@@ -623,7 +623,13 @@ fn tone(hz: f64) -> impl Fn(usize, usize) -> f64 {
 fn screen_cases() -> Vec<(&'static str, Vec<u8>, bool)> {
     let (noise, hum, high) = (hiss(1), tone(200.0), tone(600.0));
     let syllable = |f: usize| 300.0 + 3000.0 * (std::f64::consts::PI * f as f64 / 10.0).sin().abs();
-    let swell = |f: usize| if f / 5 % 2 == 0 { 2000.0 } else { 3200.0 };
+    let swell = |f: usize| {
+        if (f / 5).is_multiple_of(2) {
+            2000.0
+        } else {
+            3200.0
+        }
+    };
     let drift = [2000.0, 2400.0, 3200.0, 2800.0, 2600.0];
     vec![
         // Skipped before and now: silence, steady and slowly drifting noise.
