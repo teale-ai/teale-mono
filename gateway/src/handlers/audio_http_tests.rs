@@ -87,7 +87,7 @@ impl AudioPeer for Peer {
                 language: "pt".into(),
             }),
             5 => Ok(Segment::Speech {
-                text: "x".repeat(16769),
+                text: "\u{ad}".repeat(8_384) + "x", // 16,769 bytes before cleaning
                 language: "pt".into(),
             }),
             6 => Ok(Segment::Speech {
@@ -104,6 +104,10 @@ impl AudioPeer for Peer {
             9 | 10 => Ok(Segment::Speech {
                 text: format!("segment-{index}"),
                 language: ["pt", "en"][(index + self.mode) % 2].into(),
+            }),
+            11 => Ok(Segment::Speech {
+                text: "\u{200b}".into(),
+                language: "th".into(),
             }),
             _ => Ok(Segment::Speech {
                 text: "Olá.".into(),
@@ -552,19 +556,57 @@ async fn peer_errors_discard_partial_results_and_silence_is_typed() {
             fixture(PT_DIR, PT[0])
         };
         let (status, result) = run(request(&grant, data.len(), chunks(data))).await;
-        if mode == 3 {
-            assert_eq!(status, StatusCode::OK);
-            assert!(result == json!({"status":"no_speech","text":"","language":null,"cost":0}));
-        } else {
-            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
-            assert!(result == json!({"error":"unavailable"}));
-        }
+        let expected = match mode {
+            3 => (
+                StatusCode::OK,
+                json!({"status":"no_speech","text":"","language":null,"cost":0}),
+            ),
+            4 => (
+                StatusCode::OK,
+                json!({"status":"ok","text":"xx","language":"pt","cost":0}),
+            ),
+            _ => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                json!({"error":"unavailable"}),
+            ),
+        };
+        assert_eq!((status, result), expected);
         if mode == 2 {
             assert_eq!(peer.calls.load(Ordering::SeqCst), 2);
         }
         assert_eq!(grant.slot.available_permits(), 1);
     }
     assert!(!media::speech(&[0; 640]));
+}
+
+#[tokio::test]
+async fn cleaned_empty_windows_use_no_language_or_note_bytes() {
+    let (empty, _, _empty_sender) = setup(11);
+    let (speech, _, _speech_sender) = setup(4);
+    let tone = tone(200.0);
+    let pcm = window(10, |frame, sample| {
+        (frame + 1) as f64 * 400.0 * tone(frame, sample)
+    });
+    let mut note = Note::default();
+    note.submit(&pcm, &empty, &empty.lifetime).await.unwrap();
+    assert!(note.text.is_empty() && note.language.is_none());
+    note.submit(&pcm, &speech, &speech.lifetime).await.unwrap();
+    assert_eq!(note.language.as_deref(), Some("pt"));
+    assert_eq!(note.text, "xx");
+
+    // Leave room for exactly one separator and the two visible bytes.
+    note.text = "x".repeat(MAX_TEXT - 3);
+    note.submit(&pcm, &empty, &empty.lifetime).await.unwrap();
+    note.submit(&pcm, &speech, &speech.lifetime).await.unwrap();
+    note.submit(&pcm, &empty, &empty.lifetime).await.unwrap();
+    assert_eq!(note.text.len(), MAX_TEXT);
+    assert!(note.text.ends_with("x xx"));
+    assert_eq!(note.language.as_deref(), Some("pt"));
+    assert_eq!(
+        note.submit(&pcm, &speech, &speech.lifetime).await,
+        Err(Failure::Unavailable)
+    );
+    assert_eq!(note.text.len(), MAX_TEXT);
 }
 
 #[tokio::test]

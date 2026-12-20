@@ -2174,6 +2174,10 @@ async fn detected_language_codes_and_scripts_through_http() {
     }
 }
 
+mod transcript_screen {
+    include!("audio_transcript_tests.rs");
+}
+
 /// PR 434's note rules, end to end through a pool route: a window without
 /// speech is skipped first, in the middle and last; the first speech
 /// window's language is the note's; empty text is no speech in any

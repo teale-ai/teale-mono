@@ -12,10 +12,7 @@ use axum::{
     Json,
 };
 use futures_util::future::poll_fn;
-use icu_properties::{
-    props::{GeneralCategory as G, GeneralCategoryGroup as Group},
-    CodePointMapData,
-};
+use icu_properties::{props::GeneralCategory as G, CodePointMapData};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
@@ -364,34 +361,34 @@ impl Note {
         if !valid_language_code(&language) || text.len() > 16_768 {
             return Err(transcript_rejected());
         }
-        let text = text.replace(['\r', '\n', '\t'], " ");
         let categories = CodePointMapData::<G>::new();
-        let word = Group::Letter.union(Group::Mark).union(Group::Number);
+        let mut cleaned = String::with_capacity(text.len());
         let mut chars = text.chars().peekable();
-        let mut prev_word = false;
+        let mut prev_alphanumeric = false;
+        let mut removed = false;
         while let Some(ch) = chars.next() {
-            let category = categories.get(ch);
-            if matches!(ch, '\u{200c}' | '\u{200d}')
-                && prev_word
-                && chars
-                    .peek()
-                    .is_some_and(|&next| word.contains(categories.get(next)))
-            {
-                prev_word = false;
-                continue;
+            match ch {
+                '\r' | '\n' | '\t' | '\u{2028}' | '\u{2029}' => cleaned.push(' '),
+                '\u{200c}' | '\u{200d}'
+                    if prev_alphanumeric
+                        && chars.peek().is_some_and(|next| next.is_alphanumeric()) =>
+                {
+                    cleaned.push(ch);
+                }
+                _ if matches!(categories.get(ch), G::Control | G::Format) => removed = true,
+                _ => cleaned.push(ch),
             }
-            if matches!(
-                category,
-                G::Control | G::Format | G::LineSeparator | G::ParagraphSeparator
-            ) {
-                return Err(transcript_rejected());
-            }
-            prev_word = word.contains(category);
+            // The CLI tests the immediate input neighbors, even if one is dropped.
+            prev_alphanumeric = ch.is_alphanumeric();
         }
-        let text = text.trim();
-        if text.is_empty()
-            || self.text.len() + usize::from(!self.text.is_empty()) + text.len() > MAX_TEXT
-        {
+        if removed {
+            tracing::warn!("audio transcript: invisible characters removed");
+        }
+        let text = cleaned.trim();
+        if text.is_empty() {
+            return Ok(());
+        }
+        if self.text.len() + usize::from(!self.text.is_empty()) + text.len() > MAX_TEXT {
             return Err(transcript_rejected());
         }
         if !self.text.is_empty() {
