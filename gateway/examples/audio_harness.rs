@@ -526,7 +526,7 @@ fn mac_packet(
             let reply = Frame::AudioResult {
                 request_id,
                 text,
-                language: Language::En,
+                language: "en".into(),
             }
             .encode()
             .map_err(|_| anyhow!("audioResult encode"))?;
@@ -615,7 +615,7 @@ async fn job(
         Ok(t) => json!({
             "ok": true,
             "text": t.text,
-            "language": serde_json::to_value(t.language)?,
+            "language": t.language,
             "pcm_sha256_matches": t.text.ends_with(&pcm_sha),
         }),
         Err(f) => json!({"ok": false, "failure": serde_json::to_value(f)?}),

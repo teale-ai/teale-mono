@@ -19,6 +19,7 @@ use icu_properties::{
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
+use teale_protocol::audio::valid_language_code;
 use tokio::{
     sync::{watch, OwnedSemaphorePermit, Semaphore},
     time::{self, Instant},
@@ -360,7 +361,7 @@ impl Note {
         let Segment::Speech { text, language } = segment else {
             return Ok(());
         };
-        if !matches!(language.as_str(), "pt" | "en") || text.len() > 16_768 {
+        if !valid_language_code(&language) || text.len() > 16_768 {
             return Err(transcript_rejected());
         }
         let text = text.replace(['\r', '\n', '\t'], " ");
@@ -403,7 +404,7 @@ impl Note {
 }
 
 #[cfg(test)]
-pub(crate) use tests::submit_windows;
+pub(crate) use tests::{post_short_note, submit_windows, TEST_TOKEN};
 #[cfg(test)]
 #[path = "audio_http_tests.rs"]
 mod tests;

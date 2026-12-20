@@ -22,9 +22,7 @@ pub enum SupplierFrameError {
     HelloPolicy,
 }
 
-/// Only `Pt` and `En` are accepted. An audioResult may name any other code
-/// (Whisper's guess on a window without speech is arbitrary); it decodes as
-/// `Other`. An audioHello naming one is invalid.
+/// Language label in a v1 supplier hello.
 #[derive(Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Language {
@@ -65,7 +63,7 @@ pub enum Frame {
     AudioResult {
         request_id: String,
         text: String,
-        language: Language,
+        language: String,
     },
     AudioError {
         request_id: String,
@@ -191,6 +189,11 @@ pub fn heartbeat(raw: &[u8]) -> Option<bool> {
     payload.is_object().then(|| advertised(payload))
 }
 
+/// Wire format for a detected language on a result containing speech.
+pub fn valid_language_code(code: &str) -> bool {
+    (2..=3).contains(&code.len()) && code.bytes().all(|b| b.is_ascii_lowercase())
+}
+
 pub fn valid_pcm(len: usize) -> bool {
     (2..=MAX_PCM).contains(&len) && len.is_multiple_of(2)
 }
@@ -233,6 +236,7 @@ impl Frame {
                 languages,
                 max_cost,
             } => {
+                // The hello lists legacy service labels, independent of detected result languages.
                 capability == TASK
                     && model == MODEL
                     && *max_cost == 0

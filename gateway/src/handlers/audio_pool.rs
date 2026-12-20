@@ -9,7 +9,7 @@ use crate::{registry::Registry, relay_client::RelayHandle, scheduler::Scheduler}
 use async_trait::async_trait;
 use std::{collections::HashMap, sync::Arc, time::Duration};
 use subtle::ConstantTimeEq;
-use teale_protocol::audio::{Failure as PeerFailure, Language};
+use teale_protocol::audio::Failure as PeerFailure;
 use tokio::{sync::watch, time::Instant};
 use x25519_dalek::{PublicKey, SharedSecret, StaticSecret};
 
@@ -181,14 +181,7 @@ impl AudioPeer for Route {
                     }
                     return Ok(Segment::Speech {
                         text: result.text,
-                        language: match result.language {
-                            Language::Pt => "pt",
-                            Language::En => "en",
-                            // Unreachable: the dispatcher refuses it first (422).
-                            // Note::submit would refuse it too, as a transcript (503).
-                            Language::Other => "other",
-                        }
-                        .into(),
+                        language: result.language,
                     });
                 }
             }
