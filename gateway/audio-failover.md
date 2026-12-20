@@ -41,6 +41,10 @@ All attempts for one segment share 60 seconds. If another candidate follows, con
 
 The gateway requests automatic transcription in any language the model detects. The answer's `language` is the detected code from the first segment with speech, or `null` if the note has no speech.
 
+The gateway turns each carriage return, line feed, tab, line separator and paragraph separator into one space. It keeps a zero-width joiner or non-joiner only when the characters immediately before and after it are both alphanumeric. It drops joiners elsewhere and all other control and format characters. When it drops one or more of these characters from a window, it logs `audio transcript: invisible characters removed` once, with no fields.
+
+The gateway trims whitespace at both ends of each window. A window left empty contributes neither text nor a language. The gateway joins the remaining windows in order with one space. The limits are 16,768 bytes per window before cleaning and 1,048,576 bytes for the joined note.
+
 Only one result per segment enters the note, in segment order. A later terminal failure discards partial text. A new HTTP submission is a new note. The gateway and relay remain shared availability dependencies.
 
 For a supplier refusal that maps to HTTP 422, the gateway logs only the structured error code on `audio job refused by supplier` and emits one static `audio rejected: supplier reply` line. Invalid setup replies also use that static line. A nonblank result must carry a code of two or three lowercase ASCII letters. A malformed code produces HTTP 422 and the fieldless line `audio rejected: language`. Local request encoding, window validation, container validation and decoder exit failures have their own static lines. HTTP framing errors need no static line. The transcript aggregation guard can log `audio rejected: transcript` on HTTP 503.
