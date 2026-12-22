@@ -26,13 +26,19 @@ final class QwenASRTranscriber: AudioTranscriber, @unchecked Sendable {
     /// Fixed text: no audio, transcript, requester or path.
     static let withdrawnLine = "Audio: Qwen withdrawn after repeated worker failures until the app restarts"
     private static let revision = "a8379a2e2f9e313c9292cdf1af4055ab56d50d55"
-    private static let readyMarker = Data("QWEN-ZH-2\n".utf8)
+    private static let readyMarker = Data("QWEN-ASR-3\n".utf8)
     private static let outputLimit = 8192
     private static let footprintLimit: Int64 = 7 * 1024 * 1024 * 1024
+    // A request starts with a selector byte and a 3-byte big-endian length:
+    // `forced` pins Chinese, `detect` lets the model name the language.
+    private static let forced: UInt8 = 0
+    private static let detect: UInt8 = 1
     // Each reply starts with a status byte and a 4-byte big-endian length:
-    // `answered` with the UTF-8 text, `requestFailed` with none.
+    // `answered` with the UTF-8 text, `requestFailed` with none. A `detect`
+    // request is answered `detected`: a 3-byte NUL-padded code, then the text.
     private static let answered: UInt8 = 0
     private static let requestFailed: UInt8 = 1
+    private static let detected: UInt8 = 2
 
     /// Time and timers for the restart policy; tests advance their own.
     struct RestartClock: Sendable {
@@ -411,8 +417,10 @@ final class QwenASRTranscriber: AudioTranscriber, @unchecked Sendable {
         if withdraw == true { didStop() }
     }
 
+    /// - Parameter language: `zh`, or nil when the request said `auto`.
     func transcribe(pcm16le: Data, language: String?) async throws -> AudioTranscription {
-        guard language == "zh" else { throw AudioTranscriberError.unsupportedLanguage }
+        guard language == nil || language == "zh" else { throw AudioTranscriberError.unsupportedLanguage }
+        let selector = language == nil ? Self.detect : Self.forced
         guard !pcm16le.isEmpty, pcm16le.count <= AudioTranscribeV1.maxPCMBytes, pcm16le.count.isMultiple(of: 2) else {
             throw AudioTranscriberError.modelUnavailable
         }
@@ -436,9 +444,9 @@ final class QwenASRTranscriber: AudioTranscriber, @unchecked Sendable {
                         continuation.resume(throwing: CancellationError())
                         return
                     }
-                    let bytes: Data?
+                    let reply: (text: Data, language: String)?
                     do {
-                        bytes = try Self.exchange(pcm16le, on: handle)
+                        reply = try Self.exchange(pcm16le, selector: selector, on: handle)
                     } catch {
                         self.workerLost(attempt)
                         continuation.resume(throwing: AudioTranscriberError.modelUnavailable)
@@ -458,8 +466,8 @@ final class QwenASRTranscriber: AudioTranscriber, @unchecked Sendable {
                     // A cancelled job's answer is dropped here: never logged, sent or kept.
                     if discarded {
                         continuation.resume(throwing: CancellationError())
-                    } else if let bytes, let text = String(data: bytes, encoding: .utf8) {
-                        continuation.resume(returning: AudioTranscription(text: text, language: "zh"))
+                    } else if let reply, let text = String(data: reply.text, encoding: .utf8) {
+                        continuation.resume(returning: AudioTranscription(text: text, language: reply.language))
                     } else {
                         continuation.resume(throwing: QwenRequestFailed())
                     }
@@ -476,19 +484,32 @@ final class QwenASRTranscriber: AudioTranscriber, @unchecked Sendable {
         }
     }
 
-    /// One request. Returns the reply text, or nil when the worker answered
-    /// that this request failed. Throws when the channel or framing broke.
-    private static func exchange(_ pcm: Data, on handle: FileHandle) throws -> Data? {
-        var length = UInt32(pcm.count).bigEndian
-        try handle.write(contentsOf: withUnsafeBytes(of: &length) { Data($0) })
+    /// One request. Returns the reply text and its language code, or nil when
+    /// the worker answered that this request failed or named no known code.
+    /// Throws when the channel or framing broke.
+    private static func exchange(_ pcm: Data, selector: UInt8, on handle: FileHandle) throws -> (text: Data, language: String)? {
+        var word = (UInt32(selector) << 24 | UInt32(pcm.count)).bigEndian
+        try handle.write(contentsOf: withUnsafeBytes(of: &word) { Data($0) })
         try handle.write(contentsOf: pcm)
         let header = try readExactly(5, from: handle)
         let count = header.dropFirst().reduce(0) { $0 * 256 + Int($1) }
         switch header[0] {
-        case answered where count <= outputLimit: return try readExactly(count, from: handle)
+        case answered where selector == forced && count <= outputLimit:
+            return (try readExactly(count, from: handle), "zh")
+        case detected where selector == detect && count <= outputLimit:
+            let code = try readExactly(3, from: handle)
+            let text = try readExactly(count, from: handle)
+            return detectedLanguage(code, empty: count == 0).map { (text, $0) }
         case requestFailed where count == 0: return nil
         default: throw AudioTranscriberError.modelUnavailable
         }
+    }
+
+    /// The code whose NUL-padded bytes are `field`: one of the fixed table
+    /// for text, `und` for none; anything else nil.
+    static func detectedLanguage(_ field: Data, empty: Bool) -> String? {
+        let codes = empty ? [QwenDetectedLanguage.undetermined] : Array(QwenDetectedLanguage.codes)
+        return codes.first { Data($0.utf8) + Data(count: 3 - $0.utf8.count) == field }
     }
 
     private static func readExactly(_ length: Int, from handle: FileHandle) throws -> Data {
