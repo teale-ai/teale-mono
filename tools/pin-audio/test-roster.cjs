@@ -67,7 +67,7 @@ if tool == 'flyctl':
             sys.exit(2)
         value = line[1]
         config = json.loads(value)
-        assert set(config) == {'pin_id', 'requesters'} and isinstance(config['requesters'], list)
+        assert set(config) in ({'pin_id', 'requesters'}, {'pin_id', 'requesters', 'qwen_suppliers'}) and isinstance(config['requesters'], list) and 1 <= len(config.get('qwen_suppliers', [0])) <= 4 and all(isinstance(row, dict) and list(row) == ['supplier_id', 'supplier_public_hex'] for row in config.get('qwen_suppliers', []))
         rows[name] = {'status': state.get('importStatus', 'Staged'),
                       'digest': state.get('importDigest') or hashlib.sha256(value.encode()).hexdigest()[:16], 'value': value}
         done(changed=True, code=1 if state.get('importExit') else 0)
@@ -117,7 +117,7 @@ if tool == 'gh' and len(args) in (2,4) and args[0] == 'api':
         done({'jobs': [{'name': 'fly-deploy', 'conclusion': conclusion}]})
 if tool == 'curl' and args == ['-q', '--max-time', '12', '--fail', '--silent', '--proto', '=https',
                                '--write-out', r'\n%{http_code}', state['health']]:
-    done(json.dumps({'status': state.get('healthStatus', 'ok')}) + '\n' + state.get('httpCode', '200'), raw=True)
+    done(json.dumps({'status': state.get('healthStatus', 'ok'), **({'audio': state['healthAudio']} if 'healthAudio' in state else {})}) + '\n' + state.get('httpCode', '200'), raw=True)
 if tool == 'teale-cli' and args == ['--json', 'status']:
     done({'appVersion': '1.0 (example-build)', 'isServerRunning': state.get('running', True),
           'settings': {'wanRelayStatus': state.get('relay','connected'), 'wanBusy': state['busy']}})
@@ -864,6 +864,330 @@ sys.exit(result.returncode)
     assert.equal(flyState().secrets.TEALE_AUDIO_PIN,undefined);
     assert.deepEqual(flyState().secrets,state.secrets);
     assert.match(ok('rehearse'),/No changes/);
+    await testBatchAndQwen();
+
+    // Several boxes in one stage through a manifest, and the shared Qwen list:
+    // resolved by stage --suppliers, carried by later stages, restored by rollback.
+    async function testBatchAndQwen() {
+      const stateDir=path.join(temp,'state');
+      const journal=path.join(stateDir,'roster.pending');
+      const log=path.join(bin,'commands');
+      const folder=path.join(temp,'manifests');
+      fs.mkdirSync(folder);
+      const pin=()=>flyState().secrets.TEALE_AUDIO_PIN;
+      const receiptOf=()=>packets.digest(Buffer.from(pin().digest));
+      const live=()=>flyState().release;
+      const files=()=>Object.fromEntries(fs.readdirSync(stateDir).map(name=>[name,fs.readFileSync(path.join(stateDir,name))]));
+      const writes=()=>fs.readFileSync(log,'utf8').split('\n').filter(line=>/^flyctl secrets (import|unset|deploy) /.test(line)).length;
+      // A refusal leaves Fly, the state folder and the commands Fly saw as they were.
+      function refused(where,...args) {
+        const fly=flyState(), saved=files(), before=writes();
+        stops(where,...args);
+        assert.deepEqual(flyState(),fly);
+        assert.deepEqual(files(),saved);
+        assert.equal(writes(),before);
+        assert(!fs.existsSync(journal));
+      }
+      let boxes=0;
+      function newBox(label,{status='active',created}={}) {
+        const root=path.join(temp,'batch-box-'+boxes), file=path.join(temp,'batch-request-'+boxes);
+        boxes++;
+        const box=localKeys(true,root);
+        const contact={network,...packets.contact(operator)};
+        packets.save(file,created===undefined?packets.request(root,box,contact,label):
+          packets.seal(box,contact,{action:'enroll',label,grant_sha256:random(),created},network));
+        members.push({displayName:label,deviceId:box.deviceID,nodePubkey:box.deviceID,pinId,status,servesModels:false,offersExit:false,wgPubkey:box.wgPubkey,loadedModels:'[]'});
+        const grant=created===undefined?packets.digest(packets.read(path.join(root,'audio.next'),0o400)):undefined;
+        return {label,fingerprint:packets.fingerprint(box.deviceID),request:'../'+path.basename(file),file,row:{device_id:box.deviceID,grant_sha256:grant}};
+      }
+      // Request paths are relative to the manifest's own folder, not to the working directory.
+      let manifests=0;
+      function manifest(entries,raw) {
+        const file=path.join(folder,'manifest-'+(manifests++)+'.json');
+        fs.writeFileSync(file,raw===undefined?JSON.stringify(entries.map(({label,fingerprint,request})=>({label,fingerprint,request}))):raw);
+        return file;
+      }
+      const batch=(mode,file)=>[mode,'--batch',file,main,String(live())];
+      const single=(mode,box)=>[mode,box.label,box.fingerprint,box.file,main,String(live())];
+      const suppliersForm=mode=>[mode,'--suppliers',main,String(live())];
+      // The settings value as text, keys in the gateway's order.
+      const quoted=(key,value)=>'"'+key+'":"'+value+'"';
+      const valueText=(rows,suppliers=[])=>'{'+quoted('pin_id',pinId)+',"requesters":['+
+        rows.map(row=>'{'+quoted('device_id',row.device_id)+','+quoted('grant_sha256',row.grant_sha256)+'}').join(',')+']'+
+        (suppliers.length?',"qwen_suppliers":['+suppliers.map(entry=>'{'+quoted('supplier_id',entry.supplier_id)+','+
+          quoted('supplier_public_hex',entry.supplier_public_hex)+'}').join(',')+']':'')+'}';
+      const fleet=allowedNodes(fs.readFileSync(path.join(__dirname,'..','..','gateway','gateway.toml'),'utf8'));
+      const macs=[1,2,3,4].map(n=>({displayName:'qwen-mac-'+n,deviceId:fleet[n],nodePubkey:fleet[n],pinId,status:'active',servesModels:true,offersExit:false,wgPubkey:random()}));
+      members.push(...macs);
+      const named=mac=>({name:mac.displayName,deviceId:mac.deviceId});
+      const listed=chosen=>chosen.map(mac=>({supplier_id:mac.deviceId,supplier_public_hex:mac.wgPubkey}));
+      function configure(entries) {
+        config.qwenSuppliers=entries;
+        fs.writeFileSync(configFile,JSON.stringify(config));
+      }
+      fs.writeFileSync(log,'');
+      configure([macs[0],macs[1]].map(named));
+      refused('roster',...suppliersForm('stage'));
+
+      // Manifest shapes, each refused before anything opens or is written.
+      const shape=newBox('Shape-Box');
+      const good={label:shape.label,fingerprint:shape.fingerprint,request:shape.request};
+      const link=path.join(folder,'link.json');
+      fs.symlinkSync(manifest([shape]),link);
+      for (const [where,file] of [
+        ['manifest',manifest(null,'{}')],['manifest',manifest(null,'[]')],['manifest',manifest(null,JSON.stringify(Array(33).fill(good)))],
+        ['manifest: entry 1',manifest(null,JSON.stringify([{label:good.label,fingerprint:good.fingerprint}]))],
+        ['manifest: entry 2',manifest(null,JSON.stringify([good,{...good,extra:true}]))],
+        ['manifest: entry 1',manifest(null,JSON.stringify([{...good,request:shape.file}]))],
+        ['manifest: entry 1',manifest(null,JSON.stringify([{...good,request:''}]))],
+        ['manifest: entry 1',manifest(null,JSON.stringify([{...good,request:'x'.repeat(201)}]))],
+        ['manifest',link],['manifest',manifest(null,JSON.stringify([good]).padEnd(16385))]
+      ]) refused(where,...batch('stage',file));
+      refused('roster: entry 1',...batch('stage',manifest(null,JSON.stringify([{...good,fingerprint:'0'.repeat(32)}]).padEnd(16384))));
+      console.log('Batch manifest shapes refused, nothing written.');
+
+      // Three boxes through one manifest: one import, one deploy, one new release.
+      const first=['Batch-A','Batch-B','Batch-C'].map(label=>newBox(label));
+      const firstFile=manifest(first);
+      const start=live();
+      fs.writeFileSync(log,'');
+      assert.equal(ok(...batch('stage',firstFile)),'PIN configuration staged only. Retained 0 existing requesters. Added 3.');
+      let rows=first.map(box=>box.row);
+      assert.equal(pin().value,valueText(rows));
+      assert.match(ok(...batch('activate',firstFile)),new RegExp('deployed on healthy release '+(start+1)));
+      assert.equal(live(),start+1);
+      assert.equal(writes(),2);
+      assert.equal(flyState().livePin,valueText(rows));
+      const [labels,hash]=ok('show',receiptOf()).split('\n');
+      assert.equal(labels,'Batch-A Batch-B Batch-C');
+      assert.equal(hash,'SHA-256 '+packets.digest(Buffer.from(flyState().livePin)));
+      console.log('Batch of three: one release, manifest order, show gives the live hash.');
+
+      // All or nothing: entry 2 fails, nothing is staged.
+      const fourth=newBox('Batch-D'), fifth=newBox('Batch-E');
+      const notActive=newBox('Batch-P',{status:'pending'});
+      const stale=newBox('Batch-S',{created:Date.now()-25*3600*1000});
+      refused('roster: entry 2',...batch('stage',manifest([fourth,{...fifth,fingerprint:fourth.fingerprint},fifth])));
+      refused('verify every active device: Batch-P',...batch('stage',manifest([fourth,notActive,fifth])));
+      refused('roster: entry 2',...batch('stage',manifest([fourth,stale,fifth])));
+      refused('roster: entry 2',...batch('stage',manifest([fourth,fourth])));
+      refused('roster: entry 1',...batch('stage',manifest([first[0]])));
+      console.log('Batch all or nothing: a failing entry stages nothing.');
+
+      // activate takes the form its stage had, the same entries in the same order.
+      const second=manifest([fourth,fifth]);
+      assert.equal(ok(...batch('stage',second)),'PIN configuration staged only. Retained 3 existing requesters. Added 2.');
+      const sixth=newBox('Batch-F');
+      const stagedAt=live();
+      for (const args of [batch('activate',manifest([fifth,fourth])),batch('activate',manifest([fourth])),
+        batch('activate',manifest([fourth,fifth,sixth])),single('activate',fifth),suppliersForm('activate')]) {
+        refused('roster',...args);
+        assert.equal(live(),stagedAt);
+        assert.equal(pin().status,'Staged');
+      }
+      assert.match(ok(...batch('activate',second)),/deployed on healthy release/);
+      rows=[...rows,fourth.row,fifth.row];
+      assert.equal(flyState().livePin,valueText(rows));
+      assert.equal(ok(...single('stage',sixth)),'PIN configuration staged only. Retained 5 existing requesters.');
+      assert.equal(pin().value,valueText([...rows,sixth.row]));
+      refused('roster',...batch('activate',manifest([sixth])));
+      refused('roster',...suppliersForm('activate'));
+      assert.match(ok(...single('activate',sixth)),/deployed on healthy release/);
+      rows=[...rows,sixth.row];
+      const withoutList=receiptOf(), rowsWithoutList=rows;
+      console.log('Activate forms match their stage; five-argument values keep today\'s shape.');
+
+      // stage --suppliers: the resolved list, byte for byte, rows untouched.
+      const supplierMember=members.find(row=>row.displayName===config.supplier.name);
+      const two=[macs[0],macs[1]];
+      assert.equal(ok(...suppliersForm('stage')),'PIN configuration staged only. Retained 6 existing requesters. Qwen suppliers: 2.');
+      const withTwo=valueText(rows,listed(two));
+      assert.equal(pin().value,withTwo);
+      assert.equal(ok('show',receiptOf(),'--show-value').split('\n')[1],withTwo);
+      assert.equal(ok('show',receiptOf()).split('\n')[1],'SHA-256 '+packets.digest(Buffer.from(withTwo)));
+      assert.match(ok(...suppliersForm('activate')),/deployed on healthy release/);
+      assert.equal(flyState().livePin,withTwo);
+      refused('qwen suppliers',...suppliersForm('stage'));
+      // Each entry must resolve to one active, serving, exit-free fleet member with its own key.
+      configure([macs[0],macs[1],macs[2]].map(named));
+      const third=macs[2];
+      for (const change of [{displayName:'qwen-mac-renamed'},{deviceId:fleet[6]},{nodePubkey:fleet[6]},{status:'pending'},
+        {servesModels:false},{offersExit:true},{wgPubkey:'not-a-key'},{wgPubkey:random().toUpperCase()},
+        {wgPubkey:supplierMember.wgPubkey},{wgPubkey:macs[0].wgPubkey}]) {
+        const saved={...third};
+        Object.assign(third,change);
+        refused('qwen suppliers',...suppliersForm('stage'));
+        Object.assign(third,saved);
+      }
+      members.push({...third,deviceId:fleet[7],nodePubkey:fleet[7],wgPubkey:random()});
+      refused('qwen suppliers',...suppliersForm('stage'));
+      members.pop();
+      const outsider=random();
+      members.push({...third,displayName:'qwen-outsider',deviceId:outsider,nodePubkey:outsider,wgPubkey:random()});
+      configure([named(macs[0]),named(macs[1]),{name:'qwen-outsider',deviceId:outsider}]);
+      refused('qwen suppliers',...suppliersForm('stage'));
+      members.pop();
+      configure(macs.map(named));
+      refused('qwen suppliers',...suppliersForm('stage'));
+      // Four Macs counting the primary, which may stand in the list itself.
+      const four=[supplierMember,macs[0],macs[1],macs[2]];
+      configure(four.map(named));
+      assert.equal(ok(...suppliersForm('stage')),'PIN configuration staged only. Retained 6 existing requesters. Qwen suppliers: 4.');
+      configure(four.slice(0,3).map(named));
+      refused('qwen suppliers',...suppliersForm('activate'));
+      configure(four.map(named));
+      const key=third.wgPubkey;
+      third.wgPubkey=random();
+      refused('qwen suppliers',...suppliersForm('activate'));
+      third.wgPubkey=key;
+      assert.match(ok(...suppliersForm('activate')),/deployed on healthy release/);
+      const list=listed(four);
+      assert.equal(flyState().livePin,valueText(rows,list));
+      const withList=receiptOf(), rowsWithList=rows;
+      console.log('stage and activate --suppliers: resolved list deployed, every resolution failure refused.');
+
+      // Box stages, a batch and rehearse carry the live list unchanged.
+      const seventh=newBox('Batch-G');
+      assert.equal(ok(...single('stage',seventh)),'PIN configuration staged only. Retained 6 existing requesters.');
+      rows=[...rows,seventh.row];
+      assert.equal(pin().value,valueText(rows,list));
+      assert.match(ok(...single('activate',seventh)),/deployed on healthy release/);
+      const pair=[newBox('Batch-H'),newBox('Batch-I')];
+      const pairFile=manifest(pair);
+      assert.match(ok(...batch('stage',pairFile)),/Retained 7 existing requesters\. Added 2\.$/);
+      assert.match(ok(...batch('activate',pairFile)),/deployed on healthy release/);
+      rows=[...rows,...pair.map(box=>box.row)];
+      assert.equal(flyState().livePin,valueText(rows,list));
+      assert.match(ok('rehearse'),/No changes/);
+      const carried=receiptOf();
+      console.log('The live Qwen list is carried by box and batch stages.');
+
+      // The gateway's audio field in /health after a deploy.
+      const eighth=newBox('Batch-J');
+      ok(...single('stage',eighth));
+      setFly({healthAudio:'off'});
+      const deployedAt=live();
+      const off=roster(...single('activate',eighth));
+      assert.equal(off.status,1);
+      assert.match(off.stderr,/^Stopped at voice notes off\nRemote: Newer release \d+ is live\. The roster was deployed\. Voice notes are off for every box/);
+      assert(off.stderr.endsWith('Next: node roster.cjs rollback '+carried+'\n'),off.stderr);
+      assert.equal(live(),deployedAt+1);
+      const stillOff=roster('recover');
+      assert.match(stillOff.stderr,/^Stopped at voice notes off\n.*Voice notes are off/);
+      assert(stillOff.stderr.endsWith('Next: node roster.cjs rollback '+carried+'\n'),stillOff.stderr);
+      setFly({healthAudio:'on'});
+      assert.equal(ok('rollback',carried),'Rollback checked on release '+(deployedAt+2)+'. Pending record retained.\nNext: node roster.cjs recover');
+      assert.match(ok('recover'),new RegExp('^Pending record cleared. Observed roster: Deployed on release '+(deployedAt+2)+'\n'));
+      assert.equal(flyState().livePin,valueText(rows,list));
+      ok(...single('stage',eighth));
+      const onAt=live();
+      assert.equal(ok(...single('activate',eighth)),'Private roster deployed on healthy release '+(onAt+1)+' with pilot intact. Synthetic check still required.');
+      rows=[...rows,eighth.row];
+      setFly({healthAudio:'unknown'});
+      const ninth=newBox('Batch-K');
+      ok(...single('stage',ninth));
+      stops('deployment and health',...single('activate',ninth));
+      stops('recovery health','recover');
+      setFly({healthAudio:undefined});
+      assert.match(ok('recover'),/Pending record cleared. Observed roster: Deployed on release \d+\. Voice notes not checked\.\n/);
+      rows=[...rows,ninth.row];
+      const tenth=newBox('Batch-L');
+      ok(...single('stage',tenth));
+      const olderAt=live();
+      assert.equal(ok(...single('activate',tenth)),'Private roster deployed on healthy release '+(olderAt+1)+' with pilot intact. Synthetic check still required. Voice notes not checked.');
+      rows=[...rows,tenth.row];
+      assert.equal(flyState().livePin,valueText(rows,list));
+      console.log('Health audio field: off stops with the way back, on as today, absent not checked, other refused.');
+
+      // Rollback restores the exact value of the receipt named, list included or not.
+      setFly({healthAudio:'on'});
+      assert.match(ok('rollback',withList),/^Rollback checked on release \d+\. Pending record retained\./);
+      assert.equal(flyState().livePin,valueText(rowsWithList,list));
+      assert.match(ok('recover'),/Pending record cleared/);
+      assert.match(ok('rollback',withoutList),/^Rollback checked on release \d+\. Pending record retained\./);
+      assert.equal(flyState().livePin,valueText(rowsWithoutList));
+      assert(!flyState().livePin.includes('qwen_suppliers'));
+      assert.match(ok('recover'),/Pending record cleared/);
+      assert.match(ok('rehearse'),/No changes/);
+      setFly({healthAudio:'off'});
+      const offRollback=roster('rollback',withList);
+      assert.match(offRollback.stderr,/^Stopped at voice notes off\nRemote: The rollback was deployed on release \d+\. Voice notes are off/);
+      assert(offRollback.stderr.endsWith('Next: node roster.cjs pending\n'),offRollback.stderr);
+      setFly({healthAudio:'on'});
+      assert.match(ok('recover'),/Pending record cleared/);
+      assert.equal(flyState().livePin,valueText(rowsWithList,list));
+      console.log('Rollback to receipts with and without the list restores their bytes.');
+
+      // A changed Fly digest on re-import: the live value check covers the list.
+      setFly({importDigest:'changed-with-list'});
+      stops('rollback and health','rollback',withList);
+      const reimported=ok('rollback',withList,'--reimport');
+      assert.match(reimported,/live value needs verification/);
+      assert.equal(flyState().livePin,valueText(rowsWithList,list));
+      const observed=receiptOf();
+      assert.notEqual(observed,withList);
+      assert.match(ok('recover','--verified-live',withList,observed,String(live())),/Pending record cleared/);
+      assert.equal(ok('show',observed,'--show-value'),ok('show',withList,'--show-value'));
+      setFly({importDigest:null,healthAudio:undefined});
+      console.log('Verified live value with the list bound to the changed digest.');
+
+      // An empty configured list removes the live one.
+      configure([]);
+      assert.equal(ok(...suppliersForm('stage')),'PIN configuration staged only. Retained 6 existing requesters. Qwen suppliers: 0.');
+      assert.equal(pin().value,valueText(rowsWithList));
+      assert.match(ok(...suppliersForm('activate')),/deployed on healthy release/);
+      assert.equal(flyState().livePin,valueText(rowsWithList));
+      refused('qwen suppliers',...suppliersForm('stage'));
+
+      // The release host's shape rules for the list, called directly.
+      const {command:hostPrefix,...hostSettings}=config.release;
+      const host=input=>{
+        const result=spawnSync('/usr/bin/python3',['-I',path.join(__dirname,'roster-release.py')],{
+          input:JSON.stringify({settings:hostSettings,...input}),encoding:'utf8',env:{HOME:temp,PATH:'/usr/bin:/bin'}});
+        return {exit:result.status,...JSON.parse(result.stdout)};
+      };
+      assert.equal(hostPrefix.length,0);
+      const {exit,...snapshot}=host({mode:'inspect'});
+      assert.equal(exit,0);
+      const requester={device_id:random(),grant_sha256:random()};
+      const entries=n=>Array.from({length:n},()=>({supplier_id:random(),supplier_public_hex:random()}));
+      const rehearse=extra=>host({mode:'rehearse',...snapshot,config:{pin_id:pinId,requesters:[requester],...extra}});
+      for (const extra of [{},{qwen_suppliers:entries(1)},{qwen_suppliers:entries(4)}])
+        assert.deepEqual(rehearse(extra),{exit:0,rehearsed:true,version:snapshot.version});
+      const [one]=entries(1);
+      for (const bad of [[],entries(5),null,'x',{},[null],[[one.supplier_id,one.supplier_public_hex]],[{supplier_id:one.supplier_id}],
+        [{...one,extra:'x'}],[{...one,supplier_id:one.supplier_id.toUpperCase()}],[{...one,supplier_public_hex:one.supplier_public_hex.slice(1)}],
+        [{...one,supplier_id:'0'.repeat(64)}],[{...one,supplier_public_hex:1}],[{...one,supplier_id:one.supplier_id+'\n'}],
+        [one,{...entries(1)[0],supplier_id:one.supplier_id}],[one,{...entries(1)[0],supplier_public_hex:one.supplier_public_hex}],
+        [{...one,supplier_id:requester.device_id}]]) {
+        const reply=rehearse({qwen_suppliers:bad});
+        assert.equal(reply.exit,1,JSON.stringify(bad));
+        assert.equal(reply.error,'configuration');
+        assert.equal(reply.effect,'unchanged');
+      }
+      assert.equal(rehearse({fallback_suppliers:entries(1)}).error,'configuration');
+      console.log('Release host refuses every malformed Qwen list before any write.');
+
+      // The configuration field, loaded directly.
+      const example=JSON.parse(fs.readFileSync(path.join(__dirname,'operator.example.json'),'utf8'));
+      assert.equal(example.qwenSuppliers.length,1);
+      delete example.qwenSuppliers;
+      const loadFile=path.join(temp,'qwen-config.json');
+      const load=value=>{
+        fs.rmSync(loadFile,{force:true});
+        packets.save(loadFile,JSON.stringify(value===undefined?example:{...example,qwenSuppliers:value}));
+        return require('./config.cjs').load(loadFile).qwenSuppliers;
+      };
+      const mac=n=>({name:'qwen-mac-'+n,deviceId:fleet[n]});
+      assert.deepEqual(load(undefined),[]);
+      assert.deepEqual(load([]),[]);
+      assert.deepEqual(load([mac(1)]),[mac(1)]);
+      assert.deepEqual(load([1,2,3,4].map(mac)),[1,2,3,4].map(mac));
+      for (const bad of [[1,2,3,4,5].map(mac),[{...mac(1),extra:true}],[{name:mac(1).name}],[{...mac(1),deviceId:'0'.repeat(64)}],
+        [{...mac(1),deviceId:fleet[1].toUpperCase()}],[{...mac(1),name:''}],[mac(1),{...mac(2),name:mac(1).name}],
+        [mac(1),{...mac(2),deviceId:fleet[1]}],{},null,mac(1).name]) assert.throws(()=>load(bad),JSON.stringify(bad));
+      console.log('qwenSuppliers configuration: 0 to 4 distinct entries load, others refused.');
+    }
     const example=path.join(temp,'operator.example.json');
     fs.copyFileSync(path.join(__dirname,'operator.example.json'),example);
     fs.chmodSync(example,0o600);

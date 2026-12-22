@@ -159,10 +159,22 @@ def snapshot(release, entries):
 
 
 def healthy():
+    global stage
     reply = command('curl', '-q', '--max-time', '12', '--fail', '--silent', '--proto', '=https',
                     '--write-out', r'\n%{http_code}', settings['healthUrl'])
     body, code = reply.rsplit(b'\n', 1)
-    check(code == b'200' and json.loads(body)['status'] == 'ok')
+    check(code == b'200')
+    health = json.loads(body)
+    # A gateway that refused its audio settings at start still answers ok.
+    if health.get('audio') == 'off':
+        stage = 'voice notes off'
+        check(False)
+    check(health['status'] == 'ok')
+    # A gateway older than the audio field leaves voice notes unchecked.
+    if 'audio' not in health:
+        return 'unchecked'
+    check(health['audio'] == 'on')
+    return 'on'
 
 
 def rollback(release, previous, target, data, reimport=False):
@@ -171,8 +183,7 @@ def rollback(release, previous, target, data, reimport=False):
     app = settings['flyApp']
     others = {key: row for key, row in previous.items() if key != name}
     if target is None and name not in previous:
-        healthy()
-        return {'receipt': None, 'version': release}
+        return {'receipt': None, 'version': release, 'audio': healthy()}
     effect = 'rollback requested'
     if target is None:
         command('flyctl', 'secrets', 'unset', '--stage', name, '-a', app, mutation=True)
@@ -190,8 +201,7 @@ def rollback(release, previous, target, data, reimport=False):
     check(updated > release)
     expected = others if target is None else {**others, name: ('Deployed', digest)}
     check(inventory() == expected)
-    healthy()
-    return {'receipt': digest if target is not None else None, 'version': updated}
+    return {'receipt': digest if target is not None else None, 'version': updated, 'audio': healthy()}
 
 
 def run():
@@ -236,10 +246,11 @@ def run():
         check(output == (expected + '  -\n').encode())
         check(live_machine() == (release, machine_id) and inventory() == previous)
     if mode in ('recover', 'verify-live', 'observe'):
+        audio = None
         if before['status'] != 'Staged':
             stage = 'recovery health'
-            healthy()
-        return before
+            audio = healthy()
+        return {**before, 'audio': audio}
     if mode in ('staged', 'activate'):
         check(before['status'] == 'Staged')
     elif mode not in ('prepare-rollback', 'rollback'):
@@ -254,7 +265,7 @@ def run():
         return rollback(release, previous, None, None)
     stage = 'configuration'
     config = payload['config']
-    check(isinstance(config, dict) and set(config) == {'pin_id', 'requesters'})
+    check(isinstance(config, dict) and set(config) in ({'pin_id', 'requesters'}, {'pin_id', 'requesters', 'qwen_suppliers'}))
     check(isinstance(config['pin_id'], str) and str(uuid.UUID(config['pin_id'])) == config['pin_id'])
     check(isinstance(config['requesters'], list) and 1 <= len(config['requesters']) <= most)
     values = set()
@@ -263,6 +274,20 @@ def run():
         for field in row.values():
             check(isinstance(field, str) and re.fullmatch('[0-9a-f]{64}', field) and field != '0' * 64 and field not in values)
             values.add(field)
+    # The shared Qwen Macs, as the gateway parses them. It also counts its
+    # primary from TEALE_AUDIO_PILOT, which only the gateway can read.
+    if 'qwen_suppliers' in config:
+        suppliers = config['qwen_suppliers']
+        check(isinstance(suppliers, list) and 1 <= len(suppliers) <= 4)
+        devices = {row['device_id'] for row in config['requesters']}
+        ids, keys = set(), set()
+        for row in suppliers:
+            check(isinstance(row, dict) and set(row) == {'supplier_id', 'supplier_public_hex'})
+            for field in row.values():
+                check(isinstance(field, str) and re.fullmatch('[0-9a-f]{64}', field) and field != '0' * 64)
+            check(row['supplier_id'] not in ids | devices and row['supplier_public_hex'] not in keys)
+            ids.add(row['supplier_id'])
+            keys.add(row['supplier_public_hex'])
     data = (name + "='" + json.dumps(config, separators=(',', ':')) + "'\n").encode()
     if mode == 'rollback':
         target = payload['target']
@@ -317,8 +342,7 @@ def run():
         check(updated > release)
         check(inventory() == {**previous, name: ('Deployed', pin)})
         effect = 'roster deployed'
-        healthy()
-        return {'deployed': True, 'version': updated}
+        return {'deployed': True, 'version': updated, 'audio': healthy()}
     check(github('commits/main')['sha'] == main['sha'] and live() == release and inventory() == previous)
     stage = 'stage and verify only'
     effect = 'import requested'

@@ -22,6 +22,18 @@ function list(value, check, least=1) {
   return value;
 }
 
+// The shared Qwen Macs: 0 to 4 {name, deviceId}, names and ids distinct.
+function qwen(value=[]) {
+  assert(Array.isArray(value) && value.length <= 4);
+  const entries = value.map(entry => {
+    fields(entry, ['name','deviceId']);
+    return {name: text(entry.name), deviceId: envelopes.checkKey(entry.deviceId)};
+  });
+  assert(new Set(entries.map(entry => entry.name)).size === entries.length);
+  assert(new Set(entries.map(entry => entry.deviceId)).size === entries.length);
+  return entries;
+}
+
 function release(value) {
   fields(value, ['command','path','flyApp','githubRepo','requiredCommit','requiredPulls','minRelease','supplierCli','supplierAppVersion','healthUrl']);
   list(value.command, text, 0);
@@ -41,7 +53,8 @@ function load(file=process.env.TEALE_PIN_OPERATOR_CONFIG) {
   assert(typeof file === 'string' && file.length > 0);
   file = path.resolve(file);
   const value = JSON.parse(envelopes.read(file, 0o600));
-  fields(value, ['network','ownerEmails','apiKeyFile','stateDir','contactFile','pilotVerifierFile','supplier','release']);
+  const names = ['network','ownerEmails','apiKeyFile','stateDir','contactFile','pilotVerifierFile','supplier','release'];
+  fields(value, Object.hasOwn(value, 'qwenSuppliers') ? [...names, 'qwenSuppliers'] : names);
   fields(value.supplier, ['name','deviceId']);
   const local = entry => path.resolve(path.dirname(file), text(entry));
   return Object.freeze({
@@ -52,8 +65,9 @@ function load(file=process.env.TEALE_PIN_OPERATOR_CONFIG) {
     contactFile: local(value.contactFile),
     pilotVerifierFile: local(value.pilotVerifierFile),
     supplier: {name: text(value.supplier.name), deviceId: envelopes.checkKey(value.supplier.deviceId)},
-    release: release(value.release)
+    release: release(value.release),
+    qwenSuppliers: qwen(value.qwenSuppliers)
   });
 }
 
-module.exports = {load};
+module.exports = {load, text};

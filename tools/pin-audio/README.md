@@ -45,7 +45,7 @@ nothing else.
 | Box | `~/.teale-pin-requester/` (mode 700): `identity.json` (Ed25519 device key and X25519 exchange key, 600), `audio.next` (the audio grant, 400), `network.json` (PIN id and supplier from the invitation), `enrollment-public.json` (the operator's contact) | `identity.json`, `audio.next` |
 | Operator machine | the configuration file, the API key file, `stateDir` (operator identity and roster receipts), the contact file, the pilot verifier file | the API key, `stateDir` |
 | Release host | nothing from these tools; `flyctl` and `gh` signed in as the operator | Fly and GitHub credentials |
-| Gateway | `TEALE_AUDIO_PIN`: `{"pin_id": …, "requesters": [{"device_id": …, "grant_sha256": …}]}` | |
+| Gateway | `TEALE_AUDIO_PIN`: `{"pin_id": …, "requesters": [{"device_id": …, "grant_sha256": …}]}`, then `"qwen_suppliers": [{"supplier_id": …, "supplier_public_hex": …}]` only while a shared Qwen list is set | |
 
 What does travel: the box's fingerprint (32 hex characters, read out over a
 channel other than the one carrying files), the sealed request and the sealed
@@ -61,7 +61,8 @@ ever leaves the box as its SHA-256 digest, inside the sealed request.
 mode 600, one link. Relative paths for `apiKeyFile`, `stateDir`, `contactFile`
 and `pilotVerifierFile` start at the configuration file's directory.
 `release.command` starts on the operator machine. The release PATH and supplier
-CLI paths resolve on the release host. All fields are required; `operator.example.json` is a synthetic example.
+CLI paths resolve on the release host. All fields are required except
+`qwenSuppliers`; `operator.example.json` is a synthetic example.
 
 | Field | Meaning |
 |---|---|
@@ -79,6 +80,7 @@ CLI paths resolve on the release host. All fields are required; `operator.exampl
 | `release.minRelease` | lowest acceptable Fly release number |
 | `release.supplierCli`, `release.supplierAppVersion` | the supplier app's CLI as run on the release host (the tool appends `--json status`), and text its reported `appVersion` must contain |
 | `release.healthUrl` | the gateway's health URL, checked after a deploy |
+| `qwenSuppliers` | optional: 0 to 4 Qwen Macs `{"name", "deviceId"}` that every box's automatic voice note asks first, names and ids distinct; absent means none. It reaches the gateway only through `stage --suppliers` and `activate --suppliers` (below) |
 
 ## Commands
 
@@ -106,6 +108,10 @@ node operator.cjs verify  <label> <fingerprint> <request>     # active, synced, 
 node roster.cjs rehearse                                      # dry run with disposable input
 node roster.cjs stage    <label> <fingerprint> <request> <main-sha> <release>
 node roster.cjs activate <label> <fingerprint> <request> <main-sha> <release>
+node roster.cjs stage    --batch <manifest.json> <main-sha> <release>   # several boxes, one release
+node roster.cjs activate --batch <manifest.json> <main-sha> <release>
+node roster.cjs stage    --suppliers <main-sha> <release>               # set the shared Qwen list from the configuration
+node roster.cjs activate --suppliers <main-sha> <release>
 node roster.cjs show <receipt>                                # labels and SHA-256 of the configured value
 node roster.cjs show <receipt> --show-value                   # labels, then the exact value
 node roster.cjs pending [<attempt-id>]                        # inspect the pending or an archived attempt
@@ -122,6 +128,80 @@ A tools-only main commit cannot meet the deployment gate for its own SHA.
 The Rust workflow filters push paths, and the gateway workflow skips its
 deploy job when its inputs have not changed. Enrollment waits for a main
 SHA with both successful workflows and a successful deploy job.
+
+### Order of merges
+
+The gate (`roster-release.py`, main and deployment) asks for the `rust`
+push run and the `gateway-deploy` run of `<main-sha>` itself, and for that
+run's `fly-deploy` job to have succeeded. `.github/workflows/rust.yml` runs
+on a push only when `cli/`, `node/`, `protocol/`, `gateway/`, `stress/`,
+`Cargo.toml`, `Cargo.lock` or itself changed; `gateway-deploy.yml` follows
+it and runs `fly-deploy` only when its `DEPLOY_PATHS` changed. So while a
+commit that touches only `tools/` is the head of main, `stage` and
+`activate` stop at main and deployment for every SHA: the head has no such
+runs, and an older SHA is not main. Merge tool changes
+before or together with a gateway change, or wait for the next gateway
+deploy before enrolling. A gateway change that the roster value needs (such
+as one that knows `qwen_suppliers`) belongs in `release.requiredCommit`.
+
+### Several boxes at once
+
+`--batch` stages and activates several boxes as ONE change: one pending
+record, one import, one staging receipt, then one deploy, so the gateway
+restarts once. The manifest is a JSON array of 1 to 32 objects with exactly
+`label`, `fingerprint` and `request`, in the order the rows are added:
+
+```
+[{"label": "Box-1", "fingerprint": "<32 hex>", "request": "requests/box-1.bin"},
+ {"label": "Box-2", "fingerprint": "<32 hex>", "request": "requests/box-2.bin"}]
+```
+
+`request` is a relative path (1 to 200 characters, no control characters)
+from the manifest's own folder. The manifest is read like a request file:
+a regular file of the operator, one link, not a symbolic link, not empty,
+at most 16384 bytes. Every entry is opened and checked as one box's request
+is, and every row, old and new, is verified as an active, synced, requester-only
+member, all before anything is written. One failing box stops the whole
+stage: no pending record, no receipt and no change at Fly. The `Stopped at`
+line then ends with the entry's position (`roster: entry 2`) or the label of
+the row that failed verification. The 24-hour rule holds for every request
+in the manifest through `activate`, so a batch is as young as its oldest
+request. The staging receipt records `added`, the number of entries.
+`activate --batch` needs the same manifest: the same entries in the same
+order. A batch stage cannot be activated by the five-argument form, nor
+the reverse; a running total past 64 requesters is refused whole.
+
+### The shared Qwen list
+
+`stage --suppliers` keeps the live rows and replaces only the list: each
+configured `qwenSuppliers` entry, in order, must match exactly one member of
+that display name whose `deviceId` and `nodePubkey` are the configured id,
+`active`, serving models, offering no exit, with a well-formed `wgPubkey`, and
+the id must be in `gateway/gateway.toml` `allowed_node_ids`. The value lists
+`{"supplier_id": <deviceId>, "supplier_public_hex": <wgPubkey>}`, the key the
+gateway matches when it hands a note to that Mac. Counting the configured
+supplier as one more Mac, at most four distinct Macs with distinct keys,
+and none may be a requester. Unlike the supplier, the owner account is not
+checked for these Macs. The roster must be deployed; a list equal to the
+live one (none equals empty) is refused before anything is written. Its
+receipt records `added` 0. `activate --suppliers` resolves the configuration
+again and needs the staged list. Box stages, batches and `rehearse` carry
+the live list unchanged; `activate` deploys the staged one. Empty
+`qwenSuppliers` followed by `stage --suppliers` removes the list.
+
+The gateway checks more than the tool can (`gateway/src/handlers/audio_pool_config.rs`):
+
+- the four-Mac cap and the distinct-key rule also count the primary Mac,
+  whose id and key are in `TEALE_AUDIO_PILOT`; the release host only sees
+  that this secret exists;
+- at start the gateway checks every Mac's key against its own secret key:
+  a key that is the gateway's own, not contributory, or another Mac's under
+  a different encoding stops the audio routes;
+- a gateway build that does not know `qwen_suppliers` refuses the whole
+  value and runs without audio: set `release.requiredCommit` to a commit that
+  has the key before the first `stage --suppliers`;
+- a Mac that is no longer active with that key when a note arrives is only
+  skipped; audio stays on.
 
 `prove` needs the box to have joined with `accept`: the sealed invitation is
 what binds the box to the PIN id and supplier it later checks in the netmap.
@@ -155,7 +235,9 @@ requests, invitations and roster receipts keep their formats.
 6. Operator: `operator.cjs approve …`. The box is an active requester only.
 7. Box: `requester.cjs sync`. Operator: `operator.cjs verify …`.
 8. Operator: `roster.cjs rehearse`, then `roster.cjs stage …`, then
-   `roster.cjs activate …` with the same arguments.
+   `roster.cjs activate …` with the same arguments. For several boxes,
+   one `stage --batch <manifest.json> …` and one `activate --batch` with the
+   same manifest, each box having passed steps 2 to 7.
 9. Box: `requester.cjs prove <proof-settings.json>`. The grant in
    `~/.teale-pin-requester/audio.next` is now the box's audio credential;
    hand it to the box's audio client the way that client expects.
@@ -173,6 +255,8 @@ requests, invitations and roster receipts keep their formats.
 - every requester in the new roster is an active, synced, requester-only
   member; labels, device ids and grants are unique and no grant equals the
   pilot's; 1 to 64 requesters;
+- a batch is all or nothing, and its activation matches its manifest;
+- the Qwen list is set only by `--suppliers`, from live members as above;
 - supplier not busy: the supplier app reports the expected version, a
   connected relay, a running server and no work in hand;
 - deployment verified: main is `<main-sha>`, the required pull requests are
@@ -180,6 +264,12 @@ requests, invitations and roster receipts keep their formats.
   workflows and the `fly-deploy` job succeeded on it, the live release is
   `<release>` with passing checks; after the deploy, a newer release and a
   health URL returning HTTP 200 with JSON status `ok`;
+- voice notes on: a health reply with `"audio": "off"` (the gateway refused
+  its audio settings at start) stops `activate`, `rollback` and `recover`
+  at `voice notes off`, and `activate` names `node roster.cjs rollback
+  <previous-receipt>`. Any value other than `on` fails the check. A gateway
+  older than that field answers without it: accepted, and the success line
+  ends with `Voice notes not checked.`;
 - other settings untouched: every other secret's status and digest is the
   same before and after, and `TEALE_AUDIO_PILOT` is present.
 
@@ -225,7 +315,10 @@ completed receipts continue to work. Keep CI deploys and other independent write
 
 ## Rolling back a roster change
 
-Rollback deploys an earlier roster value or removes the first roster. PIN
+Rollback deploys the exact value of the receipt named, Qwen list included,
+or removes the first roster. Rolling back past the `stage --suppliers`
+receipt takes the list away from every box; rolling back to it brings that
+list back. PIN
 membership is independent. Remove or disable the box in the network if it
 should also lose membership. A staged change can go live with any app deploy.
 
@@ -313,7 +406,7 @@ matches the expected fingerprint or contact. Payloads:
 
 - request: `{"action": "enroll", "label", "grant_sha256", "created"}`
 - invitation: `{"action": "join", "label", "pinId", "supplier", "grant_sha256", "joinCode", "created"}`
-- roster receipt (sealed by the operator to itself): `{"receipt", "pinId", "rows", "merge", "version"}`, plus `previousReceipt` for new receipts
+- roster receipt (sealed by the operator to itself): `{"receipt", "pinId", "rows", "merge", "version"}`, plus `previousReceipt` for new receipts, `added` for a batch or `--suppliers` stage, and `qwenSuppliers` (the settings entries) while a list is set; the pending record carries `qwenSuppliers` the same way. Receipts and records without them have no list
 
 ## Tests
 
@@ -332,7 +425,8 @@ node wire.cjs && node test-pair.cjs && node test-pair-cli.cjs && node test-three
 - `test-pair-cli.cjs` runs the requester CLI with a mocked gateway. Its
   status and signed-sync cases start with separate membership fixtures.
 - `test-three-labels.cjs` checks three label shapes, duplicate submissions,
-  the 64-row sealed receipt and refusal of a 65th row.
+  the 64-row sealed receipt and refusal of a 65th row, a batch past 64
+  refused whole, and 64 rows with four Qwen suppliers in one receipt.
 - `test-roster.cjs` exercises three enrollments, required release gates,
   pending records, approval failure diagnostics, receipt replacement and the
   locked rollback flow, including staged unset. Its `testReleaseFaultMatrix`
@@ -343,3 +437,9 @@ node wire.cjs && node test-pair.cjs && node test-pair-cli.cjs && node test-three
   or helper, then exercise recovery before and after the writer finishes.
   A prefixed transport also delays startup until after recovery. A separate
   case changes the digest on re-import and checks the live-value recovery.
+  `testBatchAndQwen` runs manifest shapes, a three-box batch, all-or-nothing
+  failures, mismatched activations, the configuration field, `--suppliers`
+  with every resolution failure and the exact value bytes, the list carried
+  by later stages, the health `audio` field, rollback with and without the
+  list, a live-value recovery with the list, and the release host's list
+  rules called directly.
