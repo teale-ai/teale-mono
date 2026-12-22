@@ -1664,3 +1664,137 @@ async fn a_waiting_note_with_a_short_or_long_upload_is_invalid_audio() {
     assert_eq!(slot.available_permits(), 1);
     assert_eq!(peer.calls.load(Ordering::SeqCst), 0);
 }
+
+/// The notes over 4 MiB in progress on `grant`'s counter.
+fn large(grant: &AudioGrant) -> usize {
+    let large = LARGE.lock().unwrap();
+    let counter = Arc::as_ptr(&grant.slot) as usize;
+    large.get(&counter).copied().unwrap_or(0)
+}
+
+#[tokio::test(start_paused = true)]
+async fn two_large_notes_are_in_progress_per_counter_and_a_third_is_refused_unread() {
+    let lines = NoteLines::default();
+    let _log = tracing::subscriber::set_default(lines.clone());
+    let slot = Arc::new(Semaphore::new(6));
+    let (grant, peer, _sender, _active) = member_on(&slot, 0);
+    let (other, other_peer, _other_sender, _other_active) = member_on(&slot, 0);
+    // The pilot's notes count like any other's.
+    let (mut pilot, pilot_peer, _pilot_sender) = setup(0);
+    Arc::get_mut(&mut pilot).unwrap().slot = slot.clone();
+    let bodies = Bodies::default();
+    let mut notes = vec![
+        note(&pilot, &bodies, LINE_BODY + 1, None, None).await,
+        note(&grant, &bodies, MAX_BODY, None, None).await,
+    ];
+    assert_eq!(large(&grant), 2);
+    // A third is refused at once, unread; a small note sent with it is
+    // admitted, and so is a note of exactly 4 MiB.
+    let (third, small) = tokio::join!(
+        run(request(&other, LINE_BODY + 1, unread())),
+        note(&other, &bodies, 1, None, None),
+    );
+    assert_eq!(third, unavailable());
+    assert_eq!(lines.take(), [LINE_FULL]);
+    notes.push(small);
+    notes.push(note(&other, &bodies, LINE_BODY, None, None).await);
+    assert_eq!(slot.available_permits(), 2);
+    assert_eq!(waiting(&other), [0, 0]);
+    assert_eq!(large(&grant), 2);
+    // Another counter's large notes are counted apart.
+    let (apart, apart_peer, _apart_sender, _apart_active) =
+        member_on(&Arc::new(Semaphore::new(1)), 0);
+    notes.push(note(&apart, &bodies, LINE_BODY + 1, None, None).await);
+    assert_eq!((large(&apart), large(&grant)), (1, 2));
+    // When one large note ends, the next is admitted, and a third is refused.
+    let first = notes.remove(0);
+    first.abort();
+    assert!(first.await.unwrap_err().is_cancelled());
+    assert_eq!(large(&grant), 1);
+    notes.push(note(&other, &bodies, LINE_BODY + 1, None, None).await);
+    assert_eq!(large(&grant), 2);
+    assert_eq!(
+        run(request(&pilot, MAX_BODY, unread())).await,
+        unavailable()
+    );
+    assert_eq!(lines.take(), [LINE_FULL]);
+    for note in notes {
+        note.abort();
+        assert!(note.await.unwrap_err().is_cancelled());
+    }
+    assert_eq!((large(&grant), large(&apart)), (0, 0));
+    assert_eq!((slot.available_permits(), bodies.live()), (6, 0));
+    for peer in [peer, other_peer, pilot_peer, apart_peer] {
+        assert_eq!(peer.calls.load(Ordering::SeqCst), 0);
+    }
+    assert!(lines.take().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_large_note_gives_its_count_back_by_its_answer_its_caller_leaving_or_revocation() {
+    let forbidden = (StatusCode::FORBIDDEN, json!({"error":"denied"}));
+    let invalid = (
+        StatusCode::UNPROCESSABLE_ENTITY,
+        json!({"error":"invalid_audio"}),
+    );
+    for case in ["answer", "caller gone", "dropped", "revoked", "sigusr1"] {
+        let lines = NoteLines::default();
+        let _log = tracing::subscriber::set_default(lines.clone());
+        let slot = Arc::new(Semaphore::new(3));
+        let (grant, peer, sender, _active) = member_on(&slot, 0);
+        let (next, next_peer, _next_sender, _next_active) = member_on(&slot, 0);
+        let bodies = Bodies::default();
+        // Its upload of zeros arrives on `release`; the container check then
+        // answers.
+        let (started, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+        let (signal, gate) = (started.clone(), release.clone());
+        let zeros = Bytes::from(vec![0; LINE_BODY + 1]);
+        let gated = Body::from_stream(stream::once(async move {
+            signal.notify_one();
+            gate.notified().await;
+            Ok::<_, io::Error>(zeros)
+        }));
+        let (gone, caller) = watch::channel(());
+        let mut req = request(&grant, LINE_BODY + 1, gated);
+        req.extensions_mut().insert(CallerGone(caller));
+        let ending = tokio::spawn(run(req));
+        time::timeout(STARTUP_BUDGET, started.notified())
+            .await
+            .unwrap();
+        let held = note(&next, &bodies, LINE_BODY + 1, None, None).await;
+        assert_eq!(large(&grant), 2, "{case}");
+        assert_eq!(
+            run(request(&next, LINE_BODY + 1, unread())).await,
+            unavailable()
+        );
+        assert_eq!(lines.take(), [LINE_FULL], "{case}");
+        match case {
+            "answer" => release.notify_one(),
+            "caller gone" => drop(gone),
+            "dropped" => ending.abort(),
+            "revoked" => sender.send(()).unwrap(),
+            // What the SIGUSR1 task does to every grant's lifetime.
+            _ => drop(sender),
+        }
+        let ended = ending.await;
+        match case {
+            "answer" => assert_eq!(ended.unwrap(), invalid),
+            "caller gone" => assert_eq!(ended.unwrap(), unavailable()),
+            "dropped" => assert!(ended.unwrap_err().is_cancelled()),
+            _ => assert_eq!(ended.unwrap(), forbidden, "{case}"),
+        }
+        assert_eq!(large(&grant), 1, "{case}");
+        let admitted = note(&next, &bodies, LINE_BODY + 1, None, None).await;
+        assert_eq!(large(&grant), 2, "{case}");
+        for note in [held, admitted] {
+            note.abort();
+            assert!(note.await.unwrap_err().is_cancelled());
+        }
+        assert_eq!(large(&grant), 0, "{case}");
+        assert_eq!((slot.available_permits(), bodies.live()), (3, 0), "{case}");
+        for peer in [&peer, &next_peer] {
+            assert_eq!(peer.calls.load(Ordering::SeqCst), 0, "{case}");
+        }
+        assert!(lines.take().is_empty(), "{case}");
+    }
+}

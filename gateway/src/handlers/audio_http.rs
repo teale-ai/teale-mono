@@ -45,6 +45,9 @@ const LINE_BODY: usize = 4 << 20;
 const MAX_WAITING: usize = 8;
 const MAX_WAITING_PER_GRANT: usize = 2;
 const MAX_WAIT: Duration = Duration::from_secs(30);
+/// At most this many notes over `LINE_BODY` are in progress for one counter:
+/// each holds its whole upload, up to `MAX_BODY`.
+const LARGE_NOTES: usize = 2;
 
 #[derive(Clone)]
 pub(crate) struct AudioGrants(pub Arc<[Arc<AudioGrant>]>);
@@ -71,6 +74,7 @@ pub(crate) struct AudioGrant {
 struct NoteSlots {
     _aggregate: OwnedSemaphorePermit,
     _pilot: Option<OwnedSemaphorePermit>,
+    _large: Option<Large>,
 }
 
 /// Notes waiting for a slot, counted for each counter and for each grant by
@@ -129,6 +133,45 @@ impl Drop for Place {
                 if *count.get() == 0 {
                     count.remove();
                 }
+            }
+        }
+    }
+}
+
+/// Notes over `LINE_BODY` in progress, counted for each counter by the
+/// address of its `Arc`, which each count holds; a count that returns to 0 is
+/// removed.
+static LARGE: std::sync::Mutex<BTreeMap<usize, usize>> = std::sync::Mutex::new(BTreeMap::new());
+
+/// A large note's count, given back with its slot.
+struct Large(Arc<Semaphore>);
+
+impl Large {
+    /// The count of a note over `LINE_BODY`, `None` for a smaller note, or,
+    /// with `LARGE_NOTES` in progress, the 503 of a large note with no slot.
+    fn take(grant: &AudioGrant, length: usize) -> Result<Option<Self>, Failure> {
+        if length <= LINE_BODY {
+            return Ok(None);
+        }
+        let mut large = LARGE.lock().unwrap_or_else(|e| e.into_inner());
+        let count = large.entry(Arc::as_ptr(&grant.slot) as usize).or_default();
+        if *count >= LARGE_NOTES {
+            drop(large);
+            tracing::warn!("audio note: line full");
+            return Err(Failure::Unavailable);
+        }
+        *count += 1;
+        Ok(Some(Self(grant.slot.clone())))
+    }
+}
+
+impl Drop for Large {
+    fn drop(&mut self) {
+        let mut large = LARGE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Entry::Occupied(mut count) = large.entry(Arc::as_ptr(&self.0) as usize) {
+            *count.get_mut() -= 1;
+            if *count.get() == 0 {
+                count.remove();
             }
         }
     }
@@ -362,6 +405,8 @@ async fn handle(mut req: Request, permit: Permit) -> Result<Response, Failure> {
         .map(|s| s.clone().try_acquire_owned())
         .transpose()
         .map_err(|_| Failure::Unavailable)?;
+    // Counted before the slot, so that a refused large note never holds one.
+    let large = Large::take(grant, permit.length)?;
     // A note that finds no free slot may take a place in the line instead.
     let aggregate = match grant.slot.clone().try_acquire_owned() {
         Ok(aggregate) => Ok(aggregate),
@@ -406,6 +451,7 @@ async fn handle(mut req: Request, permit: Permit) -> Result<Response, Failure> {
         let slot = Arc::new(NoteSlots {
             _aggregate: aggregate,
             _pilot: pilot,
+            _large: large,
         });
         grant.check()?;
         media::check_ogg(&ogg)
