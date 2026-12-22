@@ -14,7 +14,7 @@ use teale_protocol::audio::{
     qwen_auto_language, qwen_knows_whisper_language, Failure as PeerFailure, Service,
 };
 use tokio::{
-    sync::{watch, Mutex},
+    sync::{watch, Notify},
     time::Instant,
 };
 use x25519_dalek::{PublicKey, SharedSecret, StaticSecret};
@@ -25,6 +25,9 @@ const SETUP: Duration = Duration::from_secs(5);
 const IN_FLIGHT: Duration = Duration::from_secs(20);
 /// Allow a one-second model reply and another second for relay overhead.
 const REASK_FLOOR: Duration = Duration::from_secs(2);
+/// The longest wait for a turn at a Mac. The ask then ends as an ask at a
+/// busy Mac ended before turns.
+pub(crate) const TURN_WAIT: Duration = Duration::from_secs(120);
 
 /// A supplier's node ID and exchange public key from trusted enrollment.
 pub(crate) struct Supplier {
@@ -43,6 +46,185 @@ pub(crate) struct Pool {
     pub relay: RelayHandle,
     pub identity: StaticSecret,
     pub empty_reasks: u8,
+    pub turns: Turns,
+}
+
+/// Turns at the Macs, first come, first served: one session per Mac across
+/// services (`per_supplier`) and each service's session cap (`total`),
+/// counted as `attempt` counts them. A window keeps its turn while it asks
+/// the same Mac again and gives it back before it waits for another.
+#[derive(Default)]
+pub(crate) struct Turns(parking_lot::Mutex<Line>);
+
+#[derive(Default)]
+struct Line {
+    /// Each turn given: the Mac, and the service as the session cap counts it.
+    held: Vec<(String, Service)>,
+    /// In arrival order.
+    waiting: Vec<Waiter>,
+    arrivals: u64,
+    /// The notes that have logged their first wait, while they last.
+    noted: Vec<watch::Receiver<()>>,
+}
+
+struct Waiter {
+    arrival: u64,
+    service: Service,
+    limits: Limits,
+    /// In route order.
+    macs: Vec<String>,
+    given: Option<String>,
+    wake: Arc<Notify>,
+}
+
+impl Line {
+    fn free(&self, mac: &str, service: Service, limits: Limits) -> bool {
+        self.held.iter().filter(|(held, _)| held == mac).count() < limits.per_supplier
+            && self
+                .held
+                .iter()
+                .filter(|(_, held)| *held == service.profile())
+                .count()
+                < limits.total.min(Limits::MAX_ACTIVE)
+    }
+
+    /// Each free turn goes to the first waiter that can take it, at the
+    /// first of its Macs that is free.
+    fn give(&mut self) {
+        for index in 0..self.waiting.len() {
+            let waiter = &self.waiting[index];
+            if waiter.given.is_some() {
+                continue;
+            }
+            let Some(mac) = waiter
+                .macs
+                .iter()
+                .find(|mac| self.free(mac, waiter.service, waiter.limits))
+                .cloned()
+            else {
+                continue;
+            };
+            self.held.push((mac.clone(), waiter.service.profile()));
+            let waiter = &mut self.waiting[index];
+            waiter.given = Some(mac);
+            waiter.wake.notify_one();
+        }
+    }
+
+    fn release(&mut self, mac: &str, service: Service) {
+        if let Some(at) = self
+            .held
+            .iter()
+            .position(|(held, profile)| held == mac && *profile == service)
+        {
+            self.held.swap_remove(at);
+        }
+        self.give();
+    }
+}
+
+/// One window's turn at one Mac, given back when dropped.
+pub(crate) struct Turn<'a> {
+    turns: &'a Turns,
+    mac: String,
+    service: Service,
+}
+
+impl Drop for Turn<'_> {
+    fn drop(&mut self) {
+        self.turns.0.lock().release(&self.mac, self.service);
+    }
+}
+
+/// A window in the line. Dropped, it leaves the line and never takes a turn.
+struct Waiting<'a> {
+    turns: &'a Turns,
+    arrival: u64,
+    wake: Arc<Notify>,
+}
+
+impl<'a> Waiting<'a> {
+    async fn given(&self) -> Turn<'a> {
+        loop {
+            {
+                let mut line = self.turns.0.lock();
+                let at = line
+                    .waiting
+                    .iter()
+                    .position(|w| w.arrival == self.arrival)
+                    .expect("a waiter stays in line until it leaves");
+                if line.waiting[at].given.is_some() {
+                    let waiter = line.waiting.remove(at);
+                    return Turn {
+                        turns: self.turns,
+                        mac: waiter.given.unwrap_or_default(),
+                        service: waiter.service.profile(),
+                    };
+                }
+            }
+            self.wake.notified().await;
+        }
+    }
+}
+
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        let mut line = self.turns.0.lock();
+        let Some(at) = line.waiting.iter().position(|w| w.arrival == self.arrival) else {
+            return;
+        };
+        let waiter = line.waiting.remove(at);
+        if let Some(mac) = waiter.given {
+            line.release(&mac, waiter.service.profile());
+        }
+    }
+}
+
+impl Turns {
+    /// This Mac's turn, if it is free now.
+    pub(crate) fn take(&self, mac: &str, service: Service, limits: Limits) -> Option<Turn<'_>> {
+        let mut line = self.0.lock();
+        line.free(mac, service, limits).then(|| {
+            line.held.push((mac.into(), service.profile()));
+            Turn {
+                turns: self,
+                mac: mac.into(),
+                service: service.profile(),
+            }
+        })
+    }
+
+    fn line_up(&self, macs: Vec<String>, service: Service, limits: Limits) -> Waiting<'_> {
+        let mut line = self.0.lock();
+        line.arrivals += 1;
+        let arrival = line.arrivals;
+        let wake = Arc::new(Notify::new());
+        line.waiting.push(Waiter {
+            arrival,
+            service,
+            limits,
+            macs,
+            given: None,
+            wake: wake.clone(),
+        });
+        line.give();
+        Waiting {
+            turns: self,
+            arrival,
+            wake,
+        }
+    }
+
+    /// True once for each note (its lifetime) that waits.
+    fn first_wait(&self, note: &watch::Receiver<()>) -> bool {
+        let mut line = self.0.lock();
+        line.noted.retain(|seen| seen.has_changed().is_ok());
+        if line.noted.iter().any(|seen| seen.same_channel(note)) {
+            return false;
+        }
+        line.noted.push(note.clone());
+        true
+    }
 }
 
 pub(crate) struct Route {
@@ -73,6 +255,50 @@ impl Route {
             &self.pool.identity,
         )
     }
+
+    /// Waits for the first of `busy` (in route order when several are free
+    /// at once) whose turn is free, and returns it with its turn and the
+    /// time waited. Err(None): no turn within `TURN_WAIT`. Err(Some): the
+    /// note, or every waited Mac's pair, ended first.
+    async fn wait(
+        &self,
+        note: &watch::Receiver<()>,
+        busy: &[usize],
+    ) -> Result<(usize, Turn<'_>, Duration), Option<Failure>> {
+        let start = Instant::now();
+        let turns = &self.pool.turns;
+        if turns.first_wait(note) {
+            tracing::info!("audio note: waited for a Mac");
+        }
+        let macs = busy.iter().map(|&i| self.suppliers[i].id.clone()).collect();
+        let waiting = turns.line_up(macs, self.service, self.limits);
+        let mut ended = note.clone();
+        let paired = async {
+            loop {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                if !busy.iter().any(|&i| (self.eligible)(&self.suppliers[i])) {
+                    return;
+                }
+            }
+        };
+        tokio::select! {
+            biased;
+            _ = ended.changed() => Err(Some(Failure::Denied)),
+            turn = waiting.given() => {
+                let index = busy
+                    .iter()
+                    .copied()
+                    .find(|&i| self.suppliers[i].id == turn.mac)
+                    .expect("a turn at a waited Mac");
+                Ok((index, turn, start.elapsed()))
+            }
+            _ = paired => Err(Some(Failure::Denied)),
+            _ = tokio::time::sleep_until(start + TURN_WAIT) => {
+                tracing::warn!("audio window: no turn");
+                Err(None)
+            }
+        }
+    }
 }
 
 #[async_trait]
@@ -83,11 +309,14 @@ impl AudioPeer for Route {
     /// reply may start another ask at the supplier that answered. A request
     /// lost in flight is sent once more: to the next eligible supplier in
     /// order, else to the same one. One result per window, never two.
+    /// A supplier in another window's turn is passed over while a later one
+    /// is free; when none is, the window waits for the first turn, and the
+    /// wait is not counted in its budget.
     async fn transcribe(&self, pcm: AdmittedPcm<'_>) -> Result<Segment, Failure> {
         if Service::from_grant(pcm.task, pcm.model) != Some(self.service.grant()) {
             return Err(Failure::Denied);
         }
-        let segment = Instant::now()
+        let mut segment = Instant::now()
             + if self.service == Service::QwenAuto {
                 QWEN_AUTO_TIMEOUT
             } else {
@@ -108,7 +337,29 @@ impl AudioPeer for Route {
         let mut reasks = 0;
         // Set until the first actual send of a re-ask, including across setup failures.
         let mut empty_from: Option<(usize, watch::Receiver<()>)> = None;
-        while let Some(index) = order.next().or_else(|| again.take()) {
+        // The turn at the supplier asked last, and the suppliers passed over
+        // because another window held their turn.
+        let mut turn: Option<Turn> = None;
+        let mut busy = Vec::new();
+        loop {
+            let index = match order.next().or_else(|| again.take()) {
+                Some(index) => index,
+                None if busy.is_empty() => break,
+                None => {
+                    // No turn is held while waiting for another.
+                    drop(turn.take());
+                    match self.wait(&pcm.lifetime, &busy).await {
+                        Ok((index, given, waited)) => {
+                            segment += waited;
+                            busy.retain(|&i| i != index);
+                            turn = Some(given);
+                            index
+                        }
+                        Err(None) => break,
+                        Err(Some(failure)) => return Err(failure),
+                    }
+                }
+            };
             let supplier = &self.suppliers[index];
             let source = empty_from.as_ref().map(|(previous, _)| *previous);
             let previous_pair_active = || {
@@ -138,6 +389,20 @@ impl AudioPeer for Route {
             }
             eligible = true;
             let dispatcher = self.dispatcher(supplier).map_err(|_| Failure::Invalid)?;
+            if turn.as_ref().is_none_or(|turn| turn.mac != supplier.id) {
+                drop(turn.take());
+                turn = self
+                    .pool
+                    .turns
+                    .take(&supplier.id, self.service, self.limits);
+                if turn.is_none() {
+                    // Waited for later, unless the Mac's own checks skip it now.
+                    if dispatcher.available(self.service, false) {
+                        busy.push(index);
+                    }
+                    continue;
+                }
+            }
             let active = || (self.eligible)(supplier);
             let setup_end = if reask.is_some() {
                 segment - REASK_FLOOR
@@ -193,6 +458,7 @@ impl AudioPeer for Route {
                     empty_from = Some((index, advert));
                     order = index..self.suppliers.len();
                     again = None;
+                    busy.clear();
                     tokio::task::yield_now().await;
                 }
                 Err(AttemptError::Stop(_)) => return Err(Failure::Unavailable),
@@ -232,9 +498,6 @@ pub(crate) struct QwenFirst {
     pub whisper: Arc<Route>,
     /// Closed by SIGUSR2: from then on no window goes to Qwen.
     pub switch: watch::Receiver<()>,
-    /// One gateway-wide lock: one note is judged at a time, so that a
-    /// judging window never finds both engines held by another one.
-    pub judging: Arc<Mutex<()>>,
 }
 
 /// Text in one of the codes Qwen may name, within the window's size.
@@ -252,14 +515,7 @@ impl QwenFirst {
         verdict: &mut Verdict,
     ) -> Result<(Segment, Option<Engine>), Failure> {
         let lifetime = pcm.lifetime.clone();
-        // First come, first served. The window's budgets start after the
-        // wait, which only the note's own ends cut short.
-        let mut ended = lifetime.clone();
-        let _judging = tokio::select! {
-            biased;
-            _ = ended.changed() => return Err(Failure::Denied),
-            judging = self.judging.lock() => judging,
-        };
+        // Each ask waits for its own Mac's turn and holds no other.
         // The caller or the note is gone: both asks end, nothing more is sent.
         let gone = |result: &Result<Segment, Failure>| {
             matches!(result, Err(Failure::Denied)) && !matches!(lifetime.has_changed(), Ok(false))
