@@ -193,6 +193,33 @@ pub(crate) async fn post_short_note(grant: &Arc<AudioGrant>) -> (StatusCode, ser
     run(request(grant, data.len(), chunks(data))).await
 }
 
+pub(crate) const QWEN_TEST_TOKEN: &str = "disposable-offline-explicit-fixture";
+
+pub(crate) async fn post_qwen_note(
+    grants: &AudioGrants,
+    long: bool,
+) -> (StatusCode, serde_json::Value) {
+    post_qwen_ogg(grants, fixture(PT_DIR, if long { LONG } else { PT[0] })).await
+}
+
+async fn post_qwen_ogg(grants: &AudioGrants, data: Bytes) -> (StatusCode, serde_json::Value) {
+    use teale_protocol::audio::{QWEN_MODEL, QWEN_TASK};
+    let req = Request::builder()
+        .uri(INFERENCE)
+        .method("POST")
+        .header("authorization", format!("Bearer {QWEN_TEST_TOKEN}"))
+        .header("teale-task", QWEN_TASK)
+        .header("teale-model", QWEN_MODEL)
+        .header("teale-language", "zh")
+        .header("teale-max-cost", "0")
+        .header("content-type", "audio/ogg")
+        .header("content-length", data.len())
+        .extension(grants.clone())
+        .body(chunks(data))
+        .unwrap();
+    run(req).await
+}
+
 #[tokio::test]
 async fn pinned_portuguese_ogg_reaches_inference_and_returns_one_free_result() {
     let (grant, peer, _sender) = setup(0);
@@ -609,6 +636,127 @@ async fn cleaned_empty_windows_use_no_language_or_note_bytes() {
     assert_eq!(note.text.len(), MAX_TEXT);
 }
 
+/// A Qwen supplier: window n (from 1) reads "第n段。" in zh. It keeps the
+/// size of each window.
+#[derive(Default)]
+struct Mandarin(std::sync::Mutex<Vec<usize>>);
+
+#[async_trait]
+impl AudioPeer for Mandarin {
+    async fn transcribe(&self, w: AdmittedPcm<'_>) -> Result<Segment, Failure> {
+        use teale_protocol::audio::{QWEN_MODEL, QWEN_TASK};
+        assert!(w.task == QWEN_TASK && w.model == QWEN_MODEL && w.max_cost == 0);
+        let mut windows = self.0.lock().unwrap();
+        windows.push(w.pcm.len());
+        Ok(Segment::Speech {
+            text: format!("第{}段。", windows.len()),
+            language: "zh".into(),
+        })
+    }
+}
+
+/// `setup` for the Qwen service, its bearer `QWEN_TEST_TOKEN`.
+fn qwen_setup() -> (Arc<AudioGrant>, Arc<Mandarin>, watch::Sender<()>) {
+    use teale_protocol::audio::{QWEN_MODEL, QWEN_TASK};
+    let peer = Arc::new(Mandarin::default());
+    let (sender, lifetime) = watch::channel(());
+    let grant = Arc::new(AudioGrant {
+        verifier: Sha256::digest(QWEN_TEST_TOKEN).into(),
+        scope: "audio-transcription".into(),
+        task: QWEN_TASK.into(),
+        model: QWEN_MODEL.into(),
+        max_cost: 0,
+        access: Access::Pilot(Instant::now() + Duration::from_secs(900)),
+        lifetime,
+        slot: Arc::new(Semaphore::new(1)),
+        pilot_slot: None,
+        peer: peer.clone(),
+    });
+    (grant, peer, sender)
+}
+
+/// The first `samples` (48 kHz) of the pinned long note: its whole pages,
+/// then the 20 ms packets of the next page that reach the end, on a last
+/// page whose granule trims the rest, as its encoder ends the note.
+fn long_note_prefix(samples: u64) -> Bytes {
+    let data = fixture(LONG_DIR, LONG);
+    let end = u64::from(u16::from_le_bytes([data[38], data[39]])) + samples;
+    let (mut pos, mut granule) = (0, 0);
+    loop {
+        let laces = &data[pos + 27..pos + 27 + usize::from(data[pos + 26])];
+        let body = pos + 27 + laces.len();
+        let size: usize = laces.iter().map(|&n| usize::from(n)).sum();
+        let page_end = u64::from_le_bytes(data[pos + 6..pos + 14].try_into().unwrap());
+        if page_end < end {
+            (pos, granule) = (body + size, page_end);
+            continue;
+        }
+        let (mut kept, mut bytes, mut packets) = (0, 0, 0);
+        while packets < (end - granule).div_ceil(960) {
+            bytes += usize::from(laces[kept]);
+            packets += u64::from(laces[kept] < 255);
+            kept += 1;
+        }
+        let mut note = data[..pos + 27].to_vec();
+        note[pos + 5] |= 4;
+        note[pos + 6..pos + 14].copy_from_slice(&end.to_le_bytes());
+        note[pos + 26] = kept as u8;
+        note.extend_from_slice(&laces[..kept]);
+        note.extend_from_slice(&data[body..body + bytes]);
+        set_page_checksum(&mut note[pos..]);
+        return note.into();
+    }
+}
+
+#[tokio::test]
+async fn a_31_12_s_mandarin_note_is_joined_without_a_space_and_a_v1_note_with_one() {
+    // 31.12 s: windows of 16.00 s and 15.12 s.
+    let note = long_note_prefix(1_493_760);
+    let (grant, peer, _sender) = qwen_setup();
+    let (status, result) = post_qwen_ogg(&AudioGrants(Arc::from([grant])), note.clone()).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        result,
+        json!({"status":"ok","text":"第1段。第2段。","language":"zh","cost":0})
+    );
+    assert_eq!(*peer.0.lock().unwrap(), [512_000, 483_840]);
+    let (grant, peer, _sender) = setup(7);
+    let (status, result) = run(request(&grant, note.len(), chunks(note))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        result,
+        json!({"status":"ok","text":"segment-0 segment-1","language":"pt","cost":0})
+    );
+    assert_eq!(peer.samples.load(Ordering::SeqCst), 497_920);
+    reaped(&grant).await;
+}
+
+#[tokio::test]
+async fn the_note_length_limit_counts_a_separator_for_v1_and_none_for_mandarin() {
+    let tone = tone(200.0);
+    let pcm = window(10, |frame, sample| {
+        (frame + 1) as f64 * 400.0 * tone(frame, sample)
+    });
+    let (v1, _, _v1_sender) = setup(0);
+    let (qwen, _, _qwen_sender) = qwen_setup();
+    for (grant, joined) in [(&v1, "x Olá."), (&qwen, "x第1段。")] {
+        // Room for exactly one window and its separator, then one byte less.
+        let room = joined.len() - 1;
+        let mut note = Note {
+            text: "x".repeat(MAX_TEXT - room),
+            ..Default::default()
+        };
+        note.submit(&pcm, grant, &grant.lifetime).await.unwrap();
+        assert!(note.text.len() == MAX_TEXT && note.text.ends_with(joined));
+        note.text = "x".repeat(MAX_TEXT - room + 1);
+        assert_eq!(
+            note.submit(&pcm, grant, &grant.lifetime).await,
+            Err(Failure::Unavailable)
+        );
+        assert_eq!(note.text.len(), MAX_TEXT - room + 1);
+    }
+}
+
 #[tokio::test]
 async fn peer_no_speech_is_skipped_wherever_it_falls() {
     let (grant, peer, _sender) = setup(8);
@@ -932,4 +1080,47 @@ async fn audio_pool_rejects_excess_pilot_and_member_notes_before_reading_the_bod
     assert!(second.await.unwrap_err().is_cancelled());
     assert_eq!(aggregate.available_permits(), 2);
     assert_eq!(pilot_limit.available_permits(), 1);
+}
+
+#[tokio::test]
+async fn admission_binds_requester_grant_to_exact_model_and_language() {
+    use teale_protocol::audio::{QWEN_MODEL, QWEN_TASK};
+    for explicit_grant in [false, true] {
+        let (mut grant, _, alive) = setup(0);
+        if explicit_grant {
+            let policy = Arc::get_mut(&mut grant).unwrap();
+            policy.task = QWEN_TASK.into();
+            policy.model = QWEN_MODEL.into();
+        }
+        for (task, model, languages, explicit_request) in [
+            (TASK, MODEL, vec![], Some(false)),
+            (QWEN_TASK, QWEN_MODEL, vec!["zh"], Some(true)),
+            (TASK, QWEN_MODEL, vec!["zh"], None),
+            (QWEN_TASK, MODEL, vec!["zh"], None),
+            (TASK, MODEL, vec!["zh"], None),
+            (QWEN_TASK, QWEN_MODEL, vec![], None),
+            (QWEN_TASK, QWEN_MODEL, vec!["auto"], None),
+            (QWEN_TASK, QWEN_MODEL, vec!["zh", "zh"], None),
+        ] {
+            let mut req = request(&grant, 2, Body::empty());
+            let headers = req.headers_mut();
+            headers.insert("teale-task", HeaderValue::from_static(task));
+            headers.insert("teale-model", HeaderValue::from_static(model));
+            for value in languages {
+                headers.append("teale-language", HeaderValue::from_static(value));
+            }
+            let expected = explicit_request == Some(explicit_grant);
+            assert_eq!(
+                admit(&mut req),
+                if expected {
+                    Ok(true)
+                } else {
+                    Err(Failure::Denied)
+                }
+            );
+            assert_eq!(req.extensions().get::<Permit>().is_some(), expected);
+        }
+        drop(alive);
+        assert_eq!(grant.check(), Err(Failure::Denied));
+    }
 }

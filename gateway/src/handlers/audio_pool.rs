@@ -9,7 +9,7 @@ use crate::{registry::Registry, relay_client::RelayHandle, scheduler::Scheduler}
 use async_trait::async_trait;
 use std::{collections::HashMap, sync::Arc, time::Duration};
 use subtle::ConstantTimeEq;
-use teale_protocol::audio::Failure as PeerFailure;
+use teale_protocol::audio::{Failure as PeerFailure, Service};
 use tokio::{sync::watch, time::Instant};
 use x25519_dalek::{PublicKey, SharedSecret, StaticSecret};
 
@@ -36,11 +36,13 @@ pub(crate) struct Pool {
     pub scheduler: Arc<Scheduler>,
     pub relay: RelayHandle,
     pub identity: StaticSecret,
-    pub limits: Limits,
     pub empty_reasks: u8,
 }
 
 pub(crate) struct Route {
+    pub service: Service,
+    /// Sized from this service's routes alone; another service never changes it.
+    pub limits: Limits,
     pub pool: Arc<Pool>,
     /// The primary first, then the backups in order.
     pub suppliers: Vec<Supplier>,
@@ -75,10 +77,12 @@ impl AudioPeer for Route {
     /// lost in flight is sent once more: to the next eligible supplier in
     /// order, else to the same one. One result per window, never two.
     async fn transcribe(&self, pcm: AdmittedPcm<'_>) -> Result<Segment, Failure> {
+        if Service::from_grant(pcm.task, pcm.model) != Some(self.service) {
+            return Err(Failure::Denied);
+        }
         let segment = Instant::now() + WINDOW_TIMEOUT;
-        let window = AuthorizedWindow::from_admission(
-            pcm.task,
-            pcm.model,
+        let window = AuthorizedWindow::for_service(
+            self.service,
             pcm.max_cost,
             pcm.pcm,
             pcm.lifetime.clone(),
@@ -140,7 +144,7 @@ impl AudioPeer for Route {
                 in_flight: resend.then_some(IN_FLIGHT),
             };
             let result = dispatcher
-                .attempt(&window, budget, self.pool.limits, &active, reask.as_ref())
+                .attempt(&window, budget, self.limits, &active, reask.as_ref())
                 .await;
             if reask.is_some_and(|ask| ask.sent.into_inner()) {
                 reasks += 1;
@@ -158,7 +162,11 @@ impl AudioPeer for Route {
                     return Err(Failure::Unavailable);
                 }
                 Err(AttemptError::Denied) => return Err(Failure::Denied),
-                Err(AttemptError::Stop(_)) if empty_from.is_some() => {
+                // Legacy Whisper preserves an earlier empty answer on setup failure.
+                // An explicit request must surface a rejected session policy.
+                Err(AttemptError::Stop(_))
+                    if empty_from.is_some() && self.service == Service::Whisper =>
+                {
                     tracing::warn!("audio empty window: re-ask session failed before send");
                     return Ok(Segment::NoSpeech);
                 }

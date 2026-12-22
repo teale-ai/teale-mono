@@ -17,7 +17,8 @@ use std::time::Duration;
 use serde::de::{Deserialize, Deserializer, Error as _, MapAccess, Visitor};
 use serde_json::value::RawValue;
 
-pub const USAGE: &str = "usage: teale transcribe FILE [--json]";
+pub const USAGE: &str =
+    "usage: teale transcribe FILE [--json] [--model qwen3-asr-1.7b-8bit --language zh]";
 
 const ENDPOINT: &str = "https://gateway.teale.com/v1/chat/completions";
 const MAX_FILE: u64 = 64 * 1024 * 1024;
@@ -31,6 +32,15 @@ const TIMER_SLACK: Duration = Duration::from_secs(1);
 
 const CREDENTIAL_DIRS: [&str; 2] = ["etc", "boxboxbox"];
 const CREDENTIAL_NAME: &str = "teale-audio-transcription.credential";
+
+const QWEN_MODEL: &str = "qwen3-asr-1.7b-8bit";
+const QWEN_CREDENTIAL: &str = "teale-audio-qwen3-asr-1.7b-8bit.credential";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Selection {
+    Auto,
+    QwenMandarin,
+}
 
 pub const NO_SPEECH: i32 = 2;
 
@@ -118,12 +128,12 @@ pub async fn main(args: &[OsString]) -> i32 {
         return 0;
     }
     let outcome = within(DEADLINE, async {
-        let (path, json) = parse_args(args)?;
+        let (path, json, selection) = parse_args(args)?;
         let policy = tokio::task::spawn_blocking(production_policy)
             .await
             .map_err(|_| Unavailable)??;
         let endpoint = production_endpoint()?;
-        exchange(&path, policy, &endpoint, |file: &File| {
+        exchange(&path, selection, policy, &endpoint, |file: &File| {
             file.try_clone().map_err(|_| Invalid)
         })
         .await
@@ -160,38 +170,50 @@ fn finish(outcome: Result<(Record, bool), Failure>, out: &mut dyn Write) -> i32 
     }
 }
 
-fn parse_args(args: &[OsString]) -> Result<(Vec<u8>, bool), Failure> {
-    let json = match args.len() {
-        1 => false,
-        2 if args[1] == "--json" => true,
+fn parse_args(args: &[OsString]) -> Result<(Vec<u8>, bool, Selection), Failure> {
+    let mut words = args.iter();
+    let mut path = None;
+    let (mut json, mut model, mut language) = (false, false, false);
+    while let Some(word) = words.next() {
+        match word.as_bytes() {
+            b"--json" if !json => json = true,
+            b"--model" if !model && words.next().is_some_and(|v| v == QWEN_MODEL) => model = true,
+            b"--language" if !language && words.next().is_some_and(|v| v == "zh") => {
+                language = true
+            }
+            bytes if bytes.starts_with(b"/") && path.is_none() => path = Some(bytes.to_vec()),
+            _ => return Err(Invalid),
+        }
+    }
+    let path = path.ok_or(Invalid)?;
+    let selection = match (model, language) {
+        (true, true) => Selection::QwenMandarin,
+        (false, false) if args[0].as_bytes() == path => Selection::Auto,
         _ => return Err(Invalid),
     };
-    let path = args[0].as_bytes().to_vec();
-    if !path.starts_with(b"/")
-        || path.ends_with(b"/")
-        || path.split(|b| *b == b'/').any(|part| part == b"..")
-    {
+    if path.ends_with(b"/") || path.split(|b| *b == b'/').any(|part| part == b"..") {
         return Err(Invalid);
     }
-    Ok((path, json))
+    Ok((path, json, selection))
 }
 
 /// The whole request: grant, file, the POST (sent again while the gateway
 /// drops it), verified reply.
 async fn exchange<R: Read>(
     path: &[u8],
+    selection: Selection,
     policy: CredentialPolicy,
     endpoint: &Endpoint,
     reopen: impl FnOnce(&File) -> Result<R, Failure> + Send + 'static,
 ) -> Result<Record, Failure> {
     let path = path.to_vec();
     let (grant, audio) = tokio::task::spawn_blocking(move || {
-        let grant = read_grant(&policy)?;
+        let grant = read_grant(&policy, selection)?;
         read_audio(&path, reopen).map(|audio| (grant, audio))
     })
     .await
     .map_err(|_| Unavailable)??;
-    post(endpoint, &grant, audio).await
+    post(endpoint, &grant, audio, selection).await
 }
 
 // ---------------------------------------------------------------- credential
@@ -328,7 +350,7 @@ fn reopen(handle: &File) -> Result<File, Failure> {
     handle.try_clone().map_err(|_| Invalid)
 }
 
-fn read_grant(policy: &CredentialPolicy) -> Result<Grant, Failure> {
+fn read_grant(policy: &CredentialPolicy, selection: Selection) -> Result<Grant, Failure> {
     let base = policy.base.as_os_str().as_bytes();
     let mut dir = open_path(base, DIR_FLAGS)?;
     check_parent(&dir, policy.dir_owner, None)?;
@@ -337,7 +359,11 @@ fn read_grant(policy: &CredentialPolicy) -> Result<Grant, Failure> {
         let provisioning = (name == "boxboxbox").then_some(policy.agent_gid);
         check_parent(&dir, policy.dir_owner, provisioning)?;
     }
-    let handle = open_at(&dir, CREDENTIAL_NAME.as_bytes(), LEAF_FLAGS)?;
+    let name = match selection {
+        Selection::Auto => CREDENTIAL_NAME,
+        Selection::QwenMandarin => QWEN_CREDENTIAL,
+    };
+    let handle = open_at(&dir, name.as_bytes(), LEAF_FLAGS)?;
     check_credential(&handle, policy)?;
     let mut source = reopen(&handle)?;
     let raw = read_at_most(&mut source, 45)?;
@@ -603,7 +629,12 @@ fn render(record: &Record, json: bool) -> String {
     }
 }
 
-async fn post(endpoint: &Endpoint, grant: &Grant, audio: Vec<u8>) -> Result<Record, Failure> {
+async fn post(
+    endpoint: &Endpoint,
+    grant: &Grant,
+    audio: Vec<u8>,
+    selection: Selection,
+) -> Result<Record, Failure> {
     use reqwest::header::{HeaderValue, ACCEPT, AUTHORIZATION, CONTENT_TYPE};
     let mut bearer = HeaderValue::from_str(&format!("Bearer {}", grant.0)).map_err(|_| Invalid)?;
     bearer.set_sensitive(true);
@@ -615,11 +646,18 @@ async fn post(endpoint: &Endpoint, grant: &Grant, audio: Vec<u8>) -> Result<Reco
         .header(AUTHORIZATION, bearer)
         .header("Idempotency-Key", uuid::Uuid::new_v4().to_string())
         .header("Teale-Max-Cost", "0")
-        .header("Teale-Task", "audio.transcribe.v1")
-        .header("Teale-Model", "teale/audio-auto")
         .header(CONTENT_TYPE, "audio/ogg")
         .header(ACCEPT, "application/json")
         .body(audio);
+    let request = match selection {
+        Selection::Auto => request
+            .header("Teale-Task", "audio.transcribe.v1")
+            .header("Teale-Model", "teale/audio-auto"),
+        Selection::QwenMandarin => request
+            .header("Teale-Task", "audio.transcribe.v2")
+            .header("Teale-Model", QWEN_MODEL)
+            .header("Teale-Language", "zh"),
+    };
     // Budget from the first send, including failed attempts and backoff.
     // Reserve time to connect. A live transcription can take much longer
     // than the retry window and remains subject to the command deadline.
@@ -639,12 +677,12 @@ async fn post(endpoint: &Endpoint, grant: &Grant, audio: Vec<u8>) -> Result<Reco
             // A body not read in time counts as unavailable.
             Ok(response) if matches!(response.status().as_u16(), 502..=504) => {
                 let limit = proxy_read_limit(tokio::time::Instant::now(), deadline, delay);
-                match tokio::time::timeout_at(limit, read_reply(response, tries)).await {
+                match tokio::time::timeout_at(limit, read_reply(response, tries, selection)).await {
                     Ok(Err(Unavailable)) | Err(_) => {}
                     Ok(reply) => return reply,
                 }
             }
-            Ok(response) => return read_reply(response, tries).await,
+            Ok(response) => return read_reply(response, tries, selection).await,
             Err(error) if dropped_request(&error) => {}
             Err(_) => return Err(Unavailable),
         }
@@ -755,7 +793,11 @@ fn json_media_type(value: &str) -> bool {
     )
 }
 
-async fn read_reply(mut response: reqwest::Response, tries: u32) -> Result<Record, Failure> {
+async fn read_reply(
+    mut response: reqwest::Response,
+    tries: u32,
+    selection: Selection,
+) -> Result<Record, Failure> {
     let status = response.status().as_u16();
     if (300..400).contains(&status) {
         return Err(Unavailable);
@@ -796,7 +838,7 @@ async fn read_reply(mut response: reqwest::Response, tries: u32) -> Result<Recor
     if length.is_some_and(|n| n != data.len()) {
         return Err(Unavailable);
     }
-    parse_reply(status, &data, tries)
+    parse_reply(status, &data, tries, selection)
 }
 
 /// A flat JSON object with no duplicate keys; values kept raw.
@@ -875,7 +917,12 @@ fn language_tag(tag: &str) -> bool {
         && parts.all(|p| (1..=8).contains(&p.len()) && p.bytes().all(|b| b.is_ascii_alphanumeric()))
 }
 
-fn parse_reply(status: u16, data: &[u8], tries: u32) -> Result<Record, Failure> {
+fn parse_reply(
+    status: u16,
+    data: &[u8],
+    tries: u32,
+    selection: Selection,
+) -> Result<Record, Failure> {
     let text = std::str::from_utf8(data).map_err(|_| Unavailable)?;
     let record: RawObject = serde_json::from_str(text).map_err(|_| Unavailable)?;
     if !(200..300).contains(&status) {
@@ -913,7 +960,9 @@ fn parse_reply(status: u16, data: &[u8], tries: u32) -> Result<Record, Failure> 
             tries,
         });
     }
-    let language = record.string("language").filter(|tag| language_tag(tag));
+    let language = record
+        .string("language")
+        .filter(|tag| language_tag(tag) && (selection == Selection::Auto || tag == "zh"));
     match (state.as_deref(), body, language) {
         (Some("ok"), Some(body), Some(language)) => Ok(Record {
             no_speech: false,

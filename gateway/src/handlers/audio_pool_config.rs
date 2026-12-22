@@ -19,6 +19,8 @@ pub(super) struct SupplierPin {
 pub(super) struct PinSettings {
     pub pin_id: String,
     pub requesters: Vec<Requester>,
+    #[serde(default)]
+    pub qwen_mandarin_requesters: Vec<QwenRequester>,
     #[serde(default = "one")]
     pub per_supplier_limit: usize,
 }
@@ -34,6 +36,16 @@ pub(super) struct Requester {
     pub grant_sha256: String,
     #[serde(default)]
     pub fallback_suppliers: Vec<SupplierPin>,
+}
+
+/// A separate bearer and complete, ordered list of locally approved PIN suppliers.
+/// The pilot primary and the requester's Whisper backups are never inherited.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct QwenRequester {
+    pub device_id: String,
+    pub grant_sha256: String,
+    pub suppliers: Vec<SupplierPin>,
 }
 
 pub(super) fn decode(value: &str) -> anyhow::Result<[u8; 32]> {
@@ -53,19 +65,36 @@ impl PinSettings {
         let config: Self = serde_json::from_slice(raw)
             .map_err(|_| anyhow::anyhow!("invalid private audio configuration"))?;
         anyhow::ensure!(uuid::Uuid::parse_str(&config.pin_id)?.to_string() == config.pin_id);
-        anyhow::ensure!((1..=64).contains(&config.requesters.len()));
+        anyhow::ensure!(
+            (1..=64).contains(&(config.requesters.len() + config.qwen_mandarin_requesters.len()))
+        );
         anyhow::ensure!(config.per_supplier_limit == 1, UnsupportedSupplierLimit);
         let primary_id = decode(&primary.supplier_id)?;
         let mut hosts = HashMap::from([(primary_id, decode(&primary.supplier_public_hex)?)]);
-        let mut clients = HashSet::new();
         let mut grants = HashSet::from([pilot]);
-        for requester in &config.requesters {
-            let device = decode(&requester.device_id)?;
-            anyhow::ensure!(hex::encode(device) == requester.device_id && clients.insert(device));
-            anyhow::ensure!(grants.insert(decode(&requester.grant_sha256)?));
-            anyhow::ensure!(requester.fallback_suppliers.len() < MAX_SUPPLIERS);
-            let mut route = HashSet::from([primary_id]);
-            for backup in &requester.fallback_suppliers {
+        let mut policies = HashSet::new();
+        let whisper = config
+            .requesters
+            .iter()
+            .map(|r| (false, &r.device_id, &r.grant_sha256, &r.fallback_suppliers));
+        let qwen = config
+            .qwen_mandarin_requesters
+            .iter()
+            .map(|r| (true, &r.device_id, &r.grant_sha256, &r.suppliers));
+        for (explicit, device_id, grant_sha256, suppliers) in whisper.chain(qwen) {
+            let device = decode(device_id)?;
+            anyhow::ensure!(
+                hex::encode(device) == *device_id && policies.insert((explicit, device))
+            );
+            anyhow::ensure!(grants.insert(decode(grant_sha256)?));
+            let mut route = if explicit {
+                anyhow::ensure!((1..=MAX_SUPPLIERS).contains(&suppliers.len()));
+                HashSet::new()
+            } else {
+                anyhow::ensure!(suppliers.len() < MAX_SUPPLIERS);
+                HashSet::from([primary_id])
+            };
+            for backup in suppliers {
                 let id = decode(&backup.supplier_id)?;
                 let key = decode(&backup.supplier_public_hex)?;
                 anyhow::ensure!(backup.supplier_id == hex::encode(id) && route.insert(id));
@@ -74,7 +103,9 @@ impl PinSettings {
                 anyhow::ensure!(hosts.len() <= MAX_SUPPLIERS);
             }
         }
-        anyhow::ensure!(clients.iter().all(|device| !hosts.contains_key(device)));
+        anyhow::ensure!(policies
+            .iter()
+            .all(|(_, device)| !hosts.contains_key(device)));
         anyhow::ensure!(hosts.values().collect::<HashSet<_>>().len() == hosts.len());
         Ok(config)
     }
@@ -122,6 +153,28 @@ mod tests {
         assert!(config.requesters[1].fallback_suppliers.is_empty());
         let mut valid = settings();
         valid["requesters"][1]["fallback_suppliers"] = json!([backup(0x77, 0x88)]);
+        assert!(parse(&valid).is_ok());
+    }
+
+    #[test]
+    fn qwen_routes_require_distinct_grants_and_explicit_suppliers() {
+        let mut valid = settings();
+        let qwen = json!({"device_id":"33".repeat(32), "grant_sha256":"dd".repeat(32), "suppliers":[backup(0x77,0x88)]});
+        valid["qwen_mandarin_requesters"] = json!([qwen]);
+        assert!(parse(&valid).is_ok());
+        for (field, bad) in [
+            ("grant_sha256", json!("44".repeat(32))),
+            ("grant_sha256", json!("cc".repeat(32))),
+            ("device_id", json!("77".repeat(32))),
+            ("suppliers", json!([])),
+            ("suppliers", json!([backup(0x77, 0x87)])),
+            ("suppliers", json!([backup(0x77, 0x88), backup(0x77, 0x88)])),
+        ] {
+            let mut invalid = valid.clone();
+            invalid["qwen_mandarin_requesters"][0][field] = bad;
+            assert!(parse(&invalid).is_err(), "{field}");
+        }
+        valid["requesters"] = json!([]);
         assert!(parse(&valid).is_ok());
     }
 

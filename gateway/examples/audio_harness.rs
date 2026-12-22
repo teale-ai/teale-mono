@@ -486,7 +486,7 @@ fn mac_packet(
         let hello = Frame::AudioHello {
             capability: TASK.into(),
             model: MODEL.into(),
-            languages: [Language::Pt, Language::En],
+            languages: vec![Language::Pt, Language::En],
             max_cost: 0,
         }
         .encode()

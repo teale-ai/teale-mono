@@ -641,9 +641,9 @@ async fn handle_incoming(
             // included. A heartbeatAck is neither (the Mac builds it from
             // defaults).
             if let (ClusterMessage::Heartbeat(_), Some(advertised)) =
-                (&msg, teale_protocol::audio::heartbeat(&raw))
+                (&msg, teale_protocol::audio::heartbeat_adverts(&raw))
             {
-                registry.audio_heartbeat(&d.from_node_id, advertised);
+                registry.update_audio_adverts(&d.from_node_id, advertised);
             }
             dispatch_cluster(
                 msg,

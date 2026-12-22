@@ -200,6 +200,7 @@ async fn against(reply: Vec<u8>) -> (Result<Record, Failure>, Option<Seen>) {
         Duration::from_secs(20),
         exchange(
             audio.as_os_str().as_bytes(),
+            Selection::Auto,
             scene.policy(),
             &endpoint(port),
             same_file,
@@ -227,6 +228,7 @@ async fn refused_before_request(scene: &Scene, path: &Path) -> Failure {
         Duration::from_secs(20),
         exchange(
             path.as_os_str().as_bytes(),
+            Selection::Auto,
             scene.policy(),
             &endpoint(port),
             same_file,
@@ -265,9 +267,21 @@ async fn scripted(
 /// As `scripted`, with any `Reply`, under the command's deadline as main
 /// runs it.
 async fn replay(
+    reply: impl FnMut(Duration) -> Reply,
+) -> (Result<Record, Failure>, Vec<(u64, Seen)>) {
+    replay_for(Selection::Auto, reply).await
+}
+
+async fn replay_for(
+    selection: Selection,
     mut reply: impl FnMut(Duration) -> Reply,
 ) -> (Result<Record, Failure>, Vec<(u64, Seen)>) {
     let scene = Scene::new();
+    if selection == Selection::QwenMandarin {
+        let dir = scene.base.join("etc/boxboxbox");
+        assert_eq!(read_grant(&scene.policy(), selection).unwrap_err(), Invalid);
+        std::fs::rename(dir.join(CREDENTIAL_NAME), dir.join(QWEN_CREDENTIAL)).unwrap();
+    }
     let audio = scene.audio("note.opus", TONE);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = endpoint(listener.local_addr().unwrap().port());
@@ -277,6 +291,7 @@ async fn replay(
         DEADLINE,
         exchange(
             audio.as_os_str().as_bytes(),
+            selection,
             scene.policy(),
             &endpoint,
             same_file,
@@ -426,7 +441,13 @@ async fn unanswered_handshakes_use_up_the_retry_window() {
             .unwrap(),
     };
     let start = tokio::time::Instant::now();
-    let result = post(&gateway, &Grant(fake_grant()), TONE.to_vec()).await;
+    let result = post(
+        &gateway,
+        &Grant(fake_grant()),
+        TONE.to_vec(),
+        Selection::Auto,
+    )
+    .await;
     assert_eq!(result.unwrap_err(), Unavailable);
     assert!((87..=90).contains(&start.elapsed().as_secs()));
     listener.set_nonblocking(true).unwrap();
@@ -811,6 +832,7 @@ async fn wrong_host_certificate_is_refused() {
     );
     let result = exchange(
         audio.as_os_str().as_bytes(),
+        Selection::Auto,
         scene.policy(),
         &endpoint(port),
         same_file,
@@ -843,6 +865,7 @@ async fn deadline_ends_a_stalled_gateway() {
         Duration::from_millis(500),
         exchange(
             audio.as_os_str().as_bytes(),
+            Selection::Auto,
             scene.policy(),
             &endpoint(port),
             same_file,
@@ -899,10 +922,10 @@ async fn credential_mode_owner_and_shape_are_enforced() {
     let audio = scene.audio("note.opus", TONE);
     let mut policy = scene.policy();
     policy.agent_uid += 1;
-    assert_eq!(read_grant(&policy).unwrap_err(), Invalid);
+    assert_eq!(read_grant(&policy, Selection::Auto).unwrap_err(), Invalid);
     let mut policy = scene.policy();
     policy.agent_gid += 1;
-    assert_eq!(read_grant(&policy).unwrap_err(), Invalid);
+    assert_eq!(read_grant(&policy, Selection::Auto).unwrap_err(), Invalid);
     std::fs::set_permissions(
         scene.base.join("etc/boxboxbox"),
         std::fs::Permissions::from_mode(0o775),
@@ -915,7 +938,7 @@ async fn credential_mode_owner_and_shape_are_enforced() {
     )
     .unwrap();
     assert!(
-        read_grant(&scene.policy()).is_ok(),
+        read_grant(&scene.policy(), Selection::Auto).is_ok(),
         "provisioning mode 1771 with the agent group"
     );
     std::fs::set_permissions(
@@ -923,7 +946,10 @@ async fn credential_mode_owner_and_shape_are_enforced() {
         std::fs::Permissions::from_mode(0o1771),
     )
     .unwrap();
-    assert_eq!(read_grant(&scene.policy()).unwrap_err(), Invalid);
+    assert_eq!(
+        read_grant(&scene.policy(), Selection::Auto).unwrap_err(),
+        Invalid
+    );
 }
 
 #[tokio::test]
@@ -959,6 +985,7 @@ async fn short_read_is_refused_before_any_request() {
     let (listener, port) = silent();
     let result = exchange(
         audio.as_os_str().as_bytes(),
+        Selection::Auto,
         scene.policy(),
         &endpoint(port),
         |_: &File| Ok(ShortReader(TONE[..TONE.len() / 2].to_vec())),
@@ -998,11 +1025,11 @@ fn arguments_are_exact() {
     let words = |w: &[&str]| w.iter().map(OsString::from).collect::<Vec<_>>();
     assert_eq!(
         parse_args(&words(&["/a/b.opus"])).unwrap(),
-        (b"/a/b.opus".to_vec(), false)
+        (b"/a/b.opus".to_vec(), false, Selection::Auto)
     );
     assert_eq!(
         parse_args(&words(&["/a/b.opus", "--json"])).unwrap(),
-        (b"/a/b.opus".to_vec(), true)
+        (b"/a/b.opus".to_vec(), true, Selection::Auto)
     );
     for bad in [
         &[][..],
@@ -1052,4 +1079,67 @@ fn transcript_rules() {
     assert_eq!(transcript("a\u{200D}b").unwrap(), "a\u{200D}b");
     assert!(transcript("\u{200D}b").is_err());
     assert_eq!(transcript("Olá, ação").unwrap(), "Olá, ação");
+}
+
+#[tokio::test(start_paused = true)]
+async fn explicit_request_replays_only_the_selected_model_and_accepts_only_zh() {
+    let mut first = true;
+    let (result, attempts) = replay_for(Selection::QwenMandarin, |_| {
+        if std::mem::take(&mut first) {
+            Reply::Dropped
+        } else {
+            Reply::Whole(json_reply(
+                "200 OK",
+                r#"{"status":"ok","text":"你好。","language":"zh","cost":0}"#,
+            ))
+        }
+    })
+    .await;
+    assert_eq!(result.unwrap().text, "你好。");
+    assert_eq!(attempts.len(), 2);
+    for (_, req) in &attempts {
+        assert_eq!(req.header("teale-model"), Some(QWEN_MODEL));
+        assert_eq!(req.header("teale-language"), Some("zh"));
+        assert_eq!(req.header("teale-task"), Some("audio.transcribe.v2"));
+        assert_eq!(
+            req.header("idempotency-key"),
+            attempts[0].1.header("idempotency-key")
+        );
+    }
+    assert_eq!(
+        parse_reply(200, OK_REPLY.as_bytes(), 1, Selection::QwenMandarin).unwrap_err(),
+        Unavailable
+    );
+}
+
+#[test]
+fn explicit_selection_requires_the_exact_model_and_language_together() {
+    let parse = |args: &[&str]| parse_args(&args.iter().map(OsString::from).collect::<Vec<_>>());
+    assert_eq!(
+        parse(&["/note", "--model", QWEN_MODEL, "--language", "zh"])
+            .unwrap()
+            .2,
+        Selection::QwenMandarin
+    );
+    assert_eq!(
+        parse(&["--language", "zh", "--json", "--model", QWEN_MODEL, "/note"]).unwrap(),
+        (b"/note".to_vec(), true, Selection::QwenMandarin)
+    );
+    for args in [
+        &["/note", "--language", "zh"][..],
+        &["/note", "--model", QWEN_MODEL],
+        &["/note", "--model", "whisper", "--language", "zh"],
+        &["/note", "--model", QWEN_MODEL, "--language", "auto"],
+        &[
+            "/note",
+            "--model",
+            QWEN_MODEL,
+            "--language",
+            "zh",
+            "--language",
+            "zh",
+        ],
+    ] {
+        assert_eq!(parse(args), Err(Invalid));
+    }
 }

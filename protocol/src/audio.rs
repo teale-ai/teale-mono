@@ -22,12 +22,71 @@ pub enum SupplierFrameError {
     HelloPolicy,
 }
 
-/// Language label in a v1 supplier hello.
+pub const QWEN_MODEL: &str = "qwen3-asr-1.7b-8bit";
+pub const QWEN_TASK: &str = "audio.transcribe.v2";
+pub const AUTO_MODEL: &str = "teale/audio-auto";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Service {
+    Whisper,
+    QwenMandarin,
+}
+
+impl Service {
+    pub const ALL: [Self; 2] = [Self::Whisper, Self::QwenMandarin];
+
+    pub fn from_grant(task: &str, model: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|s| s.task() == task && s.grant_model() == model)
+    }
+
+    pub fn task(self) -> &'static str {
+        match self {
+            Self::Whisper => TASK,
+            Self::QwenMandarin => QWEN_TASK,
+        }
+    }
+
+    pub fn grant_model(self) -> &'static str {
+        match self {
+            Self::Whisper => AUTO_MODEL,
+            Self::QwenMandarin => QWEN_MODEL,
+        }
+    }
+
+    pub fn model(self) -> &'static str {
+        match self {
+            Self::Whisper => MODEL,
+            Self::QwenMandarin => QWEN_MODEL,
+        }
+    }
+
+    pub fn language(self) -> &'static str {
+        match self {
+            Self::Whisper => "auto",
+            Self::QwenMandarin => "zh",
+        }
+    }
+
+    fn hello_languages(self, languages: &[Language]) -> bool {
+        match self {
+            Self::Whisper => matches!(
+                languages,
+                [Language::Pt, Language::En] | [Language::En, Language::Pt]
+            ),
+            Self::QwenMandarin => languages == [Language::Zh],
+        }
+    }
+}
+
+/// Language label in a supplier hello.
 #[derive(Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Language {
     Pt,
     En,
+    Zh,
     #[serde(other)]
     Other,
 }
@@ -51,7 +110,7 @@ pub enum Frame {
     AudioHello {
         capability: String,
         model: String,
-        languages: [Language; 2],
+        languages: Vec<Language>,
         max_cost: u64,
     },
     AudioRequest {
@@ -163,30 +222,58 @@ impl ErrorCode {
 /// (the Mac's `AudioCapabilityAdvert`). Absent, null or malformed: false.
 /// Whisper is advertised only here, never in `loadedModels`.
 pub fn advertised(payload: &serde_json::Value) -> bool {
-    use serde_json::Value;
-    payload
-        .get("audioCapabilities")
-        .and_then(Value::as_array)
-        .is_some_and(|adverts| {
-            adverts.iter().any(|a| {
-                a.get("capability").and_then(Value::as_str) == Some(TASK)
-                    && a.get("model").and_then(Value::as_str) == Some(MODEL)
-            })
-        })
+    Adverts::read(payload).whisper
 }
 
-/// For a raw `heartbeat` cluster message (one key, its payload with or
-/// without Swift's `_0` wrapper): Some(`advertised`). Every heartbeat
-/// restates the audio advert, so its omission is a withdrawal. Anything
-/// else is None: a `heartbeatAck` (the Mac builds it from defaults, never
-/// with its advert, WANManager.swift:902-907 at fd80aa93) and audio frames
-/// included.
-pub fn heartbeat(raw: &[u8]) -> Option<bool> {
+#[derive(Clone, Copy, Default)]
+pub struct Adverts {
+    pub whisper: bool,
+    pub qwen: bool,
+}
+
+impl Adverts {
+    pub fn has(self, service: Service) -> bool {
+        match service {
+            Service::Whisper => self.whisper,
+            Service::QwenMandarin => self.qwen,
+        }
+    }
+
+    pub fn read(payload: &serde_json::Value) -> Self {
+        let mut result = Self::default();
+        if let Some(adverts) = payload.get("audioCapabilities").and_then(|v| v.as_array()) {
+            for advert in adverts {
+                match (advert["capability"].as_str(), advert["model"].as_str()) {
+                    (Some(TASK), Some(MODEL)) => result.whisper = true,
+                    // The supplier chooses one profile before the gateway sends PCM.
+                    (Some(QWEN_TASK), Some(QWEN_MODEL))
+                        if adverts.len() == 1
+                            && advert["languages"].as_array().is_some_and(|langs| {
+                                langs.len() == 1 && langs[0].as_str() == Some("zh")
+                            }) =>
+                    {
+                        result.qwen = true
+                    }
+                    _ => (),
+                }
+            }
+        }
+        result
+    }
+}
+
+/// Every heartbeat restates the complete set. Omission withdraws a service.
+/// Only the heartbeat envelope can change the adverts.
+pub fn heartbeat_adverts(raw: &[u8]) -> Option<Adverts> {
     let message = serde_json::from_slice::<serde_json::Value>(raw).ok()?;
     let object = message.as_object().filter(|o| o.len() == 1)?;
     let payload = object.get("heartbeat")?;
     let payload = payload.get("_0").unwrap_or(payload);
-    payload.is_object().then(|| advertised(payload))
+    payload.is_object().then(|| Adverts::read(payload))
+}
+
+pub fn heartbeat(raw: &[u8]) -> Option<bool> {
+    heartbeat_adverts(raw).map(|a| a.whisper)
 }
 
 /// Wire format for a detected language on a result containing speech.
@@ -208,16 +295,25 @@ fn valid_id(id: &str) -> bool {
 
 impl Frame {
     pub fn request(id: Uuid, samples: &[u8]) -> Result<Self, InvalidFrame> {
+        Self::request_for(Service::Whisper, id, samples)
+    }
+
+    pub fn request_for(service: Service, id: Uuid, samples: &[u8]) -> Result<Self, InvalidFrame> {
         let request_id = id.to_string();
         if !valid_pcm(samples.len()) || !valid_id(&request_id) {
             return Err(InvalidFrame);
         }
         Ok(Self::AudioRequest {
             request_id,
-            model: MODEL.into(),
-            language: "auto".into(),
+            model: service.model().into(),
+            language: service.language().into(),
             pcm: STANDARD.encode(samples),
         })
+    }
+
+    pub fn matches_hello(&self, service: Service) -> bool {
+        matches!(self, Self::AudioHello { capability, model, languages, max_cost: 0 }
+            if capability == service.task() && model == service.model() && service.hello_languages(languages))
     }
 
     fn limit(&self) -> usize {
@@ -230,19 +326,7 @@ impl Frame {
 
     fn valid(&self) -> bool {
         match self {
-            Self::AudioHello {
-                capability,
-                model,
-                languages,
-                max_cost,
-            } => {
-                // The hello lists legacy service labels, independent of detected result languages.
-                capability == TASK
-                    && model == MODEL
-                    && *max_cost == 0
-                    && languages[0] != languages[1]
-                    && !languages.contains(&Language::Other)
-            }
+            Self::AudioHello { .. } => Service::ALL.into_iter().any(|s| self.matches_hello(s)),
             Self::AudioRequest {
                 request_id,
                 model,
@@ -250,8 +334,9 @@ impl Frame {
                 pcm,
             } => {
                 valid_id(request_id)
-                    && model == MODEL
-                    && language == "auto"
+                    && Service::ALL
+                        .into_iter()
+                        .any(|s| model == s.model() && language == s.language())
                     && pcm.len() <= MAX_PCM.div_ceil(3) * 4
                     && STANDARD.decode(pcm).is_ok_and(|v| valid_pcm(v.len()))
             }

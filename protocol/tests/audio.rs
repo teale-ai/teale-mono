@@ -127,7 +127,7 @@ fn a_result_in_any_language_decodes_but_a_hello_names_only_pt_and_en() {
     let hello = Frame::AudioHello {
         capability: audio::TASK.into(),
         model: audio::MODEL.into(),
-        languages: [Language::Pt, Language::Other],
+        languages: vec![Language::Pt, Language::Other],
         max_cost: 0,
     };
     assert!(hello.encode().is_err());
@@ -251,4 +251,65 @@ fn pcm_and_frame_limits() {
         data.push(b' ');
         assert!(Frame::decode(&data, limit).is_err());
     }
+}
+
+#[test]
+fn explicit_mandarin_service_has_exact_wire_and_advert_contracts() {
+    use audio::{Adverts, Service};
+    use serde_json::json;
+    let cases = include_str!("fixtures/audio_relay_v2.jsonl");
+    for (line, limit) in
+        cases
+            .lines()
+            .zip([MAX_HELLO, MAX_REQUEST, MAX_REPLY, MAX_REPLY, MAX_REPLY])
+    {
+        assert_eq!(
+            Frame::decode(line.as_bytes(), limit)
+                .unwrap()
+                .encode()
+                .unwrap(),
+            line.as_bytes()
+        );
+    }
+    let mut lines = cases.lines();
+    let hello = lines.next().unwrap();
+    let request = lines.next().unwrap();
+    let decoded = Frame::decode(hello.as_bytes(), MAX_HELLO).unwrap();
+    assert!(decoded.matches_hello(Service::QwenMandarin));
+    assert!(!decoded.matches_hello(Service::Whisper));
+    for wrong in [
+        hello.replace(audio::QWEN_TASK, audio::TASK),
+        hello.replace(audio::QWEN_MODEL, audio::MODEL),
+        hello.replace(r#"["zh"]"#, r#"["zh","en"]"#),
+        hello.replace("Cost\":0", "Cost\":1"),
+        request.replace("zh", "auto"),
+        request.replace(audio::QWEN_MODEL, audio::MODEL),
+    ] {
+        assert!(
+            Frame::decode(wrong.as_bytes(), MAX_REQUEST).is_err(),
+            "{wrong}"
+        );
+    }
+    let id = Uuid::parse_str("00000000-0000-4000-8000-000000000001").unwrap();
+    assert_eq!(
+        Frame::request_for(Service::QwenMandarin, id, &[0, 0])
+            .unwrap()
+            .encode()
+            .unwrap(),
+        request.as_bytes()
+    );
+    let advert =
+        json!({"capability":audio::QWEN_TASK,"model":audio::QWEN_MODEL,"languages":["zh"]});
+    let read = |items| Adverts::read(&json!({"audioCapabilities":items}));
+    assert!(read(json!([advert])).qwen);
+    assert!(!read(json!([advert])).whisper);
+    for wrong in [
+        json!([]),
+        json!([{"capability":audio::QWEN_TASK,"model":audio::QWEN_MODEL}]),
+        json!([{"capability":audio::QWEN_TASK,"model":audio::QWEN_MODEL,"languages":["en","zh"]}]),
+        json!([{"capability":audio::TASK,"model":audio::MODEL}, advert]),
+    ] {
+        assert!(!read(wrong).qwen);
+    }
+    assert!(!Adverts::read(&json!({"loadedModels":[audio::QWEN_MODEL]})).qwen);
 }

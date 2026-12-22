@@ -16,7 +16,7 @@ use icu_properties::{props::GeneralCategory as G, CodePointMapData};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
-use teale_protocol::audio::valid_language_code;
+use teale_protocol::audio::{valid_language_code, Service};
 use tokio::{
     sync::{watch, OwnedSemaphorePermit, Semaphore},
     time::{self, Instant},
@@ -26,8 +26,8 @@ use tokio::{
 mod media;
 
 const INFERENCE: &str = "/v1/chat/completions";
-const TASK: &str = "audio.transcribe.v1";
-const MODEL: &str = "teale/audio-auto";
+#[cfg(test)]
+use teale_protocol::audio::{AUTO_MODEL as MODEL, TASK};
 const MAX_BODY: usize = 64 << 20;
 const MAX_TEXT: usize = 1 << 20;
 const MAX_NOTE_TIME: Duration = Duration::from_secs(1740);
@@ -130,8 +130,7 @@ impl AudioGrants {
 impl AudioGrant {
     fn check(&self) -> Result<(), Failure> {
         if self.scope != "audio-transcription"
-            || self.task != TASK
-            || self.model != MODEL
+            || Service::from_grant(&self.task, &self.model).is_none()
             || !matches!(self.lifetime.has_changed(), Ok(false))
         {
             return Err(Failure::Denied);
@@ -180,6 +179,7 @@ pub(crate) fn admit(req: &mut Request) -> Result<bool, Failure> {
     });
     let audio = headers.contains_key("teale-task")
         || headers.contains_key("teale-model")
+        || headers.contains_key("teale-language")
         || headers
             .get_all("content-type")
             .iter()
@@ -195,10 +195,18 @@ pub(crate) fn admit(req: &mut Request) -> Result<bool, Failure> {
     }) || headers.contains_key("x-api-key")
         || req.method() != Method::POST
         || req.uri().path_and_query().map(|p| p.as_str()) != Some(INFERENCE)
-        || one(headers, "teale-task") != Some(TASK)
-        || one(headers, "teale-model") != Some(MODEL)
+        || one(headers, "teale-task") != Some(grant.task.as_str())
+        || one(headers, "teale-model") != Some(grant.model.as_str())
     {
         return Err(Failure::Denied);
+    }
+    let service = Service::from_grant(&grant.task, &grant.model).ok_or(Failure::Denied)?;
+    match service {
+        Service::Whisper if headers.contains_key("teale-language") => return Err(Failure::Denied),
+        Service::QwenMandarin if one(headers, "teale-language") != Some(service.language()) => {
+            return Err(Failure::Denied)
+        }
+        _ => (),
     }
     grant.check()?;
     if one(headers, "teale-max-cost") != Some("0") {
@@ -358,7 +366,10 @@ impl Note {
         let Segment::Speech { text, language } = segment else {
             return Ok(());
         };
-        if !valid_language_code(&language) || text.len() > 16_768 {
+        if !valid_language_code(&language)
+            || (grant.task == teale_protocol::audio::QWEN_TASK && language != "zh")
+            || text.len() > 16_768
+        {
             return Err(transcript_rejected());
         }
         let categories = CodePointMapData::<G>::new();
@@ -388,12 +399,16 @@ impl Note {
         if text.is_empty() {
             return Ok(());
         }
-        if self.text.len() + usize::from(!self.text.is_empty()) + text.len() > MAX_TEXT {
+        // Mandarin is written without spaces: a note pinned to zh joins its windows directly.
+        let separator = match Service::from_grant(&grant.task, &grant.model) {
+            _ if self.text.is_empty() => "",
+            Some(service) if service.language() == "zh" => "",
+            _ => " ",
+        };
+        if self.text.len() + separator.len() + text.len() > MAX_TEXT {
             return Err(transcript_rejected());
         }
-        if !self.text.is_empty() {
-            self.text.push(' ');
-        }
+        self.text.push_str(separator);
         self.text.push_str(text);
         self.language.get_or_insert(language);
         Ok(())
@@ -401,7 +416,9 @@ impl Note {
 }
 
 #[cfg(test)]
-pub(crate) use tests::{post_short_note, submit_windows, TEST_TOKEN};
+pub(crate) use tests::{
+    post_qwen_note, post_short_note, submit_windows, QWEN_TEST_TOKEN, TEST_TOKEN,
+};
 #[cfg(test)]
 #[path = "audio_http_tests.rs"]
 mod tests;
