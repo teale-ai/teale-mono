@@ -46,6 +46,8 @@ final class QwenASRTranscriber: AudioTranscriber, @unchecked Sendable {
 
     private let lock = NSLock()
     private var process = Process()
+    /// Left by the latest worker's termination handler, once it is reaped.
+    private var reaped = DispatchGroup()
     private let ioQueue = DispatchQueue(label: "teale.qwen-asr.io", qos: .utility)
     private let defaults: UserDefaults
     private let configure: @Sendable (Process) throws -> Void
@@ -118,13 +120,15 @@ final class QwenASRTranscriber: AudioTranscriber, @unchecked Sendable {
     /// Runs on ioQueue. The worker prints its marker only after it loaded the
     /// model and passed its warm-up; only then is the capability offered.
     private func startWorker() -> Bool {
-        let (attempt, previous) = lock.withLock { () -> (UInt64, Process) in
+        let (attempt, previous, reaped) = lock.withLock { () -> (UInt64, Process, DispatchGroup) in
             generation += 1
-            return (generation, process)
+            return (generation, process, self.reaped)
         }
         do {
             // Never two workers: the killed one has exited and been reaped.
-            if previous.processIdentifier != 0 { previous.waitUntilExit() }
+            // Its termination handler says so. waitUntilExit() is not used: on
+            // macOS it can block for good here after a worker died by itself.
+            if previous.processIdentifier != 0 { reaped.wait() }
             let handle = try launch(attempt)
             guard try Self.readExactly(Self.readyMarker.count, from: handle) == Self.readyMarker else {
                 throw AudioTranscriberError.modelUnavailable
@@ -248,11 +252,21 @@ final class QwenASRTranscriber: AudioTranscriber, @unchecked Sendable {
                   DispatchTime.now() < loadDeadline, !defaults.bool(forKey: Self.disabledKey) else {
                 throw AudioTranscriberError.modelUnavailable
             }
+            let exited = DispatchGroup()
+            exited.enter()
+            candidate.terminationHandler = { _ in exited.leave() }
             process = candidate
+            reaped = exited
             process.standardInput = child
             process.standardOutput = child
             process.standardError = FileHandle.nullDevice
-            try process.run()
+            do {
+                try process.run()
+            } catch {
+                // Never launched, so no handler runs; an entered group may not be freed.
+                exited.leave()
+                throw error
+            }
             socket = local
             deadline = loadDeadline
             if monitor == nil {
