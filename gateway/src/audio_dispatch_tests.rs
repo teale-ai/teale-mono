@@ -3845,7 +3845,9 @@ async fn qwen_rechecks_the_hello_on_empty_reasks_and_rejects_session_switches() 
 
 #[tokio::test]
 async fn a_whisper_note_runs_while_a_qwen_note_holds_its_slot_and_the_reverse() {
-    use crate::handlers::audio_http::{post_qwen_note, post_short_note, TEST_TOKEN};
+    use crate::handlers::audio_http::{
+        post_qwen_note, post_short_note, waiting, AudioGrant, TEST_TOKEN,
+    };
     use axum::http::StatusCode;
     use serde_json::json;
     use sha2::{Digest, Sha256};
@@ -3861,11 +3863,36 @@ async fn a_whisper_note_runs_while_a_qwen_note_holds_its_slot_and_the_reverse() 
     assert!(!Arc::ptr_eq(&whisper.slot, &qwen.slot));
     advertise(&registry, PRIMARY);
     advertise_qwen(&registry, BACKUP);
+    // The registry's 30-second staleness runs on the wall clock: keep both
+    // Macs fresh, as their discover responses do.
+    let fresh = registry.clone();
+    tokio::spawn(async move {
+        loop {
+            for mac in [PRIMARY, BACKUP] {
+                fresh.upsert_device(mac.into(), "synthetic".into(), caps(&[]));
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        }
+    });
     let mut wire = Peer::new(&registry, &relay, out);
-    let busy = (
-        StatusCode::SERVICE_UNAVAILABLE,
-        json!({"error":"unavailable"}),
-    );
+    // A note in line: it has its place, and a moment later it is neither
+    // answered nor refused.
+    async fn in_line(
+        grant: &Arc<AudioGrant>,
+        note: &tokio::task::JoinHandle<(StatusCode, serde_json::Value)>,
+    ) {
+        let placed = async {
+            while waiting(grant) != [1, 1] {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(10), placed)
+            .await
+            .expect("the note took no place in line");
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert!(!note.is_finished());
+        assert_eq!(waiting(grant), [1, 1]);
+    }
     // What `handle` holds while a Qwen note runs.
     let running = qwen.slot.clone().try_acquire_owned().unwrap();
     let (note, ()) = tokio::join!(
@@ -3879,9 +3906,27 @@ async fn a_whisper_note_runs_while_a_qwen_note_holds_its_slot_and_the_reverse() 
             json!({"status":"ok","text":"Olá.","language":"pt","cost":0})
         )
     );
-    // A second Qwen note is refused, as before.
-    assert_eq!(post_qwen_note(&grants, false).await, busy);
+    // A second Qwen note waits its turn, and is served once the slot is free.
+    let second = tokio::spawn({
+        let grants = grants.clone();
+        async move { post_qwen_note(&grants, false).await }
+    });
+    in_line(qwen, &second).await;
     drop(running);
+    let (note, ()) = tokio::join!(second, async {
+        let (mut channel, id) = wire.accept_qwen(BACKUP, 22).await;
+        wire.reply(&mut channel, &result_json(&id, "你好。", "zh"))
+            .await;
+        wire.outgoing("relayClose").await;
+    });
+    assert_eq!(
+        note.unwrap(),
+        (
+            StatusCode::OK,
+            json!({"status":"ok","text":"你好。","language":"zh","cost":0})
+        )
+    );
+    assert_eq!(waiting(qwen), [0, 0]);
     let running = whisper.slot.clone().try_acquire_owned().unwrap();
     let (note, ()) = tokio::join!(post_qwen_note(&grants, false), async {
         let (mut channel, id) = wire.accept_qwen(BACKUP, 22).await;
@@ -3896,8 +3941,89 @@ async fn a_whisper_note_runs_while_a_qwen_note_holds_its_slot_and_the_reverse() 
             json!({"status":"ok","text":"你好。","language":"zh","cost":0})
         )
     );
-    assert_eq!(post_short_note(whisper).await, busy);
+    // A second Whisper note waits too; dropped, it gives its place back and
+    // takes no slot.
+    let second = tokio::spawn({
+        let whisper = whisper.clone();
+        async move { post_short_note(&whisper).await }
+    });
+    in_line(whisper, &second).await;
+    second.abort();
+    assert!(second.await.unwrap_err().is_cancelled());
+    assert_eq!(waiting(whisper), [0, 0]);
     drop(running);
+    assert_eq!(whisper.slot.available_permits(), 1);
+    assert!(wire.out.try_recv().is_err() && relay.audio.lock().is_empty());
+}
+
+/// A signal reaches every test of this process, so the test reruns itself,
+/// alone, in a child process.
+#[cfg(unix)]
+#[tokio::test]
+async fn sigusr1_ends_a_member_note_waiting_its_turn() {
+    use crate::handlers::audio_http::{post_short_note, waiting, Access, TEST_TOKEN};
+    use axum::http::StatusCode;
+    use serde_json::json;
+    use sha2::{Digest, Sha256};
+    use std::time::Duration;
+    const CHILD: &str = "TEALE_AUDIO_LINE_SIGNAL_TEST_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let (_, module) = module_path!().split_once("::").unwrap();
+        let name = format!("{module}::sigusr1_ends_a_member_note_waiting_its_turn");
+        let child = tokio::process::Command::new(std::env::current_exe().unwrap())
+            .args([name.as_str(), "--exact", "--test-threads=1"])
+            .env(CHILD, "1")
+            .output()
+            .await
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&child.stdout);
+        assert!(
+            child.status.success() && stdout.contains("1 passed"),
+            "{stdout}"
+        );
+        return;
+    }
+    let registry = Registry::new(ReliabilityConfig::default());
+    let (relay, out) = relay_with_outbox(&Default::default());
+    let verifier = Sha256::digest(TEST_TOKEN).into();
+    let (grants, _db) = pin_with_routes(&registry, &relay, verifier, Some(0), &[], &[]).unwrap();
+    let whisper = grants
+        .0
+        .iter()
+        .find(|g| g.verifier == verifier)
+        .unwrap()
+        .clone();
+    assert!(matches!(whisper.access, Access::Member(_)));
+    advertise(&registry, PRIMARY);
+    // What `handle` holds while another note runs.
+    let running = whisper.slot.clone().try_acquire_owned().unwrap();
+    let note = tokio::spawn({
+        let whisper = whisper.clone();
+        async move { post_short_note(&whisper).await }
+    });
+    let queued = async {
+        while waiting(&whisper) != [1, 1] {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(10), queued)
+        .await
+        .expect("the note did not take a place");
+    let pid = std::process::id().to_string();
+    let sent = std::process::Command::new("kill")
+        .args(["-s", "USR1", &pid])
+        .status()
+        .unwrap();
+    assert!(sent.success());
+    let ended = tokio::time::timeout(Duration::from_secs(10), note)
+        .await
+        .expect("the waiting note did not end")
+        .unwrap();
+    assert_eq!(ended, (StatusCode::FORBIDDEN, json!({"error":"denied"})));
+    assert_eq!(waiting(&whisper), [0, 0]);
+    drop(running);
+    assert_eq!(whisper.slot.available_permits(), 1);
+    let mut wire = Peer::new(&registry, &relay, out);
     assert!(wire.out.try_recv().is_err() && relay.audio.lock().is_empty());
 }
 

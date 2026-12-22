@@ -1076,14 +1076,22 @@ async fn audio_pool_rejects_excess_pilot_and_member_notes_before_reading_the_bod
     time::timeout(STARTUP_BUDGET, started.notified())
         .await
         .unwrap();
+    // A member's note too large to wait is refused before its body is read;
+    // a small one reads its upload and waits its turn.
     assert_eq!(
-        run(request(&member, 1, unread())).await.0,
+        run(request(&member, LINE_BODY + 1, unread())).await.0,
         StatusCode::SERVICE_UNAVAILABLE
     );
+    let (third, started) = pending_note(&member);
+    time::timeout(STARTUP_BUDGET, started.notified())
+        .await
+        .unwrap();
     first.abort();
     second.abort();
+    third.abort();
     assert!(first.await.unwrap_err().is_cancelled());
     assert!(second.await.unwrap_err().is_cancelled());
+    assert!(third.await.unwrap_err().is_cancelled());
     assert_eq!(aggregate.available_permits(), 2);
     assert_eq!(pilot_limit.available_permits(), 1);
 }
@@ -1209,4 +1217,450 @@ async fn a_note_that_asks_qwen_first_joins_by_script_whichever_engine_answered()
         join("Bom dia.", "Tudo bem?", None, true).await,
         "Bom dia.Tudo bem?"
     );
+}
+
+/// This thread's `audio note:` lines, with their level.
+#[derive(Clone, Default)]
+struct NoteLines(Arc<std::sync::Mutex<Vec<String>>>);
+
+impl NoteLines {
+    fn take(&self) -> Vec<String> {
+        std::mem::take(&mut self.0.lock().unwrap())
+    }
+}
+
+impl tracing::Subscriber for NoteLines {
+    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn event(&self, event: &tracing::Event<'_>) {
+        struct Message(String);
+        impl tracing::field::Visit for Message {
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                if field.name() == "message" {
+                    self.0 = format!("{value:?}");
+                }
+            }
+        }
+        let mut message = Message(String::new());
+        event.record(&mut message);
+        if message.0.starts_with("audio note:") {
+            let line = format!("{} {}", event.metadata().level(), message.0);
+            self.0.lock().unwrap().push(line);
+        }
+    }
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+const WAITED: &str = "INFO audio note: waited";
+const LINE_FULL: &str = "WARN audio note: line full";
+const WAIT_ENDED: &str = "WARN audio note: wait ended";
+
+/// A member's grant on `slot`; storing false in the flag ends the membership.
+fn member_on(
+    slot: &Arc<Semaphore>,
+    mode: usize,
+) -> (
+    Arc<AudioGrant>,
+    Arc<Peer>,
+    watch::Sender<()>,
+    Arc<std::sync::atomic::AtomicBool>,
+) {
+    let (mut grant, peer, sender) = setup(mode);
+    let active = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let check = active.clone();
+    let record = Arc::get_mut(&mut grant).unwrap();
+    record.access = Access::Member(Arc::new(move || check.load(Ordering::SeqCst)));
+    record.slot = slot.clone();
+    (grant, peer, sender, active)
+}
+
+/// The notes waiting for `grant`'s counter, and of `grant` itself.
+pub(crate) fn waiting(grant: &Arc<AudioGrant>) -> [usize; 2] {
+    let line = LINE.lock().unwrap();
+    keys(grant).map(|key| line.get(&key).copied().unwrap_or(0))
+}
+
+/// Counts the test bodies not yet dropped.
+#[derive(Clone, Default)]
+struct Bodies(Arc<AtomicUsize>);
+
+struct Held(Arc<AtomicUsize>);
+impl Drop for Held {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+impl Bodies {
+    /// `data` in one piece and then its end, or, for `None`, an upload that
+    /// never ends. Every poll notifies `polled`.
+    fn body(&self, data: Option<Bytes>, polled: &Arc<Notify>) -> Body {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        let held = Held(self.0.clone());
+        let polled = polled.clone();
+        let mut data = data.map(Some);
+        Body::from_stream(stream::poll_fn(move |_| {
+            let _held = &held;
+            polled.notify_one();
+            match &mut data {
+                Some(piece) => std::task::Poll::Ready(piece.take().map(Ok::<_, io::Error>)),
+                None => std::task::Poll::Pending,
+            }
+        }))
+    }
+
+    fn live(&self) -> usize {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
+/// A note of `grant` whose upload has been read up to `data`'s end, or (for
+/// `None`) has started. A note whose upload ended is then in line for the slot.
+async fn note(
+    grant: &Arc<AudioGrant>,
+    bodies: &Bodies,
+    length: usize,
+    data: Option<Bytes>,
+    caller: Option<watch::Receiver<()>>,
+) -> tokio::task::JoinHandle<(StatusCode, serde_json::Value)> {
+    let polled = Arc::new(Notify::new());
+    let mut req = request(grant, length, bodies.body(data, &polled));
+    if let Some(caller) = caller {
+        req.extensions_mut().insert(CallerGone(caller));
+    }
+    let note = tokio::spawn(run(req));
+    time::timeout(STARTUP_BUDGET, polled.notified())
+        .await
+        .expect("upload not read");
+    note
+}
+
+fn unavailable() -> (StatusCode, serde_json::Value) {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        json!({"error":"unavailable"}),
+    )
+}
+
+#[tokio::test]
+async fn three_small_notes_on_one_slot_are_answered_in_the_order_they_arrived() {
+    let lines = NoteLines::default();
+    let _log = tracing::subscriber::set_default(lines.clone());
+    let slot = Arc::new(Semaphore::new(1));
+    let (grant, peer, _sender, _active) = member_on(&slot, 7);
+    let (mut other, _, _other_sender, _other_active) = member_on(&slot, 7);
+    // Another box on the same peer, which numbers every note's windows.
+    Arc::get_mut(&mut other).unwrap().peer = peer.clone();
+    let data = fixture(PT_DIR, PT[0]);
+    let bodies = Bodies::default();
+    // The first note takes the slot and holds it while its upload waits.
+    let (started, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    let (signal, gate, first_data) = (started.clone(), release.clone(), data.clone());
+    let gated = Body::from_stream(stream::once(async move {
+        signal.notify_one();
+        gate.notified().await;
+        Ok::<_, io::Error>(first_data)
+    }));
+    let first = tokio::spawn(run(request(&grant, data.len(), gated)));
+    time::timeout(STARTUP_BUDGET, started.notified())
+        .await
+        .unwrap();
+    assert_eq!(slot.available_permits(), 0);
+    let second = note(&other, &bodies, data.len(), Some(data.clone()), None).await;
+    let third = note(&grant, &bodies, data.len(), Some(data.clone()), None).await;
+    assert_eq!(waiting(&grant), [2, 1]);
+    assert_eq!(waiting(&other), [2, 1]);
+    assert_eq!(peer.calls.load(Ordering::SeqCst), 0);
+    release.notify_one();
+    for (note, index) in [(first, 0), (second, 1), (third, 2)] {
+        let (status, result) = time::timeout(STARTUP_BUDGET, note).await.unwrap().unwrap();
+        assert_eq!(status, StatusCode::OK);
+        let text = format!("segment-{index}");
+        assert!(result == json!({"status":"ok","text":text,"language":"pt","cost":0}));
+    }
+    assert_eq!(peer.calls.load(Ordering::SeqCst), 3);
+    assert_eq!(lines.take(), [WAITED, WAITED]);
+    assert_eq!(waiting(&grant), [0, 0]);
+    assert_eq!(bodies.live(), 0);
+    reaped(&grant).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_slot_given_back_goes_to_the_head_of_the_line_before_a_newcomer() {
+    let lines = NoteLines::default();
+    let _log = tracing::subscriber::set_default(lines.clone());
+    let slot = Arc::new(Semaphore::new(1));
+    let (grant, peer, _sender, _active) = member_on(&slot, 0);
+    let (newcomer, _, _newcomer_sender, _newcomer_active) = member_on(&slot, 0);
+    let bodies = Bodies::default();
+    // Container checks refuse these bytes at once: only a note that has the
+    // slot gets that far.
+    let junk = Bytes::from_static(b"not an ogg upload");
+    let held = slot.clone().try_acquire_owned().unwrap();
+    let queued = note(&grant, &bodies, junk.len(), Some(junk.clone()), None).await;
+    assert_eq!(waiting(&grant), [1, 1]);
+    drop(held);
+    // The permit went to the queued note, which leaves the line when it next
+    // runs: a newcomer's try finds none.
+    assert_eq!(slot.available_permits(), 0);
+    assert!(slot.clone().try_acquire_owned().is_err());
+    // A newcomer's note, polled once before the queued note runs again:
+    // its own try finds no permit, and it queues behind.
+    let polled = Arc::new(Notify::new());
+    let mut late = Box::pin(run(request(
+        &newcomer,
+        junk.len(),
+        bodies.body(Some(junk), &polled),
+    )));
+    let first = std::future::poll_fn(|cx| {
+        std::task::Poll::Ready(std::future::Future::poll(late.as_mut(), cx))
+    })
+    .await;
+    assert!(first.is_pending());
+    assert_eq!(waiting(&newcomer), [2, 1]);
+    let invalid = (
+        StatusCode::UNPROCESSABLE_ENTITY,
+        json!({"error":"invalid_audio"}),
+    );
+    assert_eq!(queued.await.unwrap(), invalid);
+    assert_eq!(late.await, invalid);
+    assert_eq!(lines.take(), [WAITED, WAITED]);
+    assert_eq!(waiting(&grant), [0, 0]);
+    assert_eq!(waiting(&newcomer), [0, 0]);
+    assert_eq!((slot.available_permits(), bodies.live()), (1, 0));
+    assert_eq!(peer.calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn a_member_note_that_finds_the_slot_free_is_handled_as_before() {
+    let lines = NoteLines::default();
+    let _log = tracing::subscriber::set_default(lines.clone());
+    let (pilot, pilot_peer, _pilot_sender) = setup(0);
+    let (member, member_peer, _sender, _active) = member_on(&pilot.slot, 0);
+    let pilot_note = post_short_note(&pilot).await;
+    reaped(&pilot).await;
+    let member_note = post_short_note(&member).await;
+    assert_eq!(member_note.0, StatusCode::OK);
+    assert_eq!(member_note, pilot_note);
+    for counter in [&pilot_peer.calls, &pilot_peer.samples] {
+        assert_ne!(counter.load(Ordering::SeqCst), 0);
+    }
+    assert_eq!(
+        member_peer.calls.load(Ordering::SeqCst),
+        pilot_peer.calls.load(Ordering::SeqCst)
+    );
+    assert_eq!(
+        member_peer.samples.load(Ordering::SeqCst),
+        pilot_peer.samples.load(Ordering::SeqCst)
+    );
+    assert!(lines.take().is_empty());
+    assert_eq!(waiting(&member), [0, 0]);
+    reaped(&member).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_line_holds_eight_notes_for_a_counter_and_two_for_a_grant() {
+    let lines = NoteLines::default();
+    let _log = tracing::subscriber::set_default(lines.clone());
+    let slot = Arc::new(Semaphore::new(1));
+    let grants: Vec<_> = (0..5).map(|_| member_on(&slot, 0)).collect();
+    let (mut pilot, pilot_peer, _pilot_sender) = setup(0);
+    Arc::get_mut(&mut pilot).unwrap().slot = slot.clone();
+    let bodies = Bodies::default();
+    let held = slot.clone().try_acquire_owned().unwrap();
+    let mut notes = Vec::new();
+    // Two of one box wait; its third is refused at once, unread.
+    for _ in 0..2 {
+        notes.push(note(&grants[0].0, &bodies, 1, None, None).await);
+    }
+    assert_eq!(waiting(&grants[0].0), [2, 2]);
+    assert_eq!(run(request(&grants[0].0, 1, unread())).await, unavailable());
+    assert_eq!(lines.take(), [LINE_FULL]);
+    // Another box's notes still take places, up to eight for the counter.
+    for (grant, ..) in &grants[1..4] {
+        for _ in 0..2 {
+            notes.push(note(grant, &bodies, 1, None, None).await);
+        }
+    }
+    assert_eq!(waiting(&grants[4].0), [8, 0]);
+    assert_eq!(run(request(&grants[4].0, 1, unread())).await, unavailable());
+    assert_eq!(lines.take(), [LINE_FULL]);
+    // The pilot never waits and logs nothing new.
+    assert_eq!(run(request(&pilot, 1, unread())).await, unavailable());
+    assert!(lines.take().is_empty());
+    assert_eq!(waiting(&pilot), [8, 0]);
+    // A place given back is free for the next note.
+    let last = notes.pop().unwrap();
+    last.abort();
+    assert!(last.await.unwrap_err().is_cancelled());
+    assert_eq!(waiting(&grants[4].0), [7, 0]);
+    notes.push(note(&grants[4].0, &bodies, 1, None, None).await);
+    assert_eq!(waiting(&grants[4].0), [8, 1]);
+    for note in notes {
+        note.abort();
+        assert!(note.await.unwrap_err().is_cancelled());
+    }
+    assert_eq!(waiting(&pilot), [0, 0]);
+    for (grant, peer, ..) in &grants {
+        assert_eq!(waiting(grant), [0, 0]);
+        assert_eq!(peer.calls.load(Ordering::SeqCst), 0);
+    }
+    assert_eq!(bodies.live(), 0);
+    drop(held);
+    assert_eq!(slot.available_permits(), 1);
+    assert_eq!(pilot_peer.calls.load(Ordering::SeqCst), 0);
+    assert!(lines.take().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_note_waits_at_most_30_seconds_from_its_arrival_upload_included() {
+    let lines = NoteLines::default();
+    let _log = tracing::subscriber::set_default(lines.clone());
+    let slot = Arc::new(Semaphore::new(1));
+    let (grant, peer, _sender, _active) = member_on(&slot, 0);
+    let data = fixture(PT_DIR, PT[0]);
+    let bodies = Bodies::default();
+    let held = slot.clone().try_acquire_owned().unwrap();
+    // Its upload read at once, never read, and read 20 s after its arrival.
+    for case in 0..3 {
+        let arrival = Instant::now();
+        let waiter = match case {
+            0 => note(&grant, &bodies, data.len(), Some(data.clone()), None).await,
+            1 => note(&grant, &bodies, data.len(), None, None).await,
+            _ => {
+                let late = data.clone();
+                let body = Body::from_stream(stream::once(async move {
+                    time::sleep(Duration::from_secs(20)).await;
+                    Ok::<_, io::Error>(late)
+                }));
+                tokio::spawn(run(request(&grant, data.len(), body)))
+            }
+        };
+        assert_eq!(waiter.await.unwrap(), unavailable(), "{case}");
+        assert_eq!(arrival.elapsed(), MAX_WAIT, "{case}");
+        assert_eq!(lines.take(), [WAIT_ENDED], "{case}");
+        assert_eq!(waiting(&grant), [0, 0], "{case}");
+    }
+    assert_eq!(bodies.live(), 0);
+    drop(held);
+    assert_eq!(slot.available_permits(), 1);
+    assert_eq!(peer.calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_waiting_note_ends_as_an_admitted_note_ends_and_takes_no_slot_afterwards() {
+    let forbidden = (StatusCode::FORBIDDEN, json!({"error":"denied"}));
+    let data = fixture(PT_DIR, PT[0]);
+    for queued in [false, true] {
+        for case in [
+            "caller gone",
+            "dropped",
+            "revoked",
+            "sigusr1",
+            "member gone",
+        ] {
+            let lines = NoteLines::default();
+            let _log = tracing::subscriber::set_default(lines.clone());
+            let slot = Arc::new(Semaphore::new(1));
+            let (grant, peer, sender, active) = member_on(&slot, 0);
+            let bodies = Bodies::default();
+            let held = slot.clone().try_acquire_owned().unwrap();
+            let (gone, caller) = watch::channel(());
+            let upload = queued.then(|| data.clone());
+            let waiter = note(&grant, &bodies, data.len(), upload, Some(caller)).await;
+            assert_eq!(waiting(&grant), [1, 1]);
+            let start = Instant::now();
+            match case {
+                "caller gone" => drop(gone),
+                "dropped" => waiter.abort(),
+                "revoked" => sender.send(()).unwrap(),
+                // What the SIGUSR1 task does to every grant's lifetime.
+                "sigusr1" => drop(sender),
+                _ => active.store(false, Ordering::SeqCst),
+            }
+            let ended = waiter.await;
+            match case {
+                "caller gone" => assert_eq!(ended.unwrap(), unavailable()),
+                "dropped" => assert!(ended.unwrap_err().is_cancelled()),
+                _ => assert_eq!(ended.unwrap(), forbidden, "{case}"),
+            }
+            // Membership is checked once a second, as for an admitted note.
+            let polled = if case == "member gone" { 1 } else { 0 };
+            assert!(start.elapsed() <= Duration::from_secs(polled), "{case}");
+            assert_eq!(waiting(&grant), [0, 0], "{case} {queued}");
+            assert_eq!(bodies.live(), 0, "{case} {queued}");
+            drop(held);
+            assert_eq!(slot.available_permits(), 1, "{case} {queued}");
+            assert_eq!(peer.calls.load(Ordering::SeqCst), 0);
+            assert!(lines.take().is_empty(), "{case} {queued}");
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_note_above_4_mib_waits_for_nothing() {
+    let lines = NoteLines::default();
+    let _log = tracing::subscriber::set_default(lines.clone());
+    let slot = Arc::new(Semaphore::new(1));
+    let (grant, peer, _sender, _active) = member_on(&slot, 0);
+    let bodies = Bodies::default();
+    let held = slot.clone().try_acquire_owned().unwrap();
+    // With no free slot: refused before its body is read.
+    let large = run(request(&grant, LINE_BODY + 1, unread())).await;
+    assert_eq!(large, unavailable());
+    assert_eq!(lines.take(), [LINE_FULL]);
+    // A note of exactly 4 MiB still waits.
+    let waiter = note(&grant, &bodies, LINE_BODY, None, None).await;
+    assert_eq!(waiting(&grant), [1, 1]);
+    waiter.abort();
+    assert!(waiter.await.unwrap_err().is_cancelled());
+    drop(held);
+    // With the slot free: read under the slot and checked, as before.
+    let zeros = Bytes::from(vec![0; LINE_BODY + 1]);
+    let read = note(&grant, &bodies, zeros.len(), Some(zeros), None).await;
+    assert_eq!(waiting(&grant), [0, 0]);
+    assert_eq!(
+        read.await.unwrap(),
+        (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            json!({"error":"invalid_audio"})
+        )
+    );
+    assert!(lines.take().is_empty());
+    assert_eq!((slot.available_permits(), bodies.live()), (1, 0));
+    assert_eq!(peer.calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_waiting_note_with_a_short_or_long_upload_is_invalid_audio() {
+    let lines = NoteLines::default();
+    let _log = tracing::subscriber::set_default(lines.clone());
+    let slot = Arc::new(Semaphore::new(1));
+    let (grant, peer, _sender, _active) = member_on(&slot, 0);
+    let data = fixture(PT_DIR, PT[0]);
+    let bodies = Bodies::default();
+    let held = slot.clone().try_acquire_owned().unwrap();
+    for length in [data.len() + 1, data.len() - 1] {
+        let waiter = note(&grant, &bodies, length, Some(data.clone()), None).await;
+        assert_eq!(
+            waiter.await.unwrap(),
+            (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                json!({"error":"invalid_audio"})
+            )
+        );
+        assert_eq!(waiting(&grant), [0, 0]);
+    }
+    assert!(lines.take().is_empty());
+    assert_eq!(bodies.live(), 0);
+    drop(held);
+    assert_eq!(slot.available_permits(), 1);
+    assert_eq!(peer.calls.load(Ordering::SeqCst), 0);
 }

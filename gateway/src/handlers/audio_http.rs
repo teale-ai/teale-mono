@@ -1,6 +1,10 @@
 //! Audio admission on the existing inference POST. The gateway installs no
 //! grant or peer by default. HTTP inputs cannot construct either extension.
-use std::{sync::Arc, time::Duration};
+use std::{
+    collections::{btree_map::Entry, BTreeMap},
+    sync::Arc,
+    time::Duration,
+};
 
 use async_trait::async_trait;
 use axum::body::HttpBody;
@@ -34,6 +38,13 @@ use teale_protocol::audio::{AUTO_MODEL as MODEL, TASK};
 const MAX_BODY: usize = 64 << 20;
 const MAX_TEXT: usize = 1 << 20;
 const MAX_NOTE_TIME: Duration = Duration::from_secs(1740);
+/// A member's note up to this size that finds no free slot reads its upload
+/// and waits its turn, at most `MAX_WAIT` from its arrival.
+const LINE_BODY: usize = 4 << 20;
+/// At most this many notes wait for one counter, and this many of one grant.
+const MAX_WAITING: usize = 8;
+const MAX_WAITING_PER_GRANT: usize = 2;
+const MAX_WAIT: Duration = Duration::from_secs(30);
 
 #[derive(Clone)]
 pub(crate) struct AudioGrants(pub Arc<[Arc<AudioGrant>]>);
@@ -60,6 +71,67 @@ pub(crate) struct AudioGrant {
 struct NoteSlots {
     _aggregate: OwnedSemaphorePermit,
     _pilot: Option<OwnedSemaphorePermit>,
+}
+
+/// Notes waiting for a slot, counted for each counter and for each grant by
+/// the address of its `Arc`. A waiting note holds its grant, and through it
+/// the counter, so an address cannot be reused while it is counted; a count
+/// that returns to 0 is removed.
+static LINE: std::sync::Mutex<BTreeMap<usize, usize>> = std::sync::Mutex::new(BTreeMap::new());
+
+/// A note's place in the line, given back when it is dropped.
+struct Place {
+    grant: Arc<AudioGrant>,
+    until: Instant,
+}
+
+impl Place {
+    /// A place for a member's note that found no free slot, or today's 503.
+    fn take(grant: &Arc<AudioGrant>, length: usize) -> Result<Self, Failure> {
+        if !matches!(grant.access, Access::Member(_)) {
+            return Err(Failure::Unavailable);
+        }
+        let [counter, own] = keys(grant);
+        let mut line = LINE.lock().unwrap_or_else(|e| e.into_inner());
+        let waiting = |key| line.get(&key).copied().unwrap_or(0);
+        if length > LINE_BODY
+            || waiting(counter) >= MAX_WAITING
+            || waiting(own) >= MAX_WAITING_PER_GRANT
+        {
+            drop(line);
+            tracing::warn!("audio note: line full");
+            return Err(Failure::Unavailable);
+        }
+        for key in [counter, own] {
+            *line.entry(key).or_default() += 1;
+        }
+        Ok(Self {
+            grant: grant.clone(),
+            until: Instant::now() + MAX_WAIT,
+        })
+    }
+}
+
+/// A grant's two keys in the line: its counter's, and its own.
+fn keys(grant: &Arc<AudioGrant>) -> [usize; 2] {
+    [
+        Arc::as_ptr(&grant.slot) as usize,
+        Arc::as_ptr(grant) as usize,
+    ]
+}
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        let mut line = LINE.lock().unwrap_or_else(|e| e.into_inner());
+        for key in keys(&self.grant) {
+            if let Entry::Occupied(mut count) = line.entry(key) {
+                *count.get_mut() -= 1;
+                if *count.get() == 0 {
+                    count.remove();
+                }
+            }
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -290,14 +362,11 @@ async fn handle(mut req: Request, permit: Permit) -> Result<Response, Failure> {
         .map(|s| s.clone().try_acquire_owned())
         .transpose()
         .map_err(|_| Failure::Unavailable)?;
-    let slot = Arc::new(NoteSlots {
-        _aggregate: grant
-            .slot
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| Failure::Unavailable)?,
-        _pilot: pilot,
-    });
+    // A note that finds no free slot may take a place in the line instead.
+    let aggregate = match grant.slot.clone().try_acquire_owned() {
+        Ok(aggregate) => Ok(aggregate),
+        Err(_) => Err(Place::take(grant, permit.length)?),
+    };
     let mut revoked = grant.lifetime.clone();
     let caller = req.extensions_mut().remove::<CallerGone>();
     let disconnected = async move {
@@ -312,28 +381,32 @@ async fn handle(mut req: Request, permit: Permit) -> Result<Response, Failure> {
     let (_note_sender, lifetime) = watch::channel(());
     let deadline = Instant::now() + MAX_NOTE_TIME;
     let work = async {
-        let mut body = req.into_body();
-        let mut ogg = Vec::new();
-        ogg.try_reserve_exact(permit.length)
-            .map_err(|_| Failure::Unavailable)?;
-        let mut frames = 0usize;
-        while let Some(frame) = poll_fn(|cx| std::pin::Pin::new(&mut body).poll_frame(cx)).await {
-            let chunk = frame
-                .map_err(|_| Failure::Invalid)?
-                .into_data()
-                .map_err(|_| Failure::Invalid)?;
-            if chunk.len() > permit.length - ogg.len() {
-                return Err(Failure::Invalid);
+        let body = req.into_body();
+        let (ogg, aggregate) = match aggregate {
+            Ok(aggregate) => (upload(body, permit.length).await?, aggregate),
+            Err(place) => {
+                let queued = async {
+                    let ogg = upload(body, permit.length).await?;
+                    // Tokio's semaphore is first come, first served, and a
+                    // permit given back goes to the head of its queue before
+                    // a newcomer's `try_acquire_owned` can take it.
+                    let aggregate = grant.slot.clone().acquire_owned().await;
+                    Ok((ogg, aggregate.map_err(|_| Failure::Unavailable)?))
+                };
+                let queued = time::timeout_at(place.until, queued).await;
+                let taken = queued.map_err(|_| {
+                    tracing::warn!("audio note: wait ended");
+                    Failure::Unavailable
+                })??;
+                drop(place);
+                tracing::info!("audio note: waited");
+                taken
             }
-            ogg.extend_from_slice(&chunk);
-            frames += 1;
-            if frames.is_multiple_of(32) {
-                tokio::task::yield_now().await;
-            }
-        }
-        if ogg.len() != permit.length {
-            return Err(Failure::Invalid);
-        }
+        };
+        let slot = Arc::new(NoteSlots {
+            _aggregate: aggregate,
+            _pilot: pilot,
+        });
         grant.check()?;
         media::check_ogg(&ogg)
             .await
@@ -364,6 +437,32 @@ async fn handle(mut req: Request, permit: Permit) -> Result<Response, Failure> {
         _ = time::sleep_until(deadline) => Err(Failure::Unavailable),
         result = work => result,
     }
+}
+
+/// The whole upload, exactly `length` bytes.
+async fn upload(mut body: axum::body::Body, length: usize) -> Result<Vec<u8>, Failure> {
+    let mut ogg = Vec::new();
+    ogg.try_reserve_exact(length)
+        .map_err(|_| Failure::Unavailable)?;
+    let mut frames = 0usize;
+    while let Some(frame) = poll_fn(|cx| std::pin::Pin::new(&mut body).poll_frame(cx)).await {
+        let chunk = frame
+            .map_err(|_| Failure::Invalid)?
+            .into_data()
+            .map_err(|_| Failure::Invalid)?;
+        if chunk.len() > length - ogg.len() {
+            return Err(Failure::Invalid);
+        }
+        ogg.extend_from_slice(&chunk);
+        frames += 1;
+        if frames.is_multiple_of(32) {
+            tokio::task::yield_now().await;
+        }
+    }
+    if ogg.len() != length {
+        return Err(Failure::Invalid);
+    }
+    Ok(ogg)
 }
 
 // The first speech window's language is the note's. A window with no speech,
@@ -494,7 +593,8 @@ impl Note {
 
 #[cfg(test)]
 pub(crate) use tests::{
-    post_long_note, post_qwen_note, post_short_note, submit_windows, QWEN_TEST_TOKEN, TEST_TOKEN,
+    post_long_note, post_qwen_note, post_short_note, submit_windows, waiting, QWEN_TEST_TOKEN,
+    TEST_TOKEN,
 };
 #[cfg(test)]
 #[path = "audio_http_tests.rs"]
