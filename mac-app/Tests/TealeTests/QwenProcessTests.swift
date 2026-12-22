@@ -701,7 +701,7 @@ final class QwenProcessTests: XCTestCase {
     /// memory) is relaunched every time, and the dead one is reaped first.
     /// Each round is a fresh runner: SIGKILL from outside, the 2 s wait, then
     /// the new worker must start. On macOS the relaunch used to hang now and
-    /// then; on failure the test prints every thread's stack.
+    /// then.
     func testWorkerThatDiesByItselfIsRelaunchedEveryTime() async throws {
         for round in 1...40 {
             let supervision = Supervision()
@@ -715,7 +715,6 @@ final class QwenProcessTests: XCTestCase {
             let deadline = Date().addingTimeInterval(3)
             while supervision.count("start") < 2, Date() < deadline { try await Task.sleep(nanoseconds: 10_000_000) }
             guard supervision.count("start") == 2 else {
-                for line in threadStacks() { FileHandle.standardError.write(Data("stack \(line)\n".utf8)) }
                 XCTFail("round \(round): no relaunch 3 s after the wait; launches \(supervision.count("launch"))")
                 return
             }
@@ -725,40 +724,3 @@ final class QwenProcessTests: XCTestCase {
         }
     }
 }
-
-#if os(macOS)
-private var stackFrames = UnsafeMutablePointer<UnsafeMutableRawPointer?>.allocate(capacity: 64)
-private var stackDepth: Int32 = -1
-
-/// Every other thread's stack: each one records its frames in a SIGUSR2
-/// handler, and they are named with dladdr afterwards.
-private func threadStacks() -> [String] {
-    _ = stackFrames
-    stackDepth = -1
-    signal(SIGUSR2) { _ in stackDepth = backtrace(stackFrames, 64) }
-    var list: thread_act_array_t?
-    var count: mach_msg_type_number_t = 0
-    guard task_threads(mach_task_self_, &list, &count) == KERN_SUCCESS, let list else { return ["task_threads failed"] }
-    var lines: [String] = []
-    for index in 0..<Int(count) {
-        guard let thread = pthread_from_mach_thread_np(list[index]), pthread_equal(thread, pthread_self()) == 0 else { continue }
-        var id: UInt64 = 0
-        pthread_threadid_np(thread, &id)
-        stackDepth = -1
-        guard pthread_kill(thread, SIGUSR2) == 0 else { continue }
-        var tries = 0
-        while stackDepth < 0, tries < 100 { usleep(2_000); tries += 1 }
-        let frames = (0..<Int(max(stackDepth, 0))).map { frame -> String in
-            var info = Dl_info()
-            guard let address = stackFrames[frame], dladdr(address, &info) != 0 else { return "?" }
-            if let name = info.dli_sname { return String(cString: name) }
-            let image = info.dli_fname.map { String(cString: $0).split(separator: "/").last.map(String.init) ?? "" } ?? "?"
-            return image + "+" + String(UInt(bitPattern: address) - UInt(bitPattern: info.dli_fbase), radix: 16)
-        }
-        lines.append("t\(id): " + frames.prefix(24).joined(separator: " < "))
-    }
-    return lines
-}
-#else
-private func threadStacks() -> [String] { [] }
-#endif
