@@ -294,6 +294,9 @@ helpers and their Fly children on the release host. Reconcile any open legacy re
 confirming both hosts are idle. The new tool can display a legacy pending
 record and refuses to archive it or start a rollback against it. Existing
 completed receipts continue to work. Keep CI deploys and other independent writers idle during reconciliation.
+Once a shared Qwen list is live, only this version of the tools or a later one
+may stage, activate or roll back. An older copy knows no list: it would stage
+the roster without it, which drops the list for every box.
 
 1. After an interrupt, timeout or lost response, run `node roster.cjs pending`.
    It opens the sealed intent and tries a fresh observation. A busy release host
