@@ -602,7 +602,8 @@ async fn a_mixed_note_keeps_its_order_and_joins_by_script() {
     advertise(&registry, PRIMARY);
     advertise_auto(&registry, QWEN);
     let _beat = heartbeat(&registry, &[PRIMARY, QWEN]);
-    let mut wire = Peer::new(&registry, &relay, out);
+    let (mut macs, _split) = judge::split(&registry, &relay, out, [QWEN, PRIMARY]);
+    let [wire, whisper] = &mut macs;
     // The pinned long note has eight speech windows.
     let windows = [
         Some(("Bom dia.", "pt")),
@@ -615,14 +616,23 @@ async fn a_mixed_note_keeps_its_order_and_joins_by_script() {
         Some(("Até logo.", "pt")),
     ];
     let (note, ()) = tokio::join!(post_long_note(grant), async {
-        for window in windows {
+        for (index, window) in windows.into_iter().enumerate() {
+            if index == 0 {
+                // Also asked at Whisper, whose `pt` lets Qwen answer the note.
+                let (text, language) = window.unwrap();
+                tokio::join!(
+                    wire.qwen_says(text, language),
+                    whisper.whisper_says(text, language)
+                );
+                continue;
+            }
             let (mut noise, id) = wire.accept_auto(QWEN, 41).await;
             let Some((text, language)) = window else {
                 let busy = serde_json::json!({"audioError":{"requestId":id,"code":"busy"}});
                 wire.reply(&mut noise, &serde_json::to_vec(&busy).unwrap())
                     .await;
                 wire.outgoing("relayClose").await;
-                wire.answer(PRIMARY, 31, "Tudo bem?", "pt").await;
+                whisper.answer(PRIMARY, 31, "Tudo bem?", "pt").await;
                 continue;
             };
             wire.reply(&mut noise, &result_json(&id, text, language))
@@ -637,7 +647,7 @@ async fn a_mixed_note_keeps_its_order_and_joins_by_script() {
         note.1,
         serde_json::json!({"status":"ok","text":"Bom dia. Tudo bem?你好。再见。ok你好Até logo.","language":"pt","cost":0})
     );
-    assert!(wire.out.try_recv().is_err() && relay.audio.lock().is_empty());
+    judge::quiet(&mut macs, &relay, &registry).await;
     let notes: Vec<_> = lines
         .take()
         .into_iter()
@@ -708,18 +718,21 @@ async fn each_answered_note_names_its_engines() {
     advertise(&registry, PRIMARY);
     advertise_auto(&registry, QWEN);
     let _beat = heartbeat(&registry, &[PRIMARY, QWEN]);
-    let mut wire = Peer::new(&registry, &relay, out);
+    let (mut macs, _split) = judge::split(&registry, &relay, out, [QWEN, PRIMARY]);
+    let [wire, whisper] = &mut macs;
     let notes = |lines: Vec<String>| -> Vec<String> {
         lines
             .into_iter()
             .filter(|l| l.starts_with("audio note") || l.starts_with("audio qwen"))
             .collect()
     };
+    // Each note's one window is also asked at Whisper.
     let (note, ()) = tokio::join!(post_short_note(grant), async {
         let (mut noise, id) = wire.accept_auto(QWEN, 41).await;
         wire.reply(&mut noise, &result_json(&id, "Olá.", "pt"))
             .await;
         wire.outgoing("relayClose").await;
+        whisper.whisper_says("Olá.", "pt").await;
     });
     assert_eq!(note.1["text"], "Olá.");
     assert_eq!(notes(lines.take()), ["audio note: qwen"]);
@@ -728,7 +741,7 @@ async fn each_answered_note_names_its_engines() {
         wire.reply(&mut noise, &result_json(&id, "Olá.", "xx"))
             .await;
         wire.outgoing("relayClose").await;
-        wire.answer(PRIMARY, 31, "Olá.", "pt").await;
+        whisper.whisper_says("Olá.", "pt").await;
     });
     assert_eq!(note.1["text"], "Olá.");
     assert_eq!(notes(lines.take()), [FALLBACK, "audio note: whisper"]);
@@ -737,10 +750,11 @@ async fn each_answered_note_names_its_engines() {
         let (mut noise, id) = wire.accept_auto(QWEN, 41).await;
         wire.reply(&mut noise, &result_json(&id, "", "und")).await;
         wire.outgoing("relayClose").await;
+        whisper.whisper_says("", "pt").await;
     });
     assert_eq!(note.1["status"], "no_speech");
     assert!(notes(lines.take()).is_empty());
-    assert!(wire.out.try_recv().is_err() && relay.audio.lock().is_empty());
+    judge::quiet(&mut macs, &relay, &registry).await;
     // Every note slot and supplier slot is given back, the fallback's too.
     let slots = tokio::time::timeout(
         std::time::Duration::from_secs(10),

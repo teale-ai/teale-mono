@@ -107,6 +107,19 @@ For each speech window of a requester's note, the gateway asks the list in order
 
 The window's result is Qwen's when it has text in one of the 30 languages the Mac may name. When Qwen hears no speech after its re-asks, the window is skipped and Whisper is not asked. When the caller is gone or the note has ended, nothing more is sent. Every other outcome asks the requester's Whisper route exactly as before, once: no candidate, every Mac busy, a lost request, the 30 seconds over, any supplier error, a refused hello, or a result with an unlisted language. Each such window logs `audio qwen window: whisper fallback`. The Qwen session is closed before Whisper is asked, and a late Qwen answer is never used.
 
+### Whisper judges each note's language first
+
+Qwen can name a wrong listed language for a language it does not know, so in a PIN with the list the rule above applies only once Whisper has judged the note. A note starts unjudged. Each unjudged speech window is asked at the list (30 seconds) and at the requester's Whisper route (its own 60 seconds) at the same time, and its result waits for both:
+
+- Whisper has text in a language Qwen knows (the 30 codes, or `tl`, Whisper's name for Filipino): from this window on the note follows the rule above. This window's result is Qwen's when usable, else Whisper's answer already in hand, with the fallback line; Whisper is not asked again. When Qwen heard no speech, Whisper's text is used without the line.
+- Whisper has text in any other language: this window and every later one are Whisper's alone. The Qwen ask ends at once and a late Qwen answer is never used. The note logs `audio language judge: whisper only` once, at info.
+- Whisper hears no speech: the note stays unjudged; the window is Qwen's when usable, else skipped.
+- Whisper gives no answer (no candidate, busy, lost, timed out, any error): the note stays unjudged and the gateway logs `audio language judge: unavailable` at warn. The window is Qwen's when usable, skipped when Qwen heard no speech, and otherwise fails as a Whisper failure does.
+
+One note is judged at a time across the gateway. An unjudged window waits for its turn before its two asks, first come, first served, and gives the turn back when both asks have ended; the caller leaving or the note ending also ends the wait. The window's time limits start when its asks start. Only an unjudged window waits: a judged note's windows, every window after `SIGUSR2`, the pilot, and every note without the list never do. Two notes that start in the same moment are therefore judged one after the other, and the second waits as long as the first's judged window takes, normally a second or two and at worst that window's time limits.
+
+The verdict belongs to one note. The first speech window of every note is therefore transcribed twice, and a note that changes language later is not judged again. After `SIGUSR2` nothing is judged and every window goes to Whisper. The pilot and the explicit Mandarin route are never judged.
+
 In a PIN with the list, two windows are joined with nothing between them when the character before or after the join is Han, Hiragana, Katakana, Thai, Lao, Khmer or Myanmar script, CJK punctuation (U+3000 to U+303F) or a full-width form (U+FF00 to U+FFEF); otherwise with one space. This holds whichever engine answered, so a Chinese note that Whisper answers is also joined without spaces. The explicit Mandarin route still joins its windows directly. At the end of each note with speech, the gateway logs one of `audio note: qwen`, `audio note: whisper` or `audio note: mixed`, by the engines that gave its speech windows. The reply keeps its four keys; its `language` is still the first speech window's label.
 
 Automatic notes count as pooled, two at a time, when the file lists more than one distinct supplier across the primary, the fallbacks and `qwen_suppliers`. Qwen relay sessions, explicit and automatic together, are capped at two when the list has more than one entry or an explicit route lists more than one supplier, and at one otherwise. One supplier still takes one session at a time.
@@ -114,6 +127,7 @@ Automatic notes count as pooled, two at a time, when the file lists more than on
 Switches and the way back:
 
 - `SIGUSR1` is unchanged: it ends every audio grant.
+- `GET /health` reports `"audio":"on"` while the audio grants built at start are live, and `"audio":"off"` when none were built (settings missing or refused) or `SIGUSR1` has ended them. Its status code and other fields do not depend on it.
 - `SIGUSR2` ends the explicit Qwen grants and, from the same moment, sends no automatic window to Qwen until the gateway restarts. Windows already at a Qwen Mac may finish. The list, not the switch, decides how windows are joined and logged: after `SIGUSR2` a note in a PIN with the list is still joined by script and still logs `audio note: whisper`.
 - Removing `qwen_suppliers` and restarting the gateway restores the previous behaviour.
 - A Mac restarted without `TEALE_AUDIO_PROFILE` advertises Whisper again; the gateway needs no change.
