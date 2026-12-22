@@ -69,6 +69,27 @@ EDITS = {SITE + p: e for p, e in {
         ("arm64/15", "/opt/homebrew/Cellar/gcc@13/13.4.0/lib/gcc/13", "@loader_path/../../..")],
 }.items()}
 CPYTHON_NOTICES = ["lib/python3.12/LICENSE.txt"]
+# The code in the kept CPython files, from the vendor's python/PYTHON.json for
+# this release and target: the interpreter and the libraries its built-in
+# modules link statically. Each needs its notices in the notices root. Not
+# here: Tcl/Tk (only in the excluded _tkinter), and ncurses, libedit and zlib,
+# which the interpreter loads from /usr/lib.
+CPYTHON_LIBRARIES = {
+    "cpython": ["LICENSE.cpython.txt"],
+    "bzip2": ["LICENSE.bzip2.txt"],
+    "expat": ["LICENSE.expat.txt"],
+    "libffi": ["LICENSE.libffi.txt"],
+    "liblzma": ["LICENSE.liblzma.txt"],
+    "libuuid": ["LICENSE.libuuid.txt"],
+    "mpdecimal": ["LICENSE.mpdecimal.txt"],
+    "openssl": ["LICENSE.openssl-1.1.txt", "LICENSE.openssl-3.txt"],
+    "sqlite": ["LICENSE.sqlite.txt"],
+}
+# The speech model's component: the pinned weights, the license its card states,
+# and its notices (the license text and the card at the pinned revision).
+MODEL_ARTIFACT = "model.safetensors"
+MODEL_LICENSE = "Apache-2.0"
+MODEL_NOTICES = ["LICENSE-2.0.txt", "README.md"]
 LICENSE_FILE = re.compile(r"(licen[cs]e|copying|notice|authors)", re.I)
 LICENSE = re.compile(r"[a-zA-Z0-9(). +:-]{1,180}")
 
@@ -102,6 +123,35 @@ def license_of(meta):
         if value and "\n" not in value and LICENSE.fullmatch(value):
             return value, field
     return "NOASSERTION", None
+
+
+def cpython_notices(sources, files):
+    # LICENSE.txt and every notice of component cpython; each pinned one must land
+    # under share/licenses/cpython/, and each library must have its notices.
+    pinned = {"share/licenses/" + dest for n in sources["notices"] if n["component"] == "cpython"
+              for dest in n["members"].values()}
+    kept = {p for p, r in files.items() if r["component"] == "cpython" and r["root"] == "notices"}
+    need(pinned == kept and all(p.startswith("share/licenses/cpython/") for p in pinned),
+         "CPython notice that lands nowhere")
+    for library, names in CPYTHON_LIBRARIES.items():
+        need(all("share/licenses/cpython/" + n in kept for n in names), "no license notice for CPython library " + library)
+    need(kept == {"share/licenses/cpython/" + n for names in CPYTHON_LIBRARIES.values() for n in names},
+         "CPython notice for no listed library")
+    return CPYTHON_NOTICES + sorted(kept)
+
+
+def model_component(sources, files, data_of):
+    # The model owns exactly its license text and its card, and the card must state the license.
+    folder = "share/licenses/" + stage.MODEL + "/"
+    notices = sorted(p for p, r in files.items() if r["component"] == stage.MODEL)
+    need(notices == [folder + n for n in MODEL_NOTICES], "unexpected notices for " + stage.MODEL)
+    front = data_of[folder + "README.md"].split(b"\n---\n", 1)[0].split(b"\n")
+    need(front[0] == b"---" and b"license: " + MODEL_LICENSE.lower().encode() in front,
+         "the model card states another license")
+    weights = [f for f in sources["model"]["files"] if f["name"] == MODEL_ARTIFACT]
+    need(len(weights) == 1, "no pinned " + MODEL_ARTIFACT)
+    return {"version": sources["model"]["revision"], "artifact": MODEL_ARTIFACT,
+            "artifact_sha256": weights[0]["sha256"], "license": MODEL_LICENSE, "notices": notices}
 
 
 def generate(sources, downloads):
@@ -150,8 +200,10 @@ def generate(sources, downloads):
         native.audit(images, set(files))
     components = {"cpython": {"version": stage.PINS["cpython"], "artifact": sources["cpython"]["name"],
                               "artifact_sha256": sources["cpython"]["sha256"], "license": "NOASSERTION",
-                              "notices": CPYTHON_NOTICES}}
+                              "notices": cpython_notices(sources, files)},
+                  stage.MODEL: model_component(sources, files, data_of)}
     report["license_source"]["cpython"] = None
+    report["license_source"][stage.MODEL] = "model card"
     for wheel in sources["wheels"]:
         name, version = unpack.distribution(wheel["name"])
         dist = next(p for p in files if p.startswith(SITE) and p.endswith(".dist-info/METADATA")

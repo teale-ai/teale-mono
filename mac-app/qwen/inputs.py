@@ -2,9 +2,9 @@
 
 list: one line per file, "downloads" or "model", its name and its upstream URL.
 check: every download is a regular file with its pinned size and SHA-256; the
-approved lock names exactly the pinned CPython archive and wheels; the model
-files are the nine the worker pins. Nothing downloaded is executed. Run with a
-trusted Python 3.11+ -I -B -S.
+approved lock names exactly the pinned CPython archive and wheels, and the
+model's revision and weights; the model files are the nine the worker pins.
+Nothing downloaded is executed. Run with a trusted Python 3.11+ -I -B -S.
 """
 import argparse
 import ast
@@ -16,6 +16,7 @@ import stat
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import stage
 import unpack
 
 from unpack import need
@@ -53,7 +54,14 @@ def check(sources, downloads, model, lockfile, approved, worker):
     lock = json.loads(raw, object_pairs_hook=unpack.unique)
     pinned = {sources["cpython"]["name"]: sources["cpython"]["sha256"]}
     pinned.update((w["name"], w["sha256"]) for w in sources["wheels"])
-    locked = {c["artifact"]: c["artifact_sha256"] for c in lock["components"].values()}
+    comps = dict(lock["components"])
+    # The model's component owns its notices only; it names the pinned revision and weights.
+    need(stage.MODEL in comps, "the approved lock has no model component")
+    speech = comps.pop(stage.MODEL)
+    weights = {e["name"]: e["sha256"] for e in sources["model"]["files"]}
+    need(speech["version"] == sources["model"]["revision"] and speech["artifact"] in weights
+         and weights[speech["artifact"]] == speech["artifact_sha256"], "the approved lock and the pinned model differ")
+    locked = {c["artifact"]: c["artifact_sha256"] for c in comps.values()}
     need(pinned == locked, "the approved lock and the pinned sources name different archives")
     pins = worker_pins(worker)
     need(sources["model"]["revision"] == pins["REVISION"] and
