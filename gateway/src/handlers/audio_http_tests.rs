@@ -742,8 +742,10 @@ async fn the_note_length_limit_counts_a_separator_for_v1_and_none_for_mandarin()
     for (grant, joined) in [(&v1, "x Olá."), (&qwen, "x第1段。")] {
         // Room for exactly one window and its separator, then one byte less.
         let room = joined.len() - 1;
-        let mut note = Note::default();
-        note.text = "x".repeat(MAX_TEXT - room);
+        let mut note = Note {
+            text: "x".repeat(MAX_TEXT - room),
+            ..Default::default()
+        };
         note.submit(&pcm, grant, &grant.lifetime).await.unwrap();
         assert!(note.text.len() == MAX_TEXT && note.text.ends_with(joined));
         note.text = "x".repeat(MAX_TEXT - room + 1);
