@@ -91,7 +91,7 @@ private final class Supervision: @unchecked Sendable {
 }
 
 final class QwenProcessTests: XCTestCase {
-    private static let ready = #"printf 'QWEN-ZH-2\n'; "#
+    private static let ready = #"printf 'QWEN-ASR-3\n'; "#
     private static let request = "/bin/dd bs=1 count=6 of=/dev/null 2>/dev/null; "
     /// Answers up to eight 2-byte requests with "abc" on one process.
     private static let answering = #"for i in 1 2 3 4 5 6 7 8; do /bin/dd bs=1 count=6 of=/dev/null 2>/dev/null; printf '\000\000\000\000\003abc'; done; exec /bin/sleep 60"#
@@ -268,7 +268,7 @@ final class QwenProcessTests: XCTestCase {
         let engine = QwenASRTranscriber(loadTimeout: .milliseconds(30), configure: { process in
             Thread.sleep(forTimeInterval: 0.1)
             process.executableURL = URL(fileURLWithPath: "/bin/sh")
-            process.arguments = ["-c", "printf 'QWEN-ZH-2\\n'; exec /bin/sleep 60"]
+            process.arguments = ["-c", "printf 'QWEN-ASR-3\\n'; exec /bin/sleep 60"]
         }, didStop: { withdrawn.fulfill() })
         do {
             try await engine.load()
@@ -566,7 +566,7 @@ final class QwenProcessTests: XCTestCase {
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
         let withdrawn = expectation(description: "off switch withdrew readiness")
-        let engine = runner("printf 'QWEN-ZH-2\\n'; exec /bin/sleep 60", defaults: defaults) { withdrawn.fulfill() }
+        let engine = runner("printf 'QWEN-ASR-3\\n'; exec /bin/sleep 60", defaults: defaults) { withdrawn.fulfill() }
         defer { engine.stop() }
         try await engine.load()
         defaults.set(true, forKey: QwenASRTranscriber.disabledKey)
@@ -575,7 +575,7 @@ final class QwenProcessTests: XCTestCase {
     }
 
     func testResidentProcessServesTwoFramedRequests() async throws {
-        let engine = runner(#"printf 'QWEN-ZH-2\n'; for i in 1 2; do /bin/dd bs=1 count=6 of=/dev/null 2>/dev/null; printf '\000\000\000\000\003abc'; done; exec /bin/sleep 60"#) {}
+        let engine = runner(#"printf 'QWEN-ASR-3\n'; for i in 1 2; do /bin/dd bs=1 count=6 of=/dev/null 2>/dev/null; printf '\000\000\000\000\003abc'; done; exec /bin/sleep 60"#) {}
         defer { engine.stop() }
         try await engine.load()
         for _ in 0..<2 {
@@ -591,7 +591,7 @@ final class QwenProcessTests: XCTestCase {
                        #"printf '\002\000\000\000\000'; exec /bin/sleep 60"#,
                        #"printf '\001\000\000\000\001x'; exec /bin/sleep 60"#] {
             let withdrawn = expectation(description: "withdrawn")
-            let engine = runner("printf 'QWEN-ZH-2\\n'; " + script, timeout: .milliseconds(500)) { withdrawn.fulfill() }
+            let engine = runner("printf 'QWEN-ASR-3\\n'; " + script, timeout: .milliseconds(500)) { withdrawn.fulfill() }
             try await engine.load()
             do {
                 _ = try await engine.transcribe(pcm16le: Data([0, 0]), language: "zh")
@@ -601,6 +601,100 @@ final class QwenProcessTests: XCTestCase {
             await fulfillment(of: [withdrawn], timeout: 2)
             engine.stop()
         }
+    }
+
+    /// An `auto` request is the old header with 1 in its first byte; a `zh`
+    /// request keeps the old bytes. A `detected` reply carries the code.
+    func testAutoRequestCarriesTheSelectorAndReturnsTheCode() async throws {
+        let dir = try freshDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        func read(_ name: String) -> String { #"/bin/dd bs=1 count=6 of='\#(dir.path)/\#(name)' 2>/dev/null; "# }
+        let engine = runner(Self.ready + read("1") + #"printf '\002\000\000\000\010pt\000Bom dia.'; "#
+                            + read("2") + #"printf '\002\000\000\000\000und'; "#
+                            + read("3") + #"printf '\000\000\000\000\003abc'; exec /bin/sleep 60"#) {}
+        defer { engine.stop() }
+        try await engine.load()
+        let spoken = try await engine.transcribe(pcm16le: Data([0, 0]), language: nil)
+        XCTAssertEqual([spoken.text, spoken.language], ["Bom dia.", "pt"])
+        let silent = try await engine.transcribe(pcm16le: Data([0, 0]), language: nil)
+        XCTAssertEqual([silent.text, silent.language], ["", "und"])
+        let forced = try await engine.transcribe(pcm16le: Data([0, 0]), language: "zh")
+        XCTAssertEqual([forced.text, forced.language], ["abc", "zh"])
+        XCTAssertEqual(try Data(contentsOf: dir.appendingPathComponent("1")), Data([1, 0, 0, 2, 0, 0]))
+        XCTAssertEqual(try Data(contentsOf: dir.appendingPathComponent("2")), Data([1, 0, 0, 2, 0, 0]))
+        XCTAssertEqual(try Data(contentsOf: dir.appendingPathComponent("3")), Data([0, 0, 0, 2, 0, 0]))
+        XCTAssertTrue(engine.isReady)
+    }
+
+    func testDetectedLanguageFieldIsOneOfTheFixedCodes() async throws {
+        for code in QwenDetectedLanguage.codes {
+            let field = Data(code.utf8) + Data(count: 3 - code.utf8.count)
+            XCTAssertEqual(QwenASRTranscriber.detectedLanguage(field, empty: false), code)
+            XCTAssertNil(QwenASRTranscriber.detectedLanguage(field, empty: true))
+        }
+        XCTAssertEqual(QwenASRTranscriber.detectedLanguage(Data("und".utf8), empty: true), "und")
+        for field in [Data("und".utf8), Data("xx\0".utf8), Data("tl\0".utf8), Data("PT\0".utf8), Data("pt ".utf8),
+                      Data("\0pt".utf8), Data("pt\0".utf8).prefix(2), Data([0, 0, 0]), Data([0xFF, 0x41, 0x41])] {
+            XCTAssertNil(QwenASRTranscriber.detectedLanguage(field, empty: false))
+        }
+        XCTAssertNil(QwenASRTranscriber.detectedLanguage(Data([0, 0, 0]), empty: true))
+    }
+
+    /// A code outside the table, `und` with text or a code without text
+    /// fails that request only (`internal`); the same worker serves on.
+    func testUnknownDetectedCodeFailsOnlyThatRequest() async throws {
+        let answers = [#"\002\000\000\000\001xx\000x"#, #"\002\000\000\000\001undx"#, #"\002\000\000\000\000pt\000"#,
+                       #"\002\000\000\000\001tl\000x"#, #"\002\000\000\000\002pt\000ok"#]
+        let engine = runner(Self.ready + answers.map { Self.request + "printf '\($0)'; " }.joined() + "exec /bin/sleep 60") {}
+        defer { engine.stop() }
+        try await engine.load()
+        for _ in 0..<4 {
+            do {
+                _ = try await engine.transcribe(pcm16le: Data([0, 0]), language: nil)
+                XCTFail("expected a failed request")
+            } catch {
+                XCTAssertTrue(error is QwenRequestFailed, "\(error)")
+            }
+            XCTAssertTrue(engine.isReady)
+        }
+        let last = try await engine.transcribe(pcm16le: Data([0, 0]), language: nil)
+        XCTAssertEqual([last.text, last.language], ["ok", "pt"])
+    }
+
+    /// A reply framed for the other selector breaks the channel: withdrawn.
+    func testReplyOfTheOtherSelectorWithdraws() async throws {
+        for (language, script) in [(nil, #"printf '\000\000\000\000\003abc'; exec /bin/sleep 60"#),
+                                   ("zh", #"printf '\002\000\000\000\003zh\000abc'; exec /bin/sleep 60"#),
+                                   (nil, #"printf '\002\000\000\040\001pt\000'; exec /bin/sleep 60"#)] as [(String?, String)] {
+            let withdrawn = expectation(description: "withdrawn")
+            let engine = runner(Self.ready + Self.request + script, timeout: .milliseconds(500)) { withdrawn.fulfill() }
+            try await engine.load()
+            do {
+                _ = try await engine.transcribe(pcm16le: Data([0, 0]), language: language)
+                XCTFail("expected rejection")
+            } catch {
+                XCTAssertEqual(error as? AudioTranscriberError, .modelUnavailable)
+            }
+            XCTAssertFalse(engine.isReady)
+            await fulfillment(of: [withdrawn], timeout: 2)
+            engine.stop()
+        }
+    }
+
+    func testOnlyZhAndAutoReachTheWorker() async throws {
+        let engine = runner(Self.serving) {}
+        defer { engine.stop() }
+        try await engine.load()
+        for language in ["en", "auto", "und", ""] {
+            do {
+                _ = try await engine.transcribe(pcm16le: Data([0, 0]), language: language)
+                XCTFail("expected unsupported language")
+            } catch {
+                XCTAssertEqual(error as? AudioTranscriberError, .unsupportedLanguage)
+            }
+        }
+        let result = try await engine.transcribe(pcm16le: Data([0, 0]), language: "zh")
+        XCTAssertEqual([result.text, result.language], ["abc", "zh"])
     }
 
     /// A worker that dies by itself (a crash, or the system killing it for

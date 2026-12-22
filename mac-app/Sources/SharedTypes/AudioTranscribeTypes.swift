@@ -59,7 +59,18 @@ public enum AudioSupplierProfile: Equatable, Sendable {
         switch self {
         case .whisper: return AudioTranscribeV1.advert
         case .qwenMandarin:
-            return AudioCapabilityAdvert(capability: "audio.transcribe.v2", model: "qwen3-asr-1.7b-8bit", languages: ["zh"])
+            return AudioCapabilityAdvert(capability: "audio.transcribe.v2", model: "qwen3-asr-1.7b-8bit", languages: ["auto", "zh"])
         }
     }
+}
+
+/// The `language` of a Qwen `audioResult` for a request that said `auto`.
+public enum QwenDetectedLanguage {
+    /// The codes of the languages the pinned Qwen3-ASR names (Filipino is `fil`).
+    public static let codes: Set<String> = [
+        "ar", "cs", "da", "de", "el", "en", "es", "fa", "fi", "fil", "fr", "hi", "hu", "id", "it",
+        "ja", "ko", "mk", "ms", "nl", "pl", "pt", "ro", "ru", "sv", "th", "tr", "vi", "yue", "zh",
+    ]
+    /// No speech: the text is empty.
+    public static let undetermined = "und"
 }

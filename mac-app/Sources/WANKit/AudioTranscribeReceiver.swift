@@ -55,6 +55,8 @@ public actor AudioTranscribeReceiver {
         /// the end of an older session cannot stop a newer session's job.
         let connection: String
         let byteCount: Int
+        /// The transcriber's language: nil when the request said `auto`.
+        let language: String?
         let task: Task<Void, Never>
         let reply: Reply
         /// Cancels the runner if it has not returned in time.
@@ -128,7 +130,7 @@ public actor AudioTranscribeReceiver {
                                 profile: AudioSupplierProfile = .whisper) -> Result<Data, AudioRequestRefusal> {
         guard isCanonicalRequestId(requestId, profile: profile) else { return .failure(.init(AudioErrorCode.invalidRequestId)) }
         guard model == profile.advert.model else { return .failure(.init(AudioErrorCode.unsupportedModel)) }
-        let supported = profile == .whisper ? isValidLanguageField(language) : language == "zh"
+        let supported = profile == .whisper ? isValidLanguageField(language) : profile.advert.languages.contains(language)
         guard supported else { return .failure(.init(AudioErrorCode.unsupportedLanguage)) }
         // Base64 of maxPCMBytes is 4 * ceil(max/3) characters; refuse longer
         // strings before decoding them.
@@ -145,6 +147,14 @@ public actor AudioTranscribeReceiver {
         guard requestId.utf8.count == 36, let uuid = UUID(uuidString: requestId),
               uuid.uuidString.lowercased() == requestId else { return false }
         return profile == .whisper || (uuid.uuid.6 >> 4 == 4 && uuid.uuid.8 >> 6 == 2)
+    }
+
+    /// A Qwen result is labelled with the request's language; for `auto`,
+    /// with a detected code, or `und` when the text is empty.
+    static func isQwenLabel(_ transcription: AudioTranscription, request language: String?) -> Bool {
+        guard language == nil else { return transcription.language == language }
+        return transcription.text.isEmpty ? transcription.language == QwenDetectedLanguage.undetermined
+            : QwenDetectedLanguage.codes.contains(transcription.language)
     }
 
     /// `auto`, or a 2-3 letter lowercase language code (`pt`, `en`, `haw`).
@@ -197,7 +207,8 @@ public actor AudioTranscribeReceiver {
             }
             await self?.finishJob(attempt: attempt, started: started, outcome: outcome)
         }
-        job = Job(attempt: attempt, requestId: requestId, peer: peer, connection: connection, byteCount: byteCount, task: task, reply: reply)
+        job = Job(attempt: attempt, requestId: requestId, peer: peer, connection: connection, byteCount: byteCount,
+                  language: languageHint, task: task, reply: reply)
         let timeoutNanos = jobTimeoutNanos
         job?.watchdog = Task { [weak self] in
             try? await Task.sleep(nanoseconds: timeoutNanos)
@@ -241,7 +252,7 @@ public actor AudioTranscribeReceiver {
         case .success(let transcription):
             let result = ClusterMessage.audioResult(requestId: current.requestId, text: transcription.text, language: transcription.language)
             if profile == .qwenMandarin {
-                guard isReady(), transcription.language == "zh", transcription.text.utf8.count <= 8192,
+                guard isReady(), Self.isQwenLabel(transcription, request: current.language), transcription.text.utf8.count <= 8192,
                       let encoded = try? JSONEncoder().encode(result), encoded.count <= 16_768 else {
                     await current.reply(.audioError(requestId: current.requestId, code: AudioErrorCode.modelUnavailable))
                     return

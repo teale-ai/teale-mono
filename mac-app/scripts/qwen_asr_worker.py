@@ -53,10 +53,25 @@ ASSETS = {
 MAX_PCM = 960_000
 MAX_TEXT = 8192
 MAX_TOKENS = 512
-READY = b"QWEN-ZH-2\n"
+READY = b"QWEN-ASR-3\n"
+# A request's 4-byte header is a selector byte and a 3-byte length. FORCED
+# pins Chinese as before; AUTO lets the model name the language.
+FORCED, AUTO = 0, 1
 # Each reply is a status byte and a 4-byte length: ANSWERED with the UTF-8
-# text, or FAILED with none when only that request failed its checks.
-ANSWERED, FAILED = 0, 1
+# text, or FAILED with none when only that request failed its checks. An AUTO
+# request is answered DETECTED: a 3-byte NUL-padded language code, then the text.
+ANSWERED, FAILED, DETECTED = 0, 1, 2
+# The language names of the pinned runtime and the codes the app reports.
+CODES = {
+    "Arabic": "ar", "Czech": "cs", "Danish": "da", "German": "de", "Greek": "el", "English": "en",
+    "Spanish": "es", "Persian": "fa", "Finnish": "fi", "Filipino": "fil", "French": "fr", "Hindi": "hi",
+    "Hungarian": "hu", "Indonesian": "id", "Italian": "it", "Japanese": "ja", "Korean": "ko",
+    "Macedonian": "mk", "Malay": "ms", "Dutch": "nl", "Polish": "pl", "Portuguese": "pt",
+    "Romanian": "ro", "Russian": "ru", "Swedish": "sv", "Thai": "th", "Turkish": "tr",
+    "Vietnamese": "vi", "Cantonese": "yue", "Chinese": "zh",
+}
+# An AUTO request with no speech: empty text, no language.
+UNDETERMINED = "und"
 
 
 class RequestFailed(ValueError):
@@ -170,28 +185,47 @@ def load(folder):
     return model
 
 
-def transcribe(model, pcm):
+def generate(model, pcm, language):
     if not 0 < len(pcm) <= MAX_PCM or len(pcm) % 2:
         raise RequestFailed
     import numpy as np
 
     audio = np.frombuffer(pcm, dtype="<i2").astype(np.float32)
     audio *= 1.0 / 32768
-    result = model.generate(audio, language="zh", temperature=0.0, max_tokens=MAX_TOKENS,
-                            chunk_duration=30.0, batch_size=1, stream=False, verbose=False)
+    return model.generate(audio, language=language, temperature=0.0, max_tokens=MAX_TOKENS,
+                          chunk_duration=30.0, batch_size=1, stream=False, verbose=False)
+
+
+def transcribe(model, pcm):
+    result = generate(model, pcm, "zh")
     try:
-        return checked(result, len(pcm))
+        return checked(result, len(pcm), "Chinese")
     except Exception as error:
         # A result that fails a check fails this request only. An error
         # raised by the engine itself ends the process; the app starts anew.
         raise RequestFailed from error
 
 
-def checked(result, size):
-    if result.language != ["Chinese"] or len(result.segments) != 1:
+def detect(model, pcm):
+    """The model names the language (the runtime wants None): (code, text)."""
+    result = generate(model, pcm, None)
+    try:
+        name, = result.language
+        text = checked(result, len(pcm), name)
+        # A name outside the table fails; so does text without a name.
+        code = UNDETERMINED if name is None else CODES[name]
+        if name is None and text:
+            raise ValueError
+        return (code if text else UNDETERMINED), text
+    except Exception as error:
+        raise RequestFailed from error
+
+
+def checked(result, size, language):
+    if result.language != [language] or len(result.segments) != 1:
         raise ValueError
     segment = result.segments[0]
-    if (segment["language"] != "Chinese" or segment["start"] != 0
+    if (segment["language"] != language or segment["start"] != 0
             or not 0 < segment["end"] <= size / 32_000
             or type(result.generation_tokens) is not int
             or not 0 <= result.generation_tokens < MAX_TOKENS):
@@ -215,18 +249,23 @@ def serve(model, source, sink):
         header = source.read(4)
         if not header:
             return
-        length, = struct.unpack(">I", header)
-        if not 0 < length <= MAX_PCM or length % 2:
+        word, = struct.unpack(">I", header)
+        selector, length = word >> 24, word & 0xFFFFFF
+        if selector not in (FORCED, AUTO) or not 0 < length <= MAX_PCM or length % 2:
             raise ValueError
         signal.alarm(30)
         pcm = source.read(length)
         if len(pcm) != length:
             raise EOFError
         try:
-            status, text = ANSWERED, transcribe(model, pcm)
+            if selector == FORCED:
+                status, code, text = ANSWERED, b"", transcribe(model, pcm)
+            else:
+                language, text = detect(model, pcm)
+                status, code = DETECTED, language.encode().ljust(3, b"\0")
         except RequestFailed:
-            status, text = FAILED, b""
-        sink.write(struct.pack(">BI", status, len(text)) + text)
+            status, code, text = FAILED, b"", b""
+        sink.write(struct.pack(">BI", status, len(text)) + code + text)
         sink.flush()
         signal.alarm(0)
         del pcm, text

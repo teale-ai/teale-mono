@@ -510,13 +510,13 @@ final class RelayAudioSessionTests: XCTestCase {
         let receiver = AudioTranscribeReceiver(transcriber: StubTranscriber(text: "你好。"), log: { _ in }, profile: .qwenMandarin)
         await manager.setAudioReceiver(receiver)
         await manager.setAudioReceiver(AudioTranscribeReceiver(transcriber: StubTranscriber(), log: { _ in }))
-        XCTAssertEqual(manager.advertisedAudioCapabilities, [.init(capability: "audio.transcribe.v2", model: "qwen3-asr-1.7b-8bit", languages: ["zh"])])
+        XCTAssertEqual(manager.advertisedAudioCapabilities, [.init(capability: "audio.transcribe.v2", model: "qwen3-asr-1.7b-8bit", languages: ["auto", "zh"])])
         await manager.configureRelayResponder(connection)
         let session = try await gateway.handshake(with: connection, macIdentity: mac, wire: wire)
         let sent = await waitForSent(wire, count: 2)
         guard sent.count == 2 else { return XCTFail("expected one hello") }
         let hello = try ClusterMessage.decodeWire(session.decrypt(sent[1]))
-        guard case .audioHello("audio.transcribe.v2", "qwen3-asr-1.7b-8bit", ["zh"], 0) = hello else {
+        guard case .audioHello("audio.transcribe.v2", "qwen3-asr-1.7b-8bit", ["auto", "zh"], 0) = hello else {
             return XCTFail("wrong hello")
         }
         let id = "00000000-0000-4000-8000-000000000001"
@@ -537,6 +537,27 @@ final class RelayAudioSessionTests: XCTestCase {
         XCTAssertNil(manager.advertisedAudioCapabilities)
         await manager.setAudioReceiver(AudioTranscribeReceiver(transcriber: StubTranscriber(), profile: .qwenMandarin, isReady: { false }))
         XCTAssertNil(manager.advertisedAudioCapabilities)
+    }
+
+    func testQwenEndpointAnswersAutoWithTheDetectedCode() async throws {
+        let mac = WANNodeIdentity()
+        let gateway = GatewayStandIn()
+        let wire = RelayWire()
+        let connection = makeConnection(mac: mac, gatewayNodeID: gateway.nodeID, wire: wire)
+        let manager = WANManager(audioProfile: .qwenMandarin)
+        manager.trustedRelayStaticKeys = [gateway.staticKeyHex]
+        await manager.setAudioReceiver(AudioTranscribeReceiver(transcriber: StubTranscriber(text: "Bom dia."), log: { _ in },
+                                                               profile: .qwenMandarin))
+        await manager.configureRelayResponder(connection)
+        let session = try await gateway.handshake(with: connection, macIdentity: mac, wire: wire)
+        _ = await waitForSent(wire, count: 2)
+        let id = "00000000-0000-4000-8000-000000000002"
+        await manager.handleAudioMessage(.audioRequest(requestId: id, model: "qwen3-asr-1.7b-8bit", language: "auto", pcm: "AAA="),
+                                         on: .relayed(connection), fromPeer: gateway.nodeID)
+        let done = await waitForSent(wire, count: 3)
+        guard done.count == 3, case .audioResult(id, "Bom dia.", "pt") = try ClusterMessage.decodeWire(session.decrypt(done[2])) else {
+            return XCTFail("expected the detected code")
+        }
     }
 
     func testSessionOpenedBeforeQwenReadinessCannotCarryQwenAudio() async throws {
