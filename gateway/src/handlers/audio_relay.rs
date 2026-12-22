@@ -14,7 +14,7 @@ use serde::Deserialize;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use teale_protocol::audio::TASK;
+use teale_protocol::audio::Service;
 use tokio::sync::{watch, Semaphore};
 use tokio::time::Instant;
 use x25519_dalek::{PublicKey, StaticSecret};
@@ -139,6 +139,9 @@ pub(crate) fn configured_grants(
         c.requesters
             .iter()
             .any(|r| !r.fallback_suppliers.is_empty())
+            || c.qwen_mandarin_requesters
+                .iter()
+                .any(|r| r.suppliers.len() > 1)
     });
     let pool = Arc::new(Pool {
         registry: registry.clone(),
@@ -152,6 +155,7 @@ pub(crate) fn configured_grants(
         },
     });
     let pilot = Route {
+        service: Service::Whisper,
         pool: pool.clone(),
         suppliers: vec![supplier(&primary)?],
         eligible: Arc::new(|_: &Supplier| true),
@@ -164,15 +168,27 @@ pub(crate) fn configured_grants(
     let mut policies = vec![(verifier, Access::Pilot(pilot_deadline), Arc::new(pilot))];
     if let Some(config) = config {
         let db = db.ok_or_else(|| anyhow::anyhow!("missing PIN database"))?;
-        for requester in config.requesters {
-            let digest = decode(&requester.grant_sha256)?;
-            let pins: Vec<SupplierPin> = std::iter::once(primary.clone())
-                .chain(requester.fallback_suppliers)
+        let whisper = config.requesters.into_iter().map(|r| {
+            let pins = std::iter::once(primary.clone())
+                .chain(r.fallback_suppliers)
                 .collect();
+            (Service::Whisper, r.device_id, r.grant_sha256, pins)
+        });
+        let qwen = config.qwen_mandarin_requesters.into_iter().map(|r| {
+            (
+                Service::QwenMandarin,
+                r.device_id,
+                r.grant_sha256,
+                r.suppliers,
+            )
+        });
+        for (service, requester, grant_sha256, pins) in whisper.chain(qwen) {
+            let digest = decode(&grant_sha256)?;
             let route = Arc::new(Route {
+                service,
                 pool: pool.clone(),
                 suppliers: pins.iter().map(supplier).collect::<anyhow::Result<_>>()?,
-                eligible: member(db, &config.pin_id, requester.device_id, &pins),
+                eligible: member(db, &config.pin_id, requester, &pins),
             });
             let check = route.clone();
             let access = Access::Member(Arc::new(move || check.any_eligible()));
@@ -194,8 +210,8 @@ pub(crate) fn configured_grants(
             Arc::new(AudioGrant {
                 verifier,
                 scope: "audio-transcription".into(),
-                task: TASK.into(),
-                model: "teale/audio-auto".into(),
+                task: peer.service.task().into(),
+                model: peer.service.grant_model().into(),
                 max_cost: 0,
                 access,
                 lifetime: lifetime.clone(),

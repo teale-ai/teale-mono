@@ -3,7 +3,7 @@
 use base64::{engine::general_purpose::STANDARD, Engine};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
-use teale_protocol::audio::{self, Failure, Frame, TASK};
+use teale_protocol::audio::{self, Failure, Frame, Service};
 use teale_protocol::{ClusterMessage, RelayDataPayload};
 use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
@@ -66,6 +66,7 @@ pub(crate) struct Reask<'a> {
 /// Construct only in the trusted admission layer, after authentication and
 /// PCM decoding. Send a change or drop the sender on EOF, expiry or revocation.
 pub struct AuthorizedWindow<'a> {
+    service: Service,
     pcm: &'a [u8],
     lifetime: watch::Receiver<()>,
 }
@@ -78,17 +79,30 @@ impl<'a> AuthorizedWindow<'a> {
         pcm: &'a [u8],
         lifetime: watch::Receiver<()>,
     ) -> Result<Self, Failure> {
-        if verified_task != TASK
-            || verified_model != "teale/audio-auto"
-            || max_cost != 0
-            || !matches!(lifetime.has_changed(), Ok(false))
-        {
+        // The public single-supplier entry point has no per-attempt PIN policy.
+        if Service::from_grant(verified_task, verified_model) != Some(Service::Whisper) {
+            return Err(Failure::Unavailable);
+        }
+        Self::for_service(Service::Whisper, max_cost, pcm, lifetime)
+    }
+
+    pub(crate) fn for_service(
+        service: Service,
+        max_cost: u64,
+        pcm: &'a [u8],
+        lifetime: watch::Receiver<()>,
+    ) -> Result<Self, Failure> {
+        if max_cost != 0 || !matches!(lifetime.has_changed(), Ok(false)) {
             return Err(Failure::Unavailable);
         }
         if !audio::valid_pcm(pcm.len()) {
             return Err(Failure::Invalid);
         }
-        Ok(Self { pcm, lifetime })
+        Ok(Self {
+            service,
+            pcm,
+            lifetime,
+        })
     }
 }
 
@@ -371,9 +385,9 @@ impl<'a> AudioDispatcher<'a> {
     /// The pinned peer advertises the audio capability (`audioCapabilities`
     /// on its latest registration or heartbeat, never `loadedModels`), is
     /// healthy, and has load room. `reserved`: this job holds one slot.
-    fn available(&self, reserved: bool) -> bool {
+    fn available(&self, service: Service, reserved: bool) -> bool {
         self.registry
-            .audio_transcribe_supply(self.peer)
+            .audio_service_supply(self.peer, service)
             .is_some_and(|d| self.scheduler.permits_audio(&d, self.registry, reserved))
     }
 
@@ -415,13 +429,13 @@ impl<'a> AudioDispatcher<'a> {
             Ok(())
         };
         check()?;
-        if !self.available(false) {
+        if !self.available(window.service, false) {
             return Err(AttemptError::TryNext);
         }
         let id = Uuid::new_v4().to_string();
         let advert = self
             .registry
-            .audio_advert(self.peer)
+            .audio_advert(self.peer, window.service)
             .ok_or(AttemptError::TryNext)?;
         if reask
             .and_then(|ask| ask.answering_advert)
@@ -479,7 +493,7 @@ impl<'a> AudioDispatcher<'a> {
                 biased;
                 error = Incoming::failed(&mut incoming.failure, &mut incoming.advert) => return Err(error),
                 _ = tokio::time::sleep_until(budget.setup) => return Err(AttemptError::TryNext),
-                result = self.handshake(&mut session, &mut incoming.packets, budget.setup) => result?,
+                result = self.handshake(window.service, &mut session, &mut incoming.packets, budget.setup) => result?,
             }
             self.exchange(&mut session, &mut incoming, window, budget, &check, reask)
                 .await
@@ -509,11 +523,17 @@ impl<'a> AudioDispatcher<'a> {
     /// request id, any other message type (a heartbeatAck too: this gateway
     /// sends no heartbeat here, WANManager.swift:894-907) or a frame that
     /// does not decode.
-    fn reply_for(&self, plain: &[u8], id: &str) -> Result<Option<Frame>, AttemptError> {
-        if let (Some(ClusterMessage::Heartbeat(_)), Some(advertised)) =
-            (ClusterMessage::parse(plain), audio::heartbeat(plain))
-        {
-            self.registry.audio_heartbeat(self.peer, advertised);
+    fn reply_for(
+        &self,
+        service: Service,
+        plain: &[u8],
+        id: &str,
+    ) -> Result<Option<Frame>, AttemptError> {
+        if let (Some(ClusterMessage::Heartbeat(_)), Some(advertised)) = (
+            ClusterMessage::parse(plain),
+            audio::heartbeat_adverts(plain),
+        ) {
+            self.registry.update_audio_adverts(self.peer, advertised);
             return Ok(None);
         }
         let frame =
@@ -522,7 +542,12 @@ impl<'a> AudioDispatcher<'a> {
                 audio::SupplierFrameError::Unreadable => AttemptError::Lost,
             })?;
         match &frame {
-            Frame::AudioHello { .. } => Ok(None),
+            Frame::AudioHello { .. }
+                if service == Service::Whisper && frame.matches_hello(service) =>
+            {
+                Ok(None)
+            }
+            Frame::AudioHello { .. } => Err(AttemptError::Stop(refused())),
             Frame::AudioResult { request_id, .. } | Frame::AudioError { request_id, .. }
                 if request_id == id =>
             {
@@ -534,6 +559,7 @@ impl<'a> AudioDispatcher<'a> {
 
     async fn handshake(
         &self,
+        service: Service,
         session: &mut Session<'_>,
         packets: &mut mpsc::Receiver<Packet>,
         deadline: Instant,
@@ -571,7 +597,7 @@ impl<'a> AudioDispatcher<'a> {
             .map_err(|_| refused())?;
         if !matches!(
             Frame::decode(&plain, audio::MAX_HELLO),
-            Ok(Frame::AudioHello { .. })
+            Ok(frame) if frame.matches_hello(service)
         ) {
             return Err(refused().into());
         }
@@ -593,6 +619,7 @@ impl<'a> AudioDispatcher<'a> {
     /// loses the request.
     async fn reply(
         &self,
+        service: Service,
         session: &mut Session<'_>,
         incoming: &mut Incoming,
         id: &str,
@@ -605,7 +632,7 @@ impl<'a> AudioDispatcher<'a> {
                 .unseal(&packet.bytes, audio::MAX_REPLY, *counter)
                 .map_err(|_| AttemptError::Lost)?;
             *counter += 1;
-            if let Some(frame) = self.reply_for(&plain, id)? {
+            if let Some(frame) = self.reply_for(service, &plain, id)? {
                 return Ok(frame);
             }
         }
@@ -621,7 +648,7 @@ impl<'a> AudioDispatcher<'a> {
         reask: Option<&Reask<'_>>,
     ) -> Result<Answer, AttemptError> {
         let id = Uuid::new_v4();
-        let request = Frame::request(id, window.pcm).map_err(|_| {
+        let request = Frame::request_for(window.service, id, window.pcm).map_err(|_| {
             tracing::warn!("audio rejected: request frame");
             Failure::Invalid
         })?;
@@ -635,7 +662,7 @@ impl<'a> AudioDispatcher<'a> {
             if !matches!(window.lifetime.has_changed(), Ok(false)) {
                 return Err(AttemptError::Denied);
             }
-            if !self.available(true) {
+            if !self.available(window.service, true) {
                 return Err(AttemptError::TryNext);
             }
             let sent = Instant::now();
@@ -662,7 +689,14 @@ impl<'a> AudioDispatcher<'a> {
         let mut counter = 1;
         // Take the matching terminal reply, including an empty result, before trailing events.
         let response = self
-            .reply(session, incoming, &id, &mut counter, deadline)
+            .reply(
+                window.service,
+                session,
+                incoming,
+                &id,
+                &mut counter,
+                deadline,
+            )
             .await?;
         session.outstanding = None;
         check()?;
@@ -675,13 +709,19 @@ impl<'a> AudioDispatcher<'a> {
             let Ok(plain) = session.unseal(&packet.bytes, audio::MAX_REPLY, packet_counter) else {
                 break;
             };
-            if let (Some(ClusterMessage::Heartbeat(_)), Some(advertised)) =
-                (ClusterMessage::parse(&plain), audio::heartbeat(&plain))
-            {
-                self.registry.audio_heartbeat(self.peer, advertised);
+            if let (Some(ClusterMessage::Heartbeat(_)), Some(advertised)) = (
+                ClusterMessage::parse(&plain),
+                audio::heartbeat_adverts(&plain),
+            ) {
+                self.registry.update_audio_adverts(self.peer, advertised);
             }
         }
         match response {
+            Frame::AudioResult { ref language, .. }
+                if window.service == Service::QwenMandarin && language != "zh" =>
+            {
+                Err(refused().into())
+            }
             // Whisper heard nothing (the Mac logs code=ok): no speech, in
             // whatever language it guessed.
             Frame::AudioResult {

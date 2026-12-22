@@ -11,6 +11,7 @@ use std::time::Instant;
 
 use dashmap::DashMap;
 use parking_lot::RwLock;
+use teale_protocol::audio::{Adverts, Service};
 use tokio::sync::watch;
 
 use teale_protocol::{HeartbeatPayload, NodeCapabilities, ThermalLevel};
@@ -205,8 +206,14 @@ pub struct Registry {
     reliability: ReliabilityConfig,
     /// Forensic ring of heavy-hold decisions (tags only, never raw keys).
     heavy_events: parking_lot::Mutex<std::collections::VecDeque<HeavyEvent>>,
+    whisper: AudioSupply,
+    qwen: AudioSupply,
+}
+
+#[derive(Default)]
+struct AudioSupply {
     /// Nodes whose latest registration or heartbeat advertised
-    /// `audio.transcribe.v1` (Whisper) under `audioCapabilities`. Kept
+    /// this service under `audioCapabilities`. Kept
     /// apart from `capabilities.loaded_models`, so an audio-only node is
     /// never chat supply and Whisper never enters the model index.
     audio_transcribe: DashMap<String, watch::Sender<()>>,
@@ -216,7 +223,7 @@ pub struct Registry {
     /// traffic (server.ts:218-226), so a snapshot is no new advert. The
     /// value is the first registration snapshot seen after the withdrawal
     /// (None until one arrives), lastSeen removed.
-    audio_withdrawn: DashMap<String, Option<serde_json::Value>>,
+    audio_withdrawn: DashMap<String, Option<Arc<serde_json::Value>>>,
 }
 
 /// Per-node live load, split by request weight (#247).
@@ -277,22 +284,46 @@ impl Registry {
             convo_affinity: DashMap::new(),
             reliability,
             heavy_events: parking_lot::Mutex::new(std::collections::VecDeque::new()),
-            audio_transcribe: DashMap::new(),
-            audio_withdrawn: DashMap::new(),
+            whisper: AudioSupply::default(),
+            qwen: AudioSupply::default(),
         })
+    }
+
+    fn audio_supply(&self, service: Service) -> &AudioSupply {
+        match service {
+            Service::Whisper => &self.whisper,
+            Service::QwenMandarin => &self.qwen,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn audio_heartbeat(&self, node_id: &str, advertised: bool) {
+        self.update_audio_adverts(
+            node_id,
+            Adverts {
+                whisper: advertised,
+                qwen: false,
+            },
+        );
+    }
+
+    pub(crate) fn update_audio_adverts(&self, node_id: &str, adverts: Adverts) {
+        for service in Service::ALL {
+            self.set_heartbeat_service(node_id, self.audio_supply(service), adverts.has(service));
+        }
     }
 
     /// A heartbeat from `node_id` (on any relay session): authoritative.
     /// One with the advert restores audio supply and ends a withdrawal; one
     /// without it withdraws the node until positive evidence of a newer
     /// advert (this, or `audio_registration`).
-    pub(crate) fn audio_heartbeat(&self, node_id: &str, advertised: bool) {
+    fn set_heartbeat_service(&self, node_id: &str, supply: &AudioSupply, advertised: bool) {
         if advertised {
-            self.audio_withdrawn.remove(node_id);
+            supply.audio_withdrawn.remove(node_id);
         } else if self.devices.contains_key(node_id) {
-            self.audio_withdrawn.insert(node_id.to_string(), None);
+            supply.audio_withdrawn.insert(node_id.to_string(), None);
         }
-        self.set_audio_transcribe(node_id, advertised);
+        self.set_audio_transcribe(supply, node_id, advertised);
     }
 
     /// A discovery snapshot of `node_id`'s relay registration (`peer`, one
@@ -308,22 +339,27 @@ impl Registry {
         if let Some(fields) = registration.as_object_mut() {
             fields.remove("lastSeen");
         }
-        let newer = match self.audio_withdrawn.get_mut(node_id) {
-            None => true,
-            Some(mut held) => match held.as_ref() {
-                None => {
-                    *held = Some(registration);
-                    false
-                }
-                Some(baseline) => *baseline != registration,
-            },
-        };
-        if newer {
-            self.audio_withdrawn.remove(node_id);
-            let advertised = peer
-                .get("capabilities")
-                .is_some_and(teale_protocol::audio::advertised);
-            self.set_audio_transcribe(node_id, advertised);
+        let registration = Arc::new(registration);
+        let adverts = peer
+            .get("capabilities")
+            .map(Adverts::read)
+            .unwrap_or_default();
+        for service in Service::ALL {
+            let supply = self.audio_supply(service);
+            let newer = match supply.audio_withdrawn.get_mut(node_id) {
+                None => true,
+                Some(mut held) => match held.as_ref() {
+                    None => {
+                        *held = Some(registration.clone());
+                        false
+                    }
+                    Some(baseline) => *baseline != registration,
+                },
+            };
+            if newer {
+                supply.audio_withdrawn.remove(node_id);
+                self.set_audio_transcribe(supply, node_id, adverts.has(service));
+            }
         }
     }
 
@@ -333,36 +369,57 @@ impl Registry {
     /// forwarded from the old one, the withdrawing heartbeat included. The
     /// next snapshot is that registration, so it decides.
     pub(crate) fn audio_rejoined(&self, node_id: &str) {
-        self.audio_withdrawn.remove(node_id);
+        for service in Service::ALL {
+            self.audio_supply(service).audio_withdrawn.remove(node_id);
+        }
     }
 
     /// Record whether `node_id`'s latest registration or heartbeat
-    /// advertised `audio.transcribe.v1` under `audioCapabilities`. Ignored
+    /// advertised this service under `audioCapabilities`. Ignored
     /// for a node the registry does not hold.
-    fn set_audio_transcribe(&self, node_id: &str, advertised: bool) {
+    fn set_audio_transcribe(&self, supply: &AudioSupply, node_id: &str, advertised: bool) {
         if advertised && self.devices.contains_key(node_id) {
-            self.audio_transcribe
+            supply
+                .audio_transcribe
                 .entry(node_id.to_string())
                 .or_insert_with(|| watch::channel(()).0);
         } else {
-            self.audio_transcribe.remove(node_id);
+            supply.audio_transcribe.remove(node_id);
         }
     }
 
     /// Closing this channel withdraws the current advert, even if the node
     /// re-advertises before a job next runs.
-    pub(crate) fn audio_advert(&self, node_id: &str) -> Option<watch::Receiver<()>> {
-        self.audio_transcribe
+    pub(crate) fn audio_advert(
+        &self,
+        node_id: &str,
+        service: Service,
+    ) -> Option<watch::Receiver<()>> {
+        self.audio_supply(service)
+            .audio_transcribe
             .get(node_id)
             .map(|advert| advert.subscribe())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn audio_transcribe_supply(&self, node_id: &str) -> Option<DeviceState> {
+        self.audio_service_supply(node_id, Service::Whisper)
     }
 
     /// `node_id` when it may take an audio job now: it advertises the audio
     /// capability and passes the default lane's health gates (fleet, not
     /// probation, not employee, fresh heartbeat, not departed, quarantined,
     /// critical or unavailable). Never consults `loaded_models`.
-    pub(crate) fn audio_transcribe_supply(&self, node_id: &str) -> Option<DeviceState> {
-        if !self.audio_transcribe.contains_key(node_id) {
+    pub(crate) fn audio_service_supply(
+        &self,
+        node_id: &str,
+        service: Service,
+    ) -> Option<DeviceState> {
+        if !self
+            .audio_supply(service)
+            .audio_transcribe
+            .contains_key(node_id)
+        {
             return None;
         }
         let d = self.devices.get(node_id)?;
@@ -885,7 +942,9 @@ impl Registry {
 
     pub fn remove_device(&self, node_id: &str) {
         self.devices.remove(node_id);
-        self.audio_transcribe.remove(node_id);
+        for service in Service::ALL {
+            self.audio_supply(service).audio_transcribe.remove(node_id);
+        }
         let idx = self.model_to_devices.read();
         for mut entry in idx.iter_mut() {
             entry.remove(node_id);

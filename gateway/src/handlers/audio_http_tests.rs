@@ -193,6 +193,30 @@ pub(crate) async fn post_short_note(grant: &Arc<AudioGrant>) -> (StatusCode, ser
     run(request(grant, data.len(), chunks(data))).await
 }
 
+pub(crate) const QWEN_TEST_TOKEN: &str = "disposable-offline-explicit-fixture";
+
+pub(crate) async fn post_qwen_note(
+    grants: &AudioGrants,
+    long: bool,
+) -> (StatusCode, serde_json::Value) {
+    use teale_protocol::audio::{QWEN_MODEL, QWEN_TASK};
+    let data = fixture(PT_DIR, if long { LONG } else { PT[0] });
+    let req = Request::builder()
+        .uri(INFERENCE)
+        .method("POST")
+        .header("authorization", format!("Bearer {QWEN_TEST_TOKEN}"))
+        .header("teale-task", QWEN_TASK)
+        .header("teale-model", QWEN_MODEL)
+        .header("teale-language", "zh")
+        .header("teale-max-cost", "0")
+        .header("content-type", "audio/ogg")
+        .header("content-length", data.len())
+        .extension(grants.clone())
+        .body(chunks(data))
+        .unwrap();
+    run(req).await
+}
+
 #[tokio::test]
 async fn pinned_portuguese_ogg_reaches_inference_and_returns_one_free_result() {
     let (grant, peer, _sender) = setup(0);
@@ -932,4 +956,47 @@ async fn audio_pool_rejects_excess_pilot_and_member_notes_before_reading_the_bod
     assert!(second.await.unwrap_err().is_cancelled());
     assert_eq!(aggregate.available_permits(), 2);
     assert_eq!(pilot_limit.available_permits(), 1);
+}
+
+#[tokio::test]
+async fn admission_binds_requester_grant_to_exact_model_and_language() {
+    use teale_protocol::audio::{QWEN_MODEL, QWEN_TASK};
+    for explicit_grant in [false, true] {
+        let (mut grant, _, alive) = setup(0);
+        if explicit_grant {
+            let policy = Arc::get_mut(&mut grant).unwrap();
+            policy.task = QWEN_TASK.into();
+            policy.model = QWEN_MODEL.into();
+        }
+        for (task, model, languages, explicit_request) in [
+            (TASK, MODEL, vec![], Some(false)),
+            (QWEN_TASK, QWEN_MODEL, vec!["zh"], Some(true)),
+            (TASK, QWEN_MODEL, vec!["zh"], None),
+            (QWEN_TASK, MODEL, vec!["zh"], None),
+            (TASK, MODEL, vec!["zh"], None),
+            (QWEN_TASK, QWEN_MODEL, vec![], None),
+            (QWEN_TASK, QWEN_MODEL, vec!["auto"], None),
+            (QWEN_TASK, QWEN_MODEL, vec!["zh", "zh"], None),
+        ] {
+            let mut req = request(&grant, 2, Body::empty());
+            let headers = req.headers_mut();
+            headers.insert("teale-task", HeaderValue::from_static(task));
+            headers.insert("teale-model", HeaderValue::from_static(model));
+            for value in languages {
+                headers.append("teale-language", HeaderValue::from_static(value));
+            }
+            let expected = explicit_request == Some(explicit_grant);
+            assert_eq!(
+                admit(&mut req),
+                if expected {
+                    Ok(true)
+                } else {
+                    Err(Failure::Denied)
+                }
+            );
+            assert_eq!(req.extensions().get::<Permit>().is_some(), expected);
+        }
+        drop(alive);
+        assert_eq!(grant.check(), Err(Failure::Denied));
+    }
 }

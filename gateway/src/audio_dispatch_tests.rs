@@ -23,6 +23,11 @@ use tokio_tungstenite::tungstenite::Message;
 use x25519_dalek::{PublicKey, StaticSecret};
 
 const FIXTURES: &str = include_str!("../../protocol/tests/fixtures/audio_relay_v1.jsonl");
+const QWEN_FIXTURES: &str = include_str!("../../protocol/tests/fixtures/audio_relay_v2.jsonl");
+fn qwen_verifier() -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(crate::handlers::audio_http::QWEN_TEST_TOKEN).into()
+}
 const PEER: &str = "synthetic-supplier-id";
 
 /// One attempt with the whole budget to `end` and no in-flight cap.
@@ -1444,6 +1449,16 @@ fn synthetic_pin_with_limit(
     routed: [u8; 32],
     empty_reasks: Option<u8>,
 ) -> anyhow::Result<(AudioGrants, crate::db::DbPool)> {
+    configured_pin(registry, relay, routed, empty_reasks, &[])
+}
+
+fn configured_pin(
+    registry: &Arc<Registry>,
+    relay: &RelayHandle,
+    routed: [u8; 32],
+    empty_reasks: Option<u8>,
+    qwen_suppliers: &[(&str, u8)],
+) -> anyhow::Result<(AudioGrants, crate::db::DbPool)> {
     use crate::pins;
     use serde_json::json;
     let scheduler = Arc::new(Scheduler::new(SchedulerConfig::default()));
@@ -1472,10 +1487,17 @@ fn synthetic_pin_with_limit(
     if let Some(limit) = empty_reasks {
         pilot["empty_reasks"] = json!(limit);
     }
-    let private = json!({"pin_id":pin,"requesters":[
+    let mut private = json!({"pin_id":pin,"requesters":[
         {"device_id":client,"grant_sha256":hex::encode(routed),"fallback_suppliers":[
             {"supplier_id":BACKUP,"supplier_public_hex":exchange_key(22)}]},
         {"device_id":other,"grant_sha256":hex::encode(ALONE)}]});
+    if !qwen_suppliers.is_empty() {
+        let pins: Vec<_> = qwen_suppliers
+            .iter()
+            .map(|(id, seed)| json!({"supplier_id":id, "supplier_public_hex":exchange_key(*seed)}))
+            .collect();
+        private["qwen_mandarin_requesters"] = json!([{"device_id":client, "grant_sha256":hex::encode(qwen_verifier()), "suppliers":pins}]);
+    }
     let grants = configured_grants(
         &serde_json::to_vec(&pilot).unwrap(),
         Some(&serde_json::to_vec(&private).unwrap()),
@@ -1572,6 +1594,15 @@ impl<'a> Peer<'a> {
 
     /// Deliver the hello, leaving the dispatcher unpolled at the PCM boundary.
     async fn offer(&mut self, target: &'a str, seed: u8) -> noise::NoiseSession {
+        self.offer_hello(target, seed, FIXTURES).await
+    }
+
+    async fn offer_hello(
+        &mut self,
+        target: &'a str,
+        seed: u8,
+        fixtures: &str,
+    ) -> noise::NoiseSession {
         self.target = target;
         self.id.clear();
         let open = self.outgoing("relayOpen").await;
@@ -1590,7 +1621,7 @@ impl<'a> Peer<'a> {
         handshake.extend_from_slice(&msg2);
         self.data(&handshake, self.address()).await;
         let mut noise = noise::NoiseSession::new(keys);
-        let hello = noise.encrypt(FIXTURES.lines().next().unwrap().as_bytes());
+        let hello = noise.encrypt(fixtures.lines().next().unwrap().as_bytes());
         self.data(&hello, self.address()).await;
         noise
     }
@@ -2610,6 +2641,7 @@ mod cross_family_ordering {
         let trigger = depart.clone();
         let signal = relay.clone();
         let route = Route {
+            service: teale_protocol::audio::Service::Whisper,
             pool: Arc::new(Pool {
                 registry: registry.clone(),
                 scheduler: Arc::new(Scheduler::new(SchedulerConfig::default())),
@@ -3500,4 +3532,293 @@ async fn an_unsent_reask_that_fails_in_setup_keeps_the_empty_answer() {
         warnings.take();
     }
     assert_eq!(outcomes, ["no speech", "no speech"]);
+}
+
+fn qwen_segment(lifetime: &watch::Receiver<()>) -> AdmittedPcm<'static> {
+    AdmittedPcm {
+        task: teale_protocol::audio::QWEN_TASK,
+        model: teale_protocol::audio::QWEN_MODEL,
+        ..segment(lifetime)
+    }
+}
+
+fn advertise_qwen(registry: &Registry, node: &str) {
+    registry.upsert_device(node.into(), "synthetic".into(), caps(&[]));
+    let hello: serde_json::Value =
+        serde_json::from_str(QWEN_FIXTURES.lines().next().unwrap()).unwrap();
+    let mut advert = hello["audioHello"].clone();
+    advert.as_object_mut().unwrap().remove("maxCost");
+    registry.audio_registration(
+        node,
+        &serde_json::json!({"capabilities":{"audioCapabilities":[advert]}}),
+    );
+}
+
+impl<'a> Peer<'a> {
+    async fn accept_qwen(&mut self, node: &'a str, seed: u8) -> (noise::NoiseSession, String) {
+        let mut noise = self.offer_hello(node, seed, QWEN_FIXTURES).await;
+        let bytes = noise.decrypt(&self.packet().await).unwrap();
+        let Ok(Frame::AudioRequest {
+            request_id,
+            model,
+            language,
+            pcm,
+        }) = Frame::decode(&bytes, MAX_REQUEST)
+        else {
+            panic!("missing explicit request")
+        };
+        assert_eq!(model, teale_protocol::audio::QWEN_MODEL);
+        assert_eq!(language, "zh");
+        assert!(teale_protocol::audio::valid_pcm(
+            STANDARD.decode(pcm).unwrap().len()
+        ));
+        (noise, request_id)
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn qwen_never_inherits_the_whisper_primary_and_requires_exact_first_hello() {
+    let registry = Registry::new(ReliabilityConfig::default());
+    let (relay, out) = relay_with_outbox(&Default::default());
+    let (grants, _db) =
+        configured_pin(&registry, &relay, ROUTED, Some(0), &[(BACKUP, 22)]).unwrap();
+    let (_live, lifetime) = watch::channel(());
+    let mut wire = Peer::new(&registry, &relay, out);
+    advertise_qwen(&registry, PRIMARY);
+    advertise(&registry, BACKUP);
+    for grant in [PILOT, ROUTED, ALONE] {
+        assert!(matches!(
+            route(&grants, grant)
+                .transcribe(qwen_segment(&lifetime))
+                .await,
+            Err(HttpFailure::Denied)
+        ));
+    }
+    assert!(AuthorizedWindow::from_admission(
+        teale_protocol::audio::QWEN_TASK,
+        teale_protocol::audio::QWEN_MODEL,
+        0,
+        &[0, 0],
+        lifetime.clone()
+    )
+    .is_err());
+    let peer = route(&grants, qwen_verifier());
+    assert!(matches!(
+        peer.transcribe(segment(&lifetime)).await,
+        Err(HttpFailure::Denied)
+    ));
+    assert!(matches!(
+        peer.transcribe(qwen_segment(&lifetime)).await,
+        Err(HttpFailure::Unavailable)
+    ));
+    assert!(wire.out.try_recv().is_err());
+    // Positive heartbeat after the authoritative v1-only heartbeat.
+    registry.update_audio_adverts(
+        BACKUP,
+        teale_protocol::audio::Adverts {
+            whisper: false,
+            qwen: true,
+        },
+    );
+    let (result, ()) = tokio::join!(peer.transcribe(qwen_segment(&lifetime)), async {
+        wire.offer(BACKUP, 22).await;
+        wire.outgoing("relayClose").await; // no PCM sent after a Whisper hello
+    });
+    assert!(matches!(result, Err(HttpFailure::Invalid)));
+    // Correct Qwen hello on a Whisper request also closes before PCM.
+    advertise(&registry, PRIMARY);
+    let (result, ()) = tokio::join!(
+        route(&grants, PILOT).transcribe(segment(&lifetime)),
+        async {
+            wire.offer_hello(PRIMARY, 31, QWEN_FIXTURES).await;
+            wire.outgoing("relayClose").await;
+        }
+    );
+    assert!(matches!(result, Err(HttpFailure::Invalid)));
+    assert!(wire.out.try_recv().is_err() && relay.audio.lock().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn qwen_requires_zh_even_on_empty_results_and_takes_one_matching_reply() {
+    let registry = Registry::new(ReliabilityConfig::default());
+    let (relay, out) = relay_with_outbox(&Default::default());
+    let (grants, _db) =
+        configured_pin(&registry, &relay, ROUTED, Some(0), &[(BACKUP, 22)]).unwrap();
+    advertise_qwen(&registry, BACKUP);
+    let (_live, lifetime) = watch::channel(());
+    let mut wire = Peer::new(&registry, &relay, out);
+    for (text, lang) in [("", "en"), ("hello", "en"), ("", "zh"), ("你好。", "zh")] {
+        let (result, ()) = tokio::join!(
+            route(&grants, qwen_verifier()).transcribe(qwen_segment(&lifetime)),
+            async {
+                let (mut chan, id) = wire.accept_qwen(BACKUP, 22).await;
+                wire.reply(&mut chan, &result_json(&id, text, lang)).await;
+                wire.reply(&mut chan, &result_json(&id, "duplicate", "zh"))
+                    .await;
+                wire.outgoing("relayClose").await;
+            }
+        );
+        if lang != "zh" {
+            assert!(matches!(result, Err(HttpFailure::Invalid)));
+        } else if text.is_empty() {
+            assert!(matches!(result, Ok(Segment::NoSpeech)));
+        } else {
+            assert!(speech(&result, text, "zh"));
+        }
+        assert!(wire.out.try_recv().is_err() && relay.audio.lock().is_empty());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn qwen_retry_checks_the_next_pair_and_handles_requester_cancellation() {
+    use teale_protocol::audio::Adverts;
+    for scenario in ["busy", "timeout", "revoked", "withdrawn", "cancelled"] {
+        let registry = Registry::new(ReliabilityConfig::default());
+        let (relay, out) = relay_with_outbox(&Default::default());
+        let (grants, db) = configured_pin(
+            &registry,
+            &relay,
+            ROUTED,
+            Some(0),
+            &[(BACKUP, 22), (PRIMARY, 31)],
+        )
+        .unwrap();
+        advertise_qwen(&registry, BACKUP);
+        advertise_qwen(&registry, PRIMARY);
+        let (live, lifetime) = watch::channel(());
+        let mut wire = Peer::new(&registry, &relay, out);
+        let supplier = async {
+            let (mut chan, id) = wire.accept_qwen(BACKUP, 22).await;
+            if scenario == "cancelled" {
+                live.send(()).unwrap();
+                wire.cancelled(&mut chan, &id).await;
+                return;
+            }
+            if scenario == "withdrawn" {
+                registry.update_audio_adverts(
+                    PRIMARY,
+                    Adverts {
+                        whisper: true,
+                        qwen: false,
+                    },
+                );
+            }
+            if scenario == "timeout" {
+                wire.cancelled(&mut chan, &id).await;
+            } else {
+                let busy = serde_json::json!({"audioError":{"requestId":id,"code":"busy"}});
+                wire.reply(&mut chan, &serde_json::to_vec(&busy).unwrap())
+                    .await;
+                wire.outgoing("relayClose").await;
+            }
+            if scenario == "withdrawn" {
+                return;
+            }
+            if scenario == "revoked" {
+                wire.offer_hello(PRIMARY, 31, QWEN_FIXTURES).await;
+                db.lock()
+                    .execute(
+                        "UPDATE pin_members SET status='disabled' WHERE device_id=?1",
+                        [PRIMARY],
+                    )
+                    .unwrap();
+                wire.outgoing("relayClose").await;
+            } else {
+                let (mut next, next_id) = wire.accept_qwen(PRIMARY, 31).await;
+                assert_ne!(id, next_id);
+                wire.reply(&mut next, &result_json(&next_id, "你好。", "zh"))
+                    .await;
+                wire.outgoing("relayClose").await;
+            }
+        };
+        let (result, ()) = tokio::join!(biased; route(&grants,qwen_verifier()).transcribe(qwen_segment(&lifetime)), supplier);
+        match scenario {
+            "withdrawn" => assert!(matches!(result, Err(HttpFailure::Unavailable))),
+            "revoked" | "cancelled" => assert!(matches!(result, Err(HttpFailure::Denied))),
+            _ => assert!(speech(&result, "你好。", "zh")),
+        }
+        assert!(wire.out.try_recv().is_err() && relay.audio.lock().is_empty());
+        assert_eq!(
+            (registry.in_flight(PRIMARY), registry.in_flight(BACKUP)),
+            (0, 0)
+        );
+    }
+}
+
+#[tokio::test]
+async fn qwen_http_note_returns_free_mandarin_or_discards_partial_text() {
+    use crate::handlers::audio_http::post_qwen_note;
+    use axum::http::StatusCode;
+    use serde_json::json;
+    let registry = Registry::new(ReliabilityConfig::default());
+    let (relay, out) = relay_with_outbox(&Default::default());
+    let (grants, _db) =
+        configured_pin(&registry, &relay, ROUTED, Some(0), &[(BACKUP, 22)]).unwrap();
+    advertise_qwen(&registry, BACKUP);
+    let mut wire = Peer::new(&registry, &relay, out);
+    for partial in [false, true] {
+        let supplier = async {
+            let (mut channel, id) = wire.accept_qwen(BACKUP, 22).await;
+            wire.reply(&mut channel, &result_json(&id, "你好。", "zh"))
+                .await;
+            wire.outgoing("relayClose").await;
+            if partial {
+                let (mut channel, id) = wire.accept_qwen(BACKUP, 22).await;
+                wire.reply(&mut channel, &result_json(&id, "wrong profile", "en"))
+                    .await;
+                wire.outgoing("relayClose").await;
+            }
+        };
+        let ((status, body), ()) = tokio::join!(post_qwen_note(&grants, partial), supplier);
+        if partial {
+            assert_eq!(
+                (status, body),
+                (
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    json!({"error":"invalid_audio"})
+                )
+            );
+        } else {
+            assert_eq!(
+                (status, body),
+                (
+                    StatusCode::OK,
+                    json!({"status":"ok","text":"你好。","language":"zh","cost":0})
+                )
+            );
+        }
+        assert!(wire.out.try_recv().is_err() && relay.audio.lock().is_empty());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn qwen_rechecks_the_hello_on_empty_reasks_and_rejects_session_switches() {
+    let registry = Registry::new(ReliabilityConfig::default());
+    let (relay, out) = relay_with_outbox(&Default::default());
+    let (grants, _db) =
+        configured_pin(&registry, &relay, ROUTED, Some(1), &[(BACKUP, 22)]).unwrap();
+    advertise_qwen(&registry, BACKUP);
+    let (_live, lifetime) = watch::channel(());
+    let mut wire = Peer::new(&registry, &relay, out);
+    for reask in [true, false] {
+        let supplier = async {
+            let (mut channel, id) = wire.accept_qwen(BACKUP, 22).await;
+            if reask {
+                wire.reply(&mut channel, &result_json(&id, "", "zh")).await;
+                wire.outgoing("relayClose").await;
+                wire.offer(BACKUP, 22).await;
+                wire.outgoing("relayClose").await;
+            } else {
+                wire.reply(&mut channel, FIXTURES.lines().next().unwrap().as_bytes())
+                    .await;
+                wire.cancelled(&mut channel, &id).await;
+            }
+        };
+        let (result, ()) = tokio::join!(
+            route(&grants, qwen_verifier()).transcribe(qwen_segment(&lifetime)),
+            supplier
+        );
+        assert!(matches!(result, Err(HttpFailure::Invalid)));
+        assert!(wire.out.try_recv().is_err() && relay.audio.lock().is_empty());
+    }
 }

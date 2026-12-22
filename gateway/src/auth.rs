@@ -190,7 +190,7 @@ pub async fn require_bearer(
     if let Some(scope) = state.tokens.lookup_static(&token) {
         if matches!(
             scope.as_str(),
-            "audio-transcription" | "audio.transcribe.v1"
+            "audio-transcription" | "audio.transcribe.v1" | "audio.transcribe.v2"
         ) {
             return Err(StatusCode::FORBIDDEN);
         }
