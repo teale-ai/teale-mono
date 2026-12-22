@@ -92,6 +92,16 @@ pub(crate) enum Engine {
     Whisper,
 }
 
+/// Whisper's verdict on one HTTP note's language, for a peer that asks Qwen
+/// first. It belongs to that note alone.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Verdict {
+    #[default]
+    Unjudged,
+    QwenAllowed,
+    WhisperOnly,
+}
+
 #[async_trait]
 pub(crate) trait AudioPeer: Send + Sync {
     async fn transcribe(&self, window: AdmittedPcm<'_>) -> Result<Segment, Failure>;
@@ -100,6 +110,16 @@ pub(crate) trait AudioPeer: Send + Sync {
     /// and logged as before the shared Qwen list.
     async fn answer(&self, window: AdmittedPcm<'_>) -> Result<(Segment, Option<Engine>), Failure> {
         Ok((self.transcribe(window).await?, None))
+    }
+
+    /// A note's window under the note's `verdict`, which a peer that asks
+    /// Qwen first may set. Every other peer answers as `answer`.
+    async fn judged(
+        &self,
+        window: AdmittedPcm<'_>,
+        _verdict: &mut Verdict,
+    ) -> Result<(Segment, Option<Engine>), Failure> {
+        self.answer(window).await
     }
 }
 
@@ -355,6 +375,7 @@ struct Note {
     /// Whether Qwen, then Whisper, gave a speech window of a note that asks
     /// Qwen first.
     engines: [bool; 2],
+    verdict: Verdict,
 }
 
 /// A character of a script written without spaces, or CJK punctuation or a
@@ -395,13 +416,16 @@ impl Note {
         }
         let (segment, engine) = grant
             .peer
-            .answer(AdmittedPcm {
-                task: &grant.task,
-                model: &grant.model,
-                max_cost: grant.max_cost,
-                pcm,
-                lifetime: lifetime.clone(),
-            })
+            .judged(
+                AdmittedPcm {
+                    task: &grant.task,
+                    model: &grant.model,
+                    max_cost: grant.max_cost,
+                    pcm,
+                    lifetime: lifetime.clone(),
+                },
+                &mut self.verdict,
+            )
             .await?;
         grant.check()?;
         let Segment::Speech { text, language } = segment else {

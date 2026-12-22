@@ -5,13 +5,18 @@ use crate::audio::{
     Answer, AttemptError, AudioDispatcher, AuthorizedWindow, Budget, Limits, Reask,
     QWEN_AUTO_TIMEOUT, WINDOW_TIMEOUT,
 };
-use crate::handlers::audio_http::{AdmittedPcm, AudioPeer, Engine, Failure, Segment};
+use crate::handlers::audio_http::{AdmittedPcm, AudioPeer, Engine, Failure, Segment, Verdict};
 use crate::{registry::Registry, relay_client::RelayHandle, scheduler::Scheduler};
 use async_trait::async_trait;
 use std::{collections::HashMap, sync::Arc, time::Duration};
 use subtle::ConstantTimeEq;
-use teale_protocol::audio::{qwen_auto_language, Failure as PeerFailure, Service};
-use tokio::{sync::watch, time::Instant};
+use teale_protocol::audio::{
+    qwen_auto_language, qwen_knows_whisper_language, Failure as PeerFailure, Service,
+};
+use tokio::{
+    sync::{watch, Mutex},
+    time::Instant,
+};
 use x25519_dalek::{PublicKey, SharedSecret, StaticSecret};
 
 /// Relay open and handshake, while a later candidate waits.
@@ -214,16 +219,119 @@ impl AudioPeer for Route {
     }
 }
 
-/// A Whisper requester's peer when the PIN lists Qwen suppliers. Each window
-/// asks the shared automatic Qwen route first and the requester's Whisper
-/// route whenever Qwen gives no usable answer. One result per window: a
-/// Qwen step that ends without one has closed its session before Whisper.
+/// A Whisper requester's peer when the PIN lists Qwen suppliers. A note's
+/// windows are asked at Qwen and at the requester's Whisper route at once
+/// until Whisper names the note's language. A language Qwen knows lets each
+/// later window ask the shared automatic Qwen route first and the Whisper
+/// route whenever Qwen gives no usable answer; any other sends the rest of
+/// the note to Whisper alone. One result per window: a Qwen step that ends
+/// without one has closed its session before Whisper.
 pub(crate) struct QwenFirst {
     /// `Service::QwenAuto`, the shared list in file order.
     pub qwen: Route,
     pub whisper: Arc<Route>,
     /// Closed by SIGUSR2: from then on no window goes to Qwen.
     pub switch: watch::Receiver<()>,
+    /// One gateway-wide lock: one note is judged at a time, so that a
+    /// judging window never finds both engines held by another one.
+    pub judging: Arc<Mutex<()>>,
+}
+
+/// Text in one of the codes Qwen may name, within the window's size.
+fn usable(segment: &Segment) -> bool {
+    matches!(segment, Segment::Speech { text, language }
+        if qwen_auto_language(language) && text.len() <= 16_768)
+}
+
+impl QwenFirst {
+    /// An unjudged window: both routes at once. Whisper's answer with text
+    /// judges the note; until then Qwen's usable answer stands.
+    async fn judge(
+        &self,
+        pcm: AdmittedPcm<'_>,
+        verdict: &mut Verdict,
+    ) -> Result<(Segment, Option<Engine>), Failure> {
+        let lifetime = pcm.lifetime.clone();
+        // First come, first served. The window's budgets start after the
+        // wait, which only the note's own ends cut short.
+        let mut ended = lifetime.clone();
+        let _judging = tokio::select! {
+            biased;
+            _ = ended.changed() => return Err(Failure::Denied),
+            judging = self.judging.lock() => judging,
+        };
+        // The caller or the note is gone: both asks end, nothing more is sent.
+        let gone = |result: &Result<Segment, Failure>| {
+            matches!(result, Err(Failure::Denied)) && !matches!(lifetime.has_changed(), Ok(false))
+        };
+        let mut qwen = self.qwen.transcribe(AdmittedPcm {
+            lifetime: pcm.lifetime.clone(),
+            ..pcm
+        });
+        let mut whisper = self.whisper.transcribe(pcm);
+        let mut early = None;
+        let whisper = loop {
+            tokio::select! {
+                biased;
+                result = &mut whisper => break result,
+                result = &mut qwen, if early.is_none() => {
+                    if gone(&result) {
+                        return Err(Failure::Denied);
+                    }
+                    early = Some(result);
+                }
+            }
+        };
+        if gone(&whisper) {
+            return Err(Failure::Denied);
+        }
+        if let Ok(Segment::Speech { language, .. }) = &whisper {
+            if !qwen_knows_whisper_language(language) {
+                // Its session closes now; a late Qwen answer is never used.
+                drop(qwen);
+                *verdict = Verdict::WhisperOnly;
+                tracing::info!("audio language judge: whisper only");
+                return Ok((whisper?, Some(Engine::Whisper)));
+            }
+        }
+        let qwen = match early {
+            Some(result) => result,
+            None => qwen.await,
+        };
+        if gone(&qwen) {
+            return Err(Failure::Denied);
+        }
+        let silent = matches!(qwen, Ok(Segment::NoSpeech));
+        let qwen = qwen.ok().filter(usable);
+        match whisper {
+            Ok(segment @ Segment::Speech { .. }) => {
+                *verdict = Verdict::QwenAllowed;
+                if let Some(answer) = qwen {
+                    return Ok((answer, Some(Engine::Qwen)));
+                }
+                // Whisper's answer is in hand: Whisper is not asked again.
+                if !silent {
+                    tracing::warn!("audio qwen window: whisper fallback");
+                }
+                Ok((segment, Some(Engine::Whisper)))
+            }
+            // Whisper heard nothing: still unjudged, and the window is
+            // Qwen's or skipped.
+            Ok(Segment::NoSpeech) => Ok(match qwen {
+                Some(answer) => (answer, Some(Engine::Qwen)),
+                None => (Segment::NoSpeech, Some(Engine::Whisper)),
+            }),
+            Err(failure) => {
+                tracing::warn!("audio language judge: unavailable");
+                match qwen {
+                    Some(answer) => Ok((answer, Some(Engine::Qwen))),
+                    None if silent => Ok((Segment::NoSpeech, Some(Engine::Qwen))),
+                    // As a Whisper failure fails a window, asked once.
+                    None => Err(failure),
+                }
+            }
+        }
+    }
 }
 
 #[async_trait]
@@ -232,18 +340,29 @@ impl AudioPeer for QwenFirst {
         self.answer(pcm).await.map(|(segment, _)| segment)
     }
 
+    /// A window outside a note's judging: a `qwen allowed` note's rule.
     async fn answer(&self, pcm: AdmittedPcm<'_>) -> Result<(Segment, Option<Engine>), Failure> {
-        if matches!(self.switch.has_changed(), Ok(false)) {
+        let mut allowed = Verdict::QwenAllowed;
+        self.judged(pcm, &mut allowed).await
+    }
+
+    async fn judged(
+        &self,
+        pcm: AdmittedPcm<'_>,
+        verdict: &mut Verdict,
+    ) -> Result<(Segment, Option<Engine>), Failure> {
+        // After SIGUSR2 nothing is judged and nothing goes to Qwen.
+        let on = matches!(self.switch.has_changed(), Ok(false));
+        if on && *verdict == Verdict::Unjudged {
+            return self.judge(pcm, verdict).await;
+        }
+        if on && *verdict == Verdict::QwenAllowed {
             let qwen = AdmittedPcm {
                 lifetime: pcm.lifetime.clone(),
                 ..pcm
             };
             match self.qwen.transcribe(qwen).await {
-                Ok(Segment::Speech { text, language })
-                    if qwen_auto_language(&language) && text.len() <= 16_768 =>
-                {
-                    return Ok((Segment::Speech { text, language }, Some(Engine::Qwen)));
-                }
+                Ok(segment) if usable(&segment) => return Ok((segment, Some(Engine::Qwen))),
                 Ok(Segment::NoSpeech) => return Ok((Segment::NoSpeech, Some(Engine::Qwen))),
                 // The caller or the note is gone: nothing more is sent.
                 Err(Failure::Denied) if !matches!(pcm.lifetime.has_changed(), Ok(false)) => {

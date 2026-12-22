@@ -983,6 +983,11 @@ mod tests {
         mod qwen_auto {
             use super::*;
             include!("audio_qwen_auto_tests.rs");
+
+            mod judge {
+                use super::*;
+                include!("audio_judge_tests.rs");
+            }
         }
     }
 

@@ -1,6 +1,6 @@
 use super::{
-    advertise, relay_with_outbox, synthetic_pin_with_limit, Peer, Registry, ReliabilityConfig,
-    Warnings, PRIMARY,
+    advertise, caps, relay_with_outbox, synthetic_pin_with_limit, Peer, Registry,
+    ReliabilityConfig, Warnings, PRIMARY,
 };
 use crate::handlers::audio_http::{post_short_note, Failure, TEST_TOKEN};
 use axum::http::StatusCode;
@@ -58,8 +58,26 @@ fn transcript(value: &str) -> Result<String, Failure> {
     Ok(value)
 }
 
+/// Keeps the supplier fresh until dropped, as a live Mac's discover
+/// responses do. The registry's 30-second staleness runs on the wall clock,
+/// which one case on a loaded box can outlast.
+struct Heartbeat(tokio::task::JoinHandle<()>);
+
+impl Drop for Heartbeat {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 async fn check_cases<S: AsRef<str>>(cases: impl IntoIterator<Item = (&'static str, S, S, bool)>) {
     let registry = Registry::new(ReliabilityConfig::default());
+    let fresh = registry.clone();
+    let _beat = Heartbeat(tokio::spawn(async move {
+        loop {
+            fresh.upsert_device(PRIMARY.into(), "synthetic".into(), caps(&[]));
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        }
+    }));
     let (relay, out) = relay_with_outbox(&Default::default());
     let verifier = Sha256::digest(TEST_TOKEN).into();
     let (grants, _db) = synthetic_pin_with_limit(&registry, &relay, verifier, Some(0)).unwrap();

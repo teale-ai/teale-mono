@@ -103,30 +103,59 @@ fn limits(config: Option<&PinSettings>, service: Service) -> Limits {
     }
 }
 
-pub fn attach(router: Router<AppState>, state: &AppState) -> Router<AppState> {
-    let Some(raw) = std::env::var_os("TEALE_AUDIO_PILOT") else {
-        return router;
-    };
+/// Whether voice notes are on, for `/health`: the audio grants were built
+/// at start and SIGUSR1 has not ended them all.
+#[derive(Clone, Default)]
+pub struct AudioStatus(Option<AudioGrants>);
+
+impl AudioStatus {
+    pub fn on(&self) -> bool {
+        self.0.as_ref().is_some_and(|grants| {
+            grants
+                .0
+                .iter()
+                .any(|grant| matches!(grant.lifetime.has_changed(), Ok(false)))
+        })
+    }
+}
+
+pub fn attach(router: Router<AppState>, state: &AppState) -> (Router<AppState>, AudioStatus) {
+    let raw = std::env::var_os("TEALE_AUDIO_PILOT");
     let network = std::env::var_os("TEALE_AUDIO_PIN");
-    match configured_grants(
-        raw.as_encoded_bytes(),
+    let status = start(
+        raw.as_deref().map(std::ffi::OsStr::as_encoded_bytes),
         network.as_deref().map(std::ffi::OsStr::as_encoded_bytes),
+        state,
+    );
+    match &status.0 {
+        Some(grants) => (router.layer(Extension(grants.clone())), status),
+        None => (router, status),
+    }
+}
+
+fn start(raw: Option<&[u8]>, network: Option<&[u8]>, state: &AppState) -> AudioStatus {
+    let Some(raw) = raw else {
+        return AudioStatus(None);
+    };
+    match configured_grants(
+        raw,
+        network,
         &state.registry,
         &state.scheduler,
         &state.relay,
         state.db.as_ref(),
     ) {
-        Ok(grants) => router.layer(Extension(grants)),
+        Ok(grants) => AudioStatus(Some(grants)),
         Err(error) if error.is::<pool_config::UnsupportedSupplierLimit>() => {
             tracing::warn!(
                 "audio pilot disabled: {}",
                 pool_config::UnsupportedSupplierLimit
             );
-            router
+            AudioStatus(None)
         }
         Err(_) => {
             tracing::warn!("audio pilot disabled: check configuration and expiry");
-            router
+            AudioStatus(None)
         }
     }
 }
@@ -240,6 +269,7 @@ pub(crate) fn configured_grants(
     )?;
     let (revoke, lifetime) = watch::channel(());
     let (revoke_qwen, qwen_lifetime) = watch::channel(());
+    let judging = Arc::new(tokio::sync::Mutex::new(()));
     let whisper_slot = Arc::new(Semaphore::new(whisper_limits.total));
     let qwen_slot = Arc::new(Semaphore::new(qwen_limits.total));
     let grants = policies
@@ -257,6 +287,7 @@ pub(crate) fn configured_grants(
                     qwen,
                     whisper: route,
                     switch: qwen_lifetime.clone(),
+                    judging: judging.clone(),
                 }),
                 None => route,
             };
@@ -523,5 +554,146 @@ mod tests {
         let mut grants = pooled;
         grants.push((QWEN_TASK.to_string(), 1, None));
         assert_eq!(shared(&[], &[0x24], &[0x23]), (grants, [(1, 2), (1, 1)]));
+    }
+
+    fn health_state() -> AppState {
+        use crate::{auth::TokenTable, model_metrics::ModelMetricsTracker, state::ShareKeyIssuers};
+        let config = crate::config::Config::defaults();
+        AppState {
+            tokens: TokenTable::default(),
+            registry: Registry::new(config.reliability.clone()),
+            scheduler: Arc::new(Scheduler::new(config.scheduler.clone())),
+            relay: RelayHandle::test_handle(),
+            catalog: Arc::new(vec![]),
+            db: Some(crate::db::open_in_memory().unwrap()),
+            group_tx: tokio::sync::broadcast::channel(8).0,
+            model_metrics: Arc::new(ModelMetricsTracker::new()),
+            share_key_issuers: ShareKeyIssuers::default(),
+            providers: crate::providers::ProvidersHandle::empty_for_test(),
+            identity: None,
+            pin_join_limiter: Default::default(),
+            challenge_limiter: Default::default(),
+            started_at: std::time::Instant::now(),
+            config,
+        }
+    }
+
+    /// The pilot settings, expiring `seconds` from now (0: already expired).
+    fn pilot_settings(seconds: u64) -> Vec<u8> {
+        let primary = supplier(0x11);
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        serde_json::to_vec(&serde_json::json!({"supplier_id": primary["supplier_id"],
+            "supplier_public_hex": primary["supplier_public_hex"],
+            "gateway_secret_hex": "0b".repeat(32), "grant_sha256": "55".repeat(32),
+            "expires_unix": now + seconds}))
+        .unwrap()
+    }
+
+    /// `/health` as `main` routes it, with the status `start` gave.
+    async fn health(
+        state: &AppState,
+        status: AudioStatus,
+    ) -> (axum::http::StatusCode, serde_json::Value) {
+        use axum::{body::Body, http::Request, routing::get};
+        use tower::ServiceExt;
+        let app = Router::new()
+            .route(
+                "/health",
+                get(crate::handlers::health::health).layer(Extension(status)),
+            )
+            .with_state(state.clone());
+        let request = Request::get("/health").body(Body::empty()).unwrap();
+        let response = app.oneshot(request).await.unwrap();
+        let code = response.status();
+        let body = axum::body::to_bytes(response.into_body(), 1 << 16)
+            .await
+            .unwrap();
+        (code, serde_json::from_slice(&body).unwrap())
+    }
+
+    #[tokio::test]
+    async fn health_says_whether_the_audio_grants_were_built_at_start() {
+        let state = health_state();
+        let mut unsupported = private(&[], &[]);
+        unsupported["per_supplier_limit"] = serde_json::json!(2);
+        let unsupported = serde_json::to_vec(&unsupported).unwrap();
+        let valid = pilot_settings(300);
+        type Raw<'a> = Option<&'a [u8]>;
+        let cases: [(Raw, Raw, &str); 6] = [
+            (Some(&valid), None, "on"),
+            (None, None, "off"),
+            (None, Some(&unsupported), "off"),
+            // Refused settings: expired, malformed, an unsupported PIN limit.
+            (Some(&pilot_settings(0)), None, "off"),
+            (Some(b"{\"supplier_id\":"), None, "off"),
+            (Some(&valid), Some(&unsupported), "off"),
+        ];
+        for (raw, network, audio) in cases {
+            let (code, reply) = health(&state, start(raw, network, &state)).await;
+            assert_eq!(code, axum::http::StatusCode::OK);
+            // Only the new field; the rest is the reply as before.
+            let mut reply = reply.as_object().unwrap().clone();
+            assert_eq!(reply.remove("audio"), Some(serde_json::json!(audio)));
+            assert_eq!(
+                serde_json::Value::Object(reply),
+                serde_json::json!({"status":"degraded","devices_connected":0,"gateway_node_id":"test-node"})
+            );
+        }
+    }
+
+    /// A signal reaches every test of this process, so the test reruns
+    /// itself, alone, in a child process.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn health_says_off_once_sigusr1_ends_every_grant() {
+        const CHILD: &str = "TEALE_AUDIO_HEALTH_SIGNAL_TEST_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let (_, module) = module_path!().split_once("::").unwrap();
+            let name = format!("{module}::health_says_off_once_sigusr1_ends_every_grant");
+            let child = tokio::process::Command::new(std::env::current_exe().unwrap())
+                .args([name.as_str(), "--exact", "--test-threads=1"])
+                .env(CHILD, "1")
+                .output()
+                .await
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&child.stdout);
+            assert!(
+                child.status.success() && stdout.contains("1 passed"),
+                "{stdout}"
+            );
+            return;
+        }
+        let state = health_state();
+        // The pilot, two Whisper requesters and an explicit Qwen grant.
+        let network = serde_json::to_vec(&private(&[], &[0x23])).unwrap();
+        let status = start(Some(&pilot_settings(300)), Some(&network), &state);
+        assert_eq!(health(&state, status.clone()).await.1["audio"], "on");
+        let grants = status.0.clone().unwrap();
+        let ended = |signal: &str, task: &str| {
+            let pid = std::process::id().to_string();
+            let sent = std::process::Command::new("kill")
+                .args(["-s", signal, &pid])
+                .status()
+                .unwrap();
+            assert!(sent.success());
+            let grant = grants.0.iter().find(|g| g.task == task).unwrap();
+            let mut lifetime = grant.lifetime.clone();
+            async move {
+                let ended = async { while lifetime.changed().await.is_ok() {} };
+                tokio::time::timeout(Duration::from_secs(10), ended)
+                    .await
+                    .expect("audio grants still live");
+            }
+        };
+        // SIGUSR2 ends the Qwen grants alone: voice notes are still on.
+        ended("USR2", teale_protocol::audio::QWEN_TASK).await;
+        assert_eq!(health(&state, status.clone()).await.1["audio"], "on");
+        ended("USR1", teale_protocol::audio::TASK).await;
+        let (code, reply) = health(&state, status).await;
+        assert_eq!(code, axum::http::StatusCode::OK);
+        assert_eq!(reply["audio"], "off");
     }
 }

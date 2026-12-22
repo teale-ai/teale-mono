@@ -118,6 +118,13 @@ pub fn qwen_auto_language(code: &str) -> bool {
     QWEN_AUTO_LANGUAGES.contains(&code)
 }
 
+/// True for a language Qwen knows, as Whisper names it: the 30 codes of
+/// `QWEN_AUTO_LANGUAGES` and `tl`, Whisper's code for Filipino (`fil` on
+/// Qwen's wire). Nothing else.
+pub fn qwen_knows_whisper_language(code: &str) -> bool {
+    code == "tl" || qwen_auto_language(code)
+}
+
 /// Language label in a supplier hello.
 #[derive(Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]

@@ -429,3 +429,18 @@ fn automatic_qwen_ask_has_the_paired_wire_and_advert_contracts() {
         assert!(!audio::qwen_auto_language(code), "{code}");
     }
 }
+
+#[test]
+fn whisper_names_the_languages_qwen_knows_with_its_30_codes_and_tl() {
+    let mut known = audio::QWEN_AUTO_LANGUAGES.to_vec();
+    known.push("tl");
+    for code in known {
+        assert!(audio::qwen_knows_whisper_language(code), "{code}");
+    }
+    // Whisper's codes for languages Qwen does not know, and its no-language forms.
+    for code in [
+        "he", "uk", "no", "jw", "gl", "und", "", "TL", "tl ", "auto", "English",
+    ] {
+        assert!(!audio::qwen_knows_whisper_language(code), "{code}");
+    }
+}

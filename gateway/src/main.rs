@@ -6,7 +6,7 @@ use std::sync::Arc;
 use axum::{
     middleware,
     routing::{get, patch, post, put},
-    Router,
+    Extension, Router,
 };
 use clap::Parser;
 use tokio::sync::broadcast;
@@ -407,11 +407,14 @@ async fn main() -> anyhow::Result<()> {
             state.clone(),
             auth::require_bearer,
         ));
-    let protected = handlers::audio_relay::attach(protected, &state);
+    let (protected, audio) = handlers::audio_relay::attach(protected, &state);
 
     // Public routes — no auth. SSE stream does bearer check in-handler.
     let public = Router::new()
-        .route("/health", get(handlers::health::health))
+        .route(
+            "/health",
+            get(handlers::health::health).layer(Extension(audio)),
+        )
         .route("/metrics", get(handlers::metrics::metrics))
         .route("/privacy", get(handlers::privacy::privacy))
         // Public catalog — just metadata + live TTFT/TPS; safe to expose
