@@ -399,12 +399,16 @@ impl Note {
         if text.is_empty() {
             return Ok(());
         }
-        if self.text.len() + usize::from(!self.text.is_empty()) + text.len() > MAX_TEXT {
+        // Mandarin is written without spaces: a note pinned to zh joins its windows directly.
+        let separator = match Service::from_grant(&grant.task, &grant.model) {
+            _ if self.text.is_empty() => "",
+            Some(service) if service.language() == "zh" => "",
+            _ => " ",
+        };
+        if self.text.len() + separator.len() + text.len() > MAX_TEXT {
             return Err(transcript_rejected());
         }
-        if !self.text.is_empty() {
-            self.text.push(' ');
-        }
+        self.text.push_str(separator);
         self.text.push_str(text);
         self.language.get_or_insert(language);
         Ok(())

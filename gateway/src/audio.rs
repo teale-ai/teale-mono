@@ -179,6 +179,7 @@ struct Packet {
 // Dropping the registry's current advert also closes admission to that session.
 pub(crate) struct Inbox {
     peer: String,
+    service: Service,
     packets: mpsc::Sender<Packet>,
     failure: watch::Sender<Option<AttemptError>>,
     advert: watch::Receiver<()>,
@@ -452,7 +453,9 @@ impl<'a> AudioDispatcher<'a> {
         };
         {
             let mut slot = self.relay.audio.lock();
-            if slot.len() >= limits.total.min(Limits::MAX_ACTIVE)
+            // `total` caps this window's service alone; `per_supplier` counts every service.
+            let service = slot.values().filter(|s| s.service == window.service);
+            if service.count() >= limits.total.min(Limits::MAX_ACTIVE)
                 || slot.values().filter(|s| s.peer == self.peer).count() >= limits.per_supplier
                 || !self.registry.admit(self.peer, false, None)
             {
@@ -462,6 +465,7 @@ impl<'a> AudioDispatcher<'a> {
                 id.clone(),
                 Inbox {
                     peer: self.peer.into(),
+                    service: window.service,
                     packets: tx,
                     failure,
                     advert,

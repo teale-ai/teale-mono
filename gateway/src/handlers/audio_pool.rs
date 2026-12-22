@@ -36,12 +36,13 @@ pub(crate) struct Pool {
     pub scheduler: Arc<Scheduler>,
     pub relay: RelayHandle,
     pub identity: StaticSecret,
-    pub limits: Limits,
     pub empty_reasks: u8,
 }
 
 pub(crate) struct Route {
     pub service: Service,
+    /// Sized from this service's routes alone; another service never changes it.
+    pub limits: Limits,
     pub pool: Arc<Pool>,
     /// The primary first, then the backups in order.
     pub suppliers: Vec<Supplier>,
@@ -143,7 +144,7 @@ impl AudioPeer for Route {
                 in_flight: resend.then_some(IN_FLIGHT),
             };
             let result = dispatcher
-                .attempt(&window, budget, self.pool.limits, &active, reask.as_ref())
+                .attempt(&window, budget, self.limits, &active, reask.as_ref())
                 .await;
             if reask.is_some_and(|ask| ask.sent.into_inner()) {
                 reasks += 1;

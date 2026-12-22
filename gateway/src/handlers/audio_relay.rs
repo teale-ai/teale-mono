@@ -84,6 +84,25 @@ fn expiry(unix: u64, now: SystemTime) -> anyhow::Result<Instant> {
     Ok(Instant::now() + remaining)
 }
 
+/// One service's note semaphore and relay session cap, from its own routes
+/// alone: Qwen routes never change Whisper's, which stay as before them.
+fn limits(config: Option<&PinSettings>, service: Service) -> Limits {
+    let pooled = config.is_some_and(|c| match service {
+        Service::Whisper => c
+            .requesters
+            .iter()
+            .any(|r| !r.fallback_suppliers.is_empty()),
+        Service::QwenMandarin => c
+            .qwen_mandarin_requesters
+            .iter()
+            .any(|r| r.suppliers.len() > 1),
+    });
+    Limits {
+        per_supplier: config.map_or(1, |c| c.per_supplier_limit),
+        total: if pooled { Limits::MAX_ACTIVE } else { 1 },
+    }
+}
+
 pub fn attach(router: Router<AppState>, state: &AppState) -> Router<AppState> {
     let Some(raw) = std::env::var_os("TEALE_AUDIO_PILOT") else {
         return router;
@@ -135,27 +154,22 @@ pub(crate) fn configured_grants(
     let config = network
         .map(|raw| PinSettings::parse(raw, verifier, &primary))
         .transpose()?;
-    let pooled = config.as_ref().is_some_and(|c| {
-        c.requesters
-            .iter()
-            .any(|r| !r.fallback_suppliers.is_empty())
-            || c.qwen_mandarin_requesters
-                .iter()
-                .any(|r| r.suppliers.len() > 1)
-    });
+    let whisper_limits = limits(config.as_ref(), Service::Whisper);
+    let qwen_limits = limits(config.as_ref(), Service::QwenMandarin);
+    let sized = |service| match service {
+        Service::Whisper => whisper_limits,
+        Service::QwenMandarin => qwen_limits,
+    };
     let pool = Arc::new(Pool {
         registry: registry.clone(),
         scheduler: scheduler.clone(),
         relay: relay.clone(),
         identity: StaticSecret::from(decode(&settings.gateway_secret_hex)?),
         empty_reasks: settings.empty_reasks,
-        limits: Limits {
-            per_supplier: config.as_ref().map_or(1, |c| c.per_supplier_limit),
-            total: if pooled { Limits::MAX_ACTIVE } else { 1 },
-        },
     });
     let pilot = Route {
         service: Service::Whisper,
+        limits: whisper_limits,
         pool: pool.clone(),
         suppliers: vec![supplier(&primary)?],
         eligible: Arc::new(|_: &Supplier| true),
@@ -186,6 +200,7 @@ pub(crate) fn configured_grants(
             let digest = decode(&grant_sha256)?;
             let route = Arc::new(Route {
                 service,
+                limits: sized(service),
                 pool: pool.clone(),
                 suppliers: pins.iter().map(supplier).collect::<anyhow::Result<_>>()?,
                 eligible: member(db, &config.pin_id, requester, &pins),
@@ -201,11 +216,17 @@ pub(crate) fn configured_grants(
         policies.iter().flat_map(|(_, _, route)| &route.suppliers),
     )?;
     let (revoke, lifetime) = watch::channel(());
-    let slot = Arc::new(Semaphore::new(pool.limits.total));
+    let (revoke_qwen, qwen_lifetime) = watch::channel(());
+    let whisper_slot = Arc::new(Semaphore::new(whisper_limits.total));
+    let qwen_slot = Arc::new(Semaphore::new(qwen_limits.total));
     let grants = policies
         .into_iter()
         .map(|(verifier, access, peer)| {
-            let pilot_slot = (pooled && matches!(&access, Access::Pilot(_)))
+            let (slot, lifetime) = match peer.service {
+                Service::Whisper => (&whisper_slot, &lifetime),
+                Service::QwenMandarin => (&qwen_slot, &qwen_lifetime),
+            };
+            let pilot_slot = (peer.limits.total > 1 && matches!(&access, Access::Pilot(_)))
                 .then(|| Arc::new(Semaphore::new(1)));
             Arc::new(AudioGrant {
                 verifier,
@@ -223,14 +244,27 @@ pub(crate) fn configured_grants(
         .collect::<Vec<_>>();
     #[cfg(unix)]
     let mut stop = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::user_defined1())?;
+    #[cfg(unix)]
+    let mut stop_qwen =
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::user_defined2())?;
     tokio::spawn(async move {
+        // SIGUSR1 ends every audio grant, SIGUSR2 the Qwen grants alone.
         #[cfg(unix)]
-        tokio::select! {
-            _ = revoke.closed() => (),
-            _ = stop.recv() => (),
+        {
+            let mut revoke_qwen = Some(revoke_qwen);
+            loop {
+                tokio::select! {
+                    _ = revoke.closed() => break,
+                    _ = stop.recv() => break,
+                    _ = stop_qwen.recv(), if revoke_qwen.is_some() => revoke_qwen = None,
+                }
+            }
         }
         #[cfg(not(unix))]
-        revoke.closed().await;
+        {
+            let _qwen = revoke_qwen;
+            revoke.closed().await;
+        }
         drop(revoke);
     });
     Ok(AudioGrants(grants.into()))
@@ -327,5 +361,97 @@ mod tests {
         assert!(expiry(1235, now).is_ok());
         assert!(expiry(1234 + 86_401, now).is_err());
         assert!(expiry(u64::MAX, now).is_err());
+    }
+
+    fn supplier(seed: u8) -> serde_json::Value {
+        let key = PublicKey::from(&StaticSecret::from([seed; 32]));
+        serde_json::json!({"supplier_id": hex::encode([seed; 32]),
+            "supplier_public_hex": hex::encode(key.as_bytes())})
+    }
+
+    /// Whisper requesters 0x33 (with `backups`) and 0x44, and a Qwen route
+    /// for 0x33 when `qwen` names suppliers.
+    fn private(backups: &[u8], qwen: &[u8]) -> serde_json::Value {
+        let mut config = serde_json::json!({"pin_id": "00000000-0000-4000-8000-000000000001",
+            "requesters": [
+                {"device_id": "33".repeat(32), "grant_sha256": "66".repeat(32),
+                 "fallback_suppliers": backups.iter().map(|&s| supplier(s)).collect::<Vec<_>>()},
+                {"device_id": "44".repeat(32), "grant_sha256": "77".repeat(32)}]});
+        if !qwen.is_empty() {
+            config["qwen_mandarin_requesters"] = serde_json::json!([
+                {"device_id": "33".repeat(32), "grant_sha256": "dd".repeat(32),
+                 "suppliers": qwen.iter().map(|&s| supplier(s)).collect::<Vec<_>>()}]);
+        }
+        config
+    }
+
+    type Grant = (String, usize, Option<usize>);
+
+    /// Each grant's task, note permits and own pilot permits, in order, then
+    /// the Whisper and the Qwen relay caps (per supplier, total).
+    fn sizes(private: Option<serde_json::Value>) -> (Vec<Grant>, [(usize, usize); 2]) {
+        let primary = supplier(0x11);
+        let pilot = serde_json::json!({"supplier_id": primary["supplier_id"],
+            "supplier_public_hex": primary["supplier_public_hex"],
+            "gateway_secret_hex": "0b".repeat(32), "grant_sha256": "55".repeat(32),
+            "expires_unix": SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() + 300});
+        let raw = private.map(|value| serde_json::to_vec(&value).unwrap());
+        let grants = configured_grants(
+            &serde_json::to_vec(&pilot).unwrap(),
+            raw.as_deref(),
+            &Registry::new(Default::default()),
+            &Arc::new(Scheduler::new(Default::default())),
+            &RelayHandle::test_handle(),
+            Some(&crate::db::open_in_memory().unwrap()),
+        )
+        .unwrap();
+        let primary: SupplierPin = serde_json::from_value(primary).unwrap();
+        let config = raw.map(|raw| PinSettings::parse(&raw, [0x55; 32], &primary).unwrap());
+        let caps = Service::ALL.map(|service| {
+            let limits = limits(config.as_ref(), service);
+            (limits.per_supplier, limits.total)
+        });
+        let grants = grants.0.iter().map(|grant| {
+            let pilot = grant.pilot_slot.as_ref().map(|s| s.available_permits());
+            (grant.task.clone(), grant.slot.available_permits(), pilot)
+        });
+        (grants.collect(), caps)
+    }
+
+    #[tokio::test]
+    async fn settings_without_qwen_give_the_base_limits_and_qwen_entries_change_none() {
+        use teale_protocol::audio::{QWEN_TASK, TASK};
+        let v1 = |permits, pilot| (TASK.to_string(), permits, pilot);
+        // a0f0233 with the same settings: pilot, 0x33, 0x44.
+        let alone = vec![v1(1, None); 3];
+        let backed = vec![v1(2, Some(1)), v1(2, None), v1(2, None)];
+        assert_eq!(sizes(None), (vec![v1(1, None)], [(1, 1), (1, 1)]));
+        let unchanged = |backups: &[u8], whisper: &Vec<Grant>, total| {
+            assert_eq!(
+                sizes(Some(private(backups, &[]))),
+                (whisper.clone(), [(1, total), (1, 1)])
+            );
+            for qwen in [&[0x23][..], &[0x23, 0x24]] {
+                let mut grants = whisper.clone();
+                grants.push((QWEN_TASK.to_string(), qwen.len(), None));
+                assert_eq!(
+                    sizes(Some(private(backups, qwen))),
+                    (grants, [(1, total), (1, qwen.len())])
+                );
+            }
+        };
+        unchanged(&[], &alone, 1);
+        unchanged(&[0x22], &backed, 2);
+    }
+
+    #[tokio::test]
+    async fn two_qwen_suppliers_give_the_larger_qwen_size_and_leave_whisper_at_one() {
+        let (grants, [whisper, qwen]) = sizes(Some(private(&[], &[0x23, 0x24])));
+        assert_eq!((whisper, qwen), ((1, 1), (1, Limits::MAX_ACTIVE)));
+        let permits: Vec<_> = grants.iter().map(|(_, n, pilot)| (*n, *pilot)).collect();
+        assert_eq!(
+            permits,
+            [(1, None), (1, None), (1, None), (Limits::MAX_ACTIVE, None)]
+        );
     }
 }

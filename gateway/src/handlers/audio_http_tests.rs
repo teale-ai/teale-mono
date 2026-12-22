@@ -199,8 +199,11 @@ pub(crate) async fn post_qwen_note(
     grants: &AudioGrants,
     long: bool,
 ) -> (StatusCode, serde_json::Value) {
+    post_qwen_ogg(grants, fixture(PT_DIR, if long { LONG } else { PT[0] })).await
+}
+
+async fn post_qwen_ogg(grants: &AudioGrants, data: Bytes) -> (StatusCode, serde_json::Value) {
     use teale_protocol::audio::{QWEN_MODEL, QWEN_TASK};
-    let data = fixture(PT_DIR, if long { LONG } else { PT[0] });
     let req = Request::builder()
         .uri(INFERENCE)
         .method("POST")
@@ -631,6 +634,125 @@ async fn cleaned_empty_windows_use_no_language_or_note_bytes() {
         Err(Failure::Unavailable)
     );
     assert_eq!(note.text.len(), MAX_TEXT);
+}
+
+/// A Qwen supplier: window n (from 1) reads "第n段。" in zh. It keeps the
+/// size of each window.
+#[derive(Default)]
+struct Mandarin(std::sync::Mutex<Vec<usize>>);
+
+#[async_trait]
+impl AudioPeer for Mandarin {
+    async fn transcribe(&self, w: AdmittedPcm<'_>) -> Result<Segment, Failure> {
+        use teale_protocol::audio::{QWEN_MODEL, QWEN_TASK};
+        assert!(w.task == QWEN_TASK && w.model == QWEN_MODEL && w.max_cost == 0);
+        let mut windows = self.0.lock().unwrap();
+        windows.push(w.pcm.len());
+        Ok(Segment::Speech {
+            text: format!("第{}段。", windows.len()),
+            language: "zh".into(),
+        })
+    }
+}
+
+/// `setup` for the Qwen service, its bearer `QWEN_TEST_TOKEN`.
+fn qwen_setup() -> (Arc<AudioGrant>, Arc<Mandarin>, watch::Sender<()>) {
+    use teale_protocol::audio::{QWEN_MODEL, QWEN_TASK};
+    let peer = Arc::new(Mandarin::default());
+    let (sender, lifetime) = watch::channel(());
+    let grant = Arc::new(AudioGrant {
+        verifier: Sha256::digest(QWEN_TEST_TOKEN).into(),
+        scope: "audio-transcription".into(),
+        task: QWEN_TASK.into(),
+        model: QWEN_MODEL.into(),
+        max_cost: 0,
+        access: Access::Pilot(Instant::now() + Duration::from_secs(900)),
+        lifetime,
+        slot: Arc::new(Semaphore::new(1)),
+        pilot_slot: None,
+        peer: peer.clone(),
+    });
+    (grant, peer, sender)
+}
+
+/// The first `samples` (48 kHz) of the pinned long note: its whole pages,
+/// then the 20 ms packets of the next page that reach the end, on a last
+/// page whose granule trims the rest, as its encoder ends the note.
+fn long_note_prefix(samples: u64) -> Bytes {
+    let data = fixture(LONG_DIR, LONG);
+    let end = u64::from(u16::from_le_bytes([data[38], data[39]])) + samples;
+    let (mut pos, mut granule) = (0, 0);
+    loop {
+        let laces = &data[pos + 27..pos + 27 + usize::from(data[pos + 26])];
+        let body = pos + 27 + laces.len();
+        let size: usize = laces.iter().map(|&n| usize::from(n)).sum();
+        let page_end = u64::from_le_bytes(data[pos + 6..pos + 14].try_into().unwrap());
+        if page_end < end {
+            (pos, granule) = (body + size, page_end);
+            continue;
+        }
+        let (mut kept, mut bytes, mut packets) = (0, 0, 0);
+        while packets < (end - granule).div_ceil(960) {
+            bytes += usize::from(laces[kept]);
+            packets += u64::from(laces[kept] < 255);
+            kept += 1;
+        }
+        let mut note = data[..pos + 27].to_vec();
+        note[pos + 5] |= 4;
+        note[pos + 6..pos + 14].copy_from_slice(&end.to_le_bytes());
+        note[pos + 26] = kept as u8;
+        note.extend_from_slice(&laces[..kept]);
+        note.extend_from_slice(&data[body..body + bytes]);
+        set_page_checksum(&mut note[pos..]);
+        return note.into();
+    }
+}
+
+#[tokio::test]
+async fn a_31_12_s_mandarin_note_is_joined_without_a_space_and_a_v1_note_with_one() {
+    // 31.12 s: windows of 16.00 s and 15.12 s.
+    let note = long_note_prefix(1_493_760);
+    let (grant, peer, _sender) = qwen_setup();
+    let (status, result) = post_qwen_ogg(&AudioGrants(Arc::from([grant])), note.clone()).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        result,
+        json!({"status":"ok","text":"第1段。第2段。","language":"zh","cost":0})
+    );
+    assert_eq!(*peer.0.lock().unwrap(), [512_000, 483_840]);
+    let (grant, peer, _sender) = setup(7);
+    let (status, result) = run(request(&grant, note.len(), chunks(note))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        result,
+        json!({"status":"ok","text":"segment-0 segment-1","language":"pt","cost":0})
+    );
+    assert_eq!(peer.samples.load(Ordering::SeqCst), 497_920);
+    reaped(&grant).await;
+}
+
+#[tokio::test]
+async fn the_note_length_limit_counts_a_separator_for_v1_and_none_for_mandarin() {
+    let tone = tone(200.0);
+    let pcm = window(10, |frame, sample| {
+        (frame + 1) as f64 * 400.0 * tone(frame, sample)
+    });
+    let (v1, _, _v1_sender) = setup(0);
+    let (qwen, _, _qwen_sender) = qwen_setup();
+    for (grant, joined) in [(&v1, "x Olá."), (&qwen, "x第1段。")] {
+        // Room for exactly one window and its separator, then one byte less.
+        let room = joined.len() - 1;
+        let mut note = Note::default();
+        note.text = "x".repeat(MAX_TEXT - room);
+        note.submit(&pcm, grant, &grant.lifetime).await.unwrap();
+        assert!(note.text.len() == MAX_TEXT && note.text.ends_with(joined));
+        note.text = "x".repeat(MAX_TEXT - room + 1);
+        assert_eq!(
+            note.submit(&pcm, grant, &grant.lifetime).await,
+            Err(Failure::Unavailable)
+        );
+        assert_eq!(note.text.len(), MAX_TEXT - room + 1);
+    }
 }
 
 #[tokio::test]

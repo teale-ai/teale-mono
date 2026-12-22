@@ -1459,6 +1459,25 @@ fn configured_pin(
     empty_reasks: Option<u8>,
     qwen_suppliers: &[(&str, u8)],
 ) -> anyhow::Result<(AudioGrants, crate::db::DbPool)> {
+    pin_with_routes(
+        registry,
+        relay,
+        routed,
+        empty_reasks,
+        &[(BACKUP, 22)],
+        qwen_suppliers,
+    )
+}
+
+/// `configured_pin` with the routed requester's own Whisper backups.
+fn pin_with_routes(
+    registry: &Arc<Registry>,
+    relay: &RelayHandle,
+    routed: [u8; 32],
+    empty_reasks: Option<u8>,
+    backups: &[(&str, u8)],
+    qwen_suppliers: &[(&str, u8)],
+) -> anyhow::Result<(AudioGrants, crate::db::DbPool)> {
     use crate::pins;
     use serde_json::json;
     let scheduler = Arc::new(Scheduler::new(SchedulerConfig::default()));
@@ -1487,16 +1506,17 @@ fn configured_pin(
     if let Some(limit) = empty_reasks {
         pilot["empty_reasks"] = json!(limit);
     }
-    let mut private = json!({"pin_id":pin,"requesters":[
-        {"device_id":client,"grant_sha256":hex::encode(routed),"fallback_suppliers":[
-            {"supplier_id":BACKUP,"supplier_public_hex":exchange_key(22)}]},
-        {"device_id":other,"grant_sha256":hex::encode(ALONE)}]});
-    if !qwen_suppliers.is_empty() {
-        let pins: Vec<_> = qwen_suppliers
+    let pins = |route: &[(&str, u8)]| -> Vec<_> {
+        route
             .iter()
             .map(|(id, seed)| json!({"supplier_id":id, "supplier_public_hex":exchange_key(*seed)}))
-            .collect();
-        private["qwen_mandarin_requesters"] = json!([{"device_id":client, "grant_sha256":hex::encode(qwen_verifier()), "suppliers":pins}]);
+            .collect()
+    };
+    let mut private = json!({"pin_id":pin,"requesters":[
+        {"device_id":client,"grant_sha256":hex::encode(routed),"fallback_suppliers":pins(backups)},
+        {"device_id":other,"grant_sha256":hex::encode(ALONE)}]});
+    if !qwen_suppliers.is_empty() {
+        private["qwen_mandarin_requesters"] = json!([{"device_id":client, "grant_sha256":hex::encode(qwen_verifier()), "suppliers":pins(qwen_suppliers)}]);
     }
     let grants = configured_grants(
         &serde_json::to_vec(&pilot).unwrap(),
@@ -2642,12 +2662,12 @@ mod cross_family_ordering {
         let signal = relay.clone();
         let route = Route {
             service: teale_protocol::audio::Service::Whisper,
+            limits: Limits::SINGLE,
             pool: Arc::new(Pool {
                 registry: registry.clone(),
                 scheduler: Arc::new(Scheduler::new(SchedulerConfig::default())),
                 relay: relay.clone(),
                 identity: StaticSecret::from([11; 32]),
-                limits: Limits::SINGLE,
                 empty_reasks: 2,
             }),
             suppliers: [(PRIMARY, 31), (BACKUP, 22)]
@@ -3821,4 +3841,311 @@ async fn qwen_rechecks_the_hello_on_empty_reasks_and_rejects_session_switches() 
         assert!(matches!(result, Err(HttpFailure::Invalid)));
         assert!(wire.out.try_recv().is_err() && relay.audio.lock().is_empty());
     }
+}
+
+#[tokio::test]
+async fn a_whisper_note_runs_while_a_qwen_note_holds_its_slot_and_the_reverse() {
+    use crate::handlers::audio_http::{post_qwen_note, post_short_note, TEST_TOKEN};
+    use axum::http::StatusCode;
+    use serde_json::json;
+    use sha2::{Digest, Sha256};
+    let registry = Registry::new(ReliabilityConfig::default());
+    let (relay, out) = relay_with_outbox(&Default::default());
+    let verifier = Sha256::digest(TEST_TOKEN).into();
+    // One Whisper requester without backups and one Qwen supplier: one note each.
+    let (grants, _db) =
+        pin_with_routes(&registry, &relay, verifier, Some(0), &[], &[(BACKUP, 22)]).unwrap();
+    let grant = |digest| grants.0.iter().find(|g| g.verifier == digest).unwrap();
+    let (whisper, qwen) = (grant(verifier), grant(qwen_verifier()));
+    assert!(Arc::ptr_eq(&whisper.slot, &grant(PILOT).slot));
+    assert!(!Arc::ptr_eq(&whisper.slot, &qwen.slot));
+    advertise(&registry, PRIMARY);
+    advertise_qwen(&registry, BACKUP);
+    let mut wire = Peer::new(&registry, &relay, out);
+    let busy = (
+        StatusCode::SERVICE_UNAVAILABLE,
+        json!({"error":"unavailable"}),
+    );
+    // What `handle` holds while a Qwen note runs.
+    let running = qwen.slot.clone().try_acquire_owned().unwrap();
+    let (note, ()) = tokio::join!(
+        post_short_note(whisper),
+        wire.answer(PRIMARY, 31, "Olá.", "pt")
+    );
+    assert_eq!(
+        note,
+        (
+            StatusCode::OK,
+            json!({"status":"ok","text":"Olá.","language":"pt","cost":0})
+        )
+    );
+    // A second Qwen note is refused, as before.
+    assert_eq!(post_qwen_note(&grants, false).await, busy);
+    drop(running);
+    let running = whisper.slot.clone().try_acquire_owned().unwrap();
+    let (note, ()) = tokio::join!(post_qwen_note(&grants, false), async {
+        let (mut channel, id) = wire.accept_qwen(BACKUP, 22).await;
+        wire.reply(&mut channel, &result_json(&id, "你好。", "zh"))
+            .await;
+        wire.outgoing("relayClose").await;
+    });
+    assert_eq!(
+        note,
+        (
+            StatusCode::OK,
+            json!({"status":"ok","text":"你好。","language":"zh","cost":0})
+        )
+    );
+    assert_eq!(post_short_note(whisper).await, busy);
+    drop(running);
+    assert!(wire.out.try_recv().is_err() && relay.audio.lock().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn relay_sessions_are_capped_per_service_with_one_supplier_each() {
+    let registry = Registry::new(ReliabilityConfig::default());
+    let (relay, out) = relay_with_outbox(&Default::default());
+    let (grants, _db) =
+        pin_with_routes(&registry, &relay, ROUTED, Some(0), &[], &[(BACKUP, 22)]).unwrap();
+    advertise(&registry, PRIMARY);
+    advertise_qwen(&registry, BACKUP);
+    let (_live, lifetime) = watch::channel(());
+    let mut wire = Peer::new(&registry, &relay, out);
+    let whisper = || route(&grants, ROUTED).transcribe(segment(&lifetime));
+    let qwen = || route(&grants, qwen_verifier()).transcribe(qwen_segment(&lifetime));
+    // Each cap is one session. The Whisper one waits for its reply while a
+    // Qwen window opens its own session and completes.
+    let (held, other) = tokio::join!(whisper(), async {
+        let (mut channel, id) = wire.accept(PRIMARY, 31).await;
+        let session = (wire.target, wire.id.clone());
+        let (other, ()) = tokio::join!(qwen(), async {
+            let (mut next, next_id) = wire.accept_qwen(BACKUP, 22).await;
+            assert_eq!(relay.audio.lock().len(), 2);
+            wire.reply(&mut next, &result_json(&next_id, "你好。", "zh"))
+                .await;
+            wire.outgoing("relayClose").await;
+        });
+        (wire.target, wire.id) = session;
+        wire.reply(&mut channel, &result_json(&id, "Olá.", "pt"))
+            .await;
+        wire.outgoing("relayClose").await;
+        other
+    });
+    assert!(speech(&held, "Olá.", "pt") && speech(&other, "你好。", "zh"));
+    // The reverse.
+    let (held, other) = tokio::join!(qwen(), async {
+        let (mut channel, id) = wire.accept_qwen(BACKUP, 22).await;
+        let session = (wire.target, wire.id.clone());
+        let (other, ()) = tokio::join!(whisper(), async {
+            let (mut next, next_id) = wire.accept(PRIMARY, 31).await;
+            assert_eq!(relay.audio.lock().len(), 2);
+            wire.reply(&mut next, &result_json(&next_id, "Olá.", "pt"))
+                .await;
+            wire.outgoing("relayClose").await;
+        });
+        (wire.target, wire.id) = session;
+        wire.reply(&mut channel, &result_json(&id, "你好。", "zh"))
+            .await;
+        wire.outgoing("relayClose").await;
+        other
+    });
+    assert!(speech(&held, "你好。", "zh") && speech(&other, "Olá.", "pt"));
+    assert!(wire.out.try_recv().is_err() && relay.audio.lock().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn two_qwen_suppliers_let_two_qwen_windows_hold_relay_sessions_at_once() {
+    let registry = Registry::new(ReliabilityConfig::default());
+    let (relay, out) = relay_with_outbox(&Default::default());
+    let (grants, _db) = pin_with_routes(
+        &registry,
+        &relay,
+        ROUTED,
+        Some(0),
+        &[],
+        &[(BACKUP, 22), (PRIMARY, 31)],
+    )
+    .unwrap();
+    advertise_qwen(&registry, BACKUP);
+    advertise_qwen(&registry, PRIMARY);
+    let (_live, lifetime) = watch::channel(());
+    let mut wire = Peer::new(&registry, &relay, out);
+    let qwen = || route(&grants, qwen_verifier()).transcribe(qwen_segment(&lifetime));
+    let (held, other) = tokio::join!(qwen(), async {
+        let (mut channel, id) = wire.accept_qwen(BACKUP, 22).await;
+        let session = (wire.target, wire.id.clone());
+        // The busy first supplier sends the second window on to the next.
+        let (other, ()) = tokio::join!(qwen(), async {
+            let (mut next, next_id) = wire.accept_qwen(PRIMARY, 31).await;
+            assert_eq!(relay.audio.lock().len(), 2);
+            wire.reply(&mut next, &result_json(&next_id, "再见。", "zh"))
+                .await;
+            wire.outgoing("relayClose").await;
+        });
+        (wire.target, wire.id) = session;
+        wire.reply(&mut channel, &result_json(&id, "你好。", "zh"))
+            .await;
+        wire.outgoing("relayClose").await;
+        other
+    });
+    assert!(speech(&held, "你好。", "zh") && speech(&other, "再见。", "zh"));
+    assert!(wire.out.try_recv().is_err() && relay.audio.lock().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_relay_session_cap_counts_each_service_alone() {
+    use teale_protocol::audio::{Adverts, Service};
+    let registry = Registry::new(ReliabilityConfig::default());
+    let scheduler = Scheduler::new(SchedulerConfig::default());
+    let (relay, _out) = relay_with_outbox(&Default::default());
+    let identity = StaticSecret::from([11; 32]);
+    let dispatcher = |name, seed, whisper, qwen| {
+        registry.upsert_device(String::from(name), "test".into(), caps(&[]));
+        registry.update_audio_adverts(name, Adverts { whisper, qwen });
+        AudioDispatcher::new(
+            &registry,
+            &scheduler,
+            &relay,
+            name,
+            PublicKey::from(&StaticSecret::from([seed; 32])),
+            &identity,
+        )
+        .unwrap()
+    };
+    let whisper_1 = dispatcher("whisper-1", 22, true, true);
+    let whisper_2 = dispatcher("whisper-2", 23, true, false);
+    let qwen_1 = dispatcher("qwen-1", 33, false, true);
+    let qwen_2 = dispatcher("qwen-2", 34, false, true);
+    let (_keep, lifetime) = watch::channel(());
+    let v1 = AuthorizedWindow::for_service(Service::Whisper, 0, &[0, 0], lifetime.clone()).unwrap();
+    let v2 = AuthorizedWindow::for_service(Service::QwenMandarin, 0, &[0, 0], lifetime).unwrap();
+    let end = whole(tokio::time::Instant::now() + WINDOW_TIMEOUT);
+    let one = Limits {
+        per_supplier: 1,
+        total: 1,
+    };
+    let active = || true;
+    let mut whisper = Box::pin(whisper_1.attempt(&v1, end, one, &active, None));
+    assert!(futures_util::poll!(&mut whisper).is_pending());
+    assert!(matches!(
+        whisper_2.attempt(&v1, end, one, &active, None).await,
+        Err(AttemptError::TryNext)
+    ));
+    // A supplier still takes one session, whatever the service.
+    assert!(matches!(
+        whisper_1.attempt(&v2, end, one, &active, None).await,
+        Err(AttemptError::TryNext)
+    ));
+    let mut qwen = Box::pin(qwen_1.attempt(&v2, end, one, &active, None));
+    assert!(futures_util::poll!(&mut qwen).is_pending());
+    assert!(matches!(
+        qwen_2.attempt(&v2, end, one, &active, None).await,
+        Err(AttemptError::TryNext)
+    ));
+    assert_eq!(relay.audio.lock().len(), 2);
+    // A Qwen session alone leaves the Whisper cap free.
+    drop(whisper);
+    let mut whisper = Box::pin(whisper_2.attempt(&v1, end, one, &active, None));
+    assert!(futures_util::poll!(&mut whisper).is_pending());
+    assert!(matches!(
+        whisper_1.attempt(&v1, end, one, &active, None).await,
+        Err(AttemptError::TryNext)
+    ));
+    assert_eq!(relay.audio.lock().len(), 2);
+    drop((whisper, qwen));
+    assert!(relay.audio.lock().is_empty());
+}
+
+/// A signal reaches every test of this process, so the test reruns itself,
+/// alone, in a child process.
+#[cfg(unix)]
+#[tokio::test]
+async fn sigusr2_ends_qwen_grants_alone_and_sigusr1_ends_both() {
+    use crate::handlers::audio_http::{post_qwen_note, post_short_note, TEST_TOKEN};
+    use axum::http::StatusCode;
+    use serde_json::json;
+    use sha2::{Digest, Sha256};
+    const CHILD: &str = "TEALE_AUDIO_SIGNAL_TEST_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let (_, module) = module_path!().split_once("::").unwrap();
+        let name = format!("{module}::sigusr2_ends_qwen_grants_alone_and_sigusr1_ends_both");
+        let child = tokio::process::Command::new(std::env::current_exe().unwrap())
+            .args([name.as_str(), "--exact", "--test-threads=1"])
+            .env(CHILD, "1")
+            .output()
+            .await
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&child.stdout);
+        assert!(
+            child.status.success() && stdout.contains("1 passed"),
+            "{stdout}"
+        );
+        return;
+    }
+    let signal = |name: &str| {
+        let pid = std::process::id().to_string();
+        let sent = std::process::Command::new("kill")
+            .args(["-s", name, &pid])
+            .status()
+            .unwrap();
+        assert!(sent.success());
+    };
+    async fn revoked(grant: &crate::handlers::audio_http::AudioGrant) {
+        let mut lifetime = grant.lifetime.clone();
+        let ended = async { while lifetime.changed().await.is_ok() {} };
+        tokio::time::timeout(std::time::Duration::from_secs(10), ended)
+            .await
+            .expect("grant still live");
+    }
+    let registry = Registry::new(ReliabilityConfig::default());
+    let (relay, out) = relay_with_outbox(&Default::default());
+    let verifier = Sha256::digest(TEST_TOKEN).into();
+    let (grants, _db) =
+        pin_with_routes(&registry, &relay, verifier, Some(0), &[], &[(BACKUP, 22)]).unwrap();
+    let grant = |digest| grants.0.iter().find(|g| g.verifier == digest).unwrap();
+    let (whisper, qwen) = (grant(verifier), grant(qwen_verifier()));
+    advertise(&registry, PRIMARY);
+    advertise_qwen(&registry, BACKUP);
+    let mut wire = Peer::new(&registry, &relay, out);
+    let denied = (StatusCode::FORBIDDEN, json!({"error":"denied"}));
+    let served = (
+        StatusCode::OK,
+        json!({"status":"ok","text":"Olá.","language":"pt","cost":0}),
+    );
+    // SIGUSR2 while a Qwen note and a Whisper note both wait for their replies.
+    let (stopped, kept) = tokio::join!(post_qwen_note(&grants, false), async {
+        let (mut stopped, stopped_id) = wire.accept_qwen(BACKUP, 22).await;
+        let qwen_session = (wire.target, wire.id.clone());
+        let (kept, ()) = tokio::join!(post_short_note(whisper), async {
+            let (mut channel, id) = wire.accept(PRIMARY, 31).await;
+            let whisper_session = (wire.target, wire.id.clone());
+            signal("USR2");
+            (wire.target, wire.id) = qwen_session;
+            wire.cancelled(&mut stopped, &stopped_id).await;
+            (wire.target, wire.id) = whisper_session;
+            wire.reply(&mut channel, &result_json(&id, "Olá.", "pt"))
+                .await;
+            wire.outgoing("relayClose").await;
+        });
+        kept
+    });
+    assert_eq!((stopped, kept), (denied.clone(), served.clone()));
+    assert!(qwen.lifetime.has_changed().is_err());
+    assert!(matches!(whisper.lifetime.has_changed(), Ok(false)));
+    assert_eq!(post_qwen_note(&grants, false).await, denied);
+    let (note, ()) = tokio::join!(
+        post_short_note(whisper),
+        wire.answer(PRIMARY, 31, "Olá.", "pt")
+    );
+    assert_eq!(note, served);
+    // SIGUSR1 ends every grant, live Qwen ones included.
+    let (live, _live_db) =
+        pin_with_routes(&registry, &relay, verifier, Some(0), &[], &[(BACKUP, 22)]).unwrap();
+    signal("USR1");
+    for grant in grants.0.iter().chain(live.0.iter()) {
+        revoked(grant).await;
+    }
+    assert_eq!(post_short_note(whisper).await, denied);
+    assert_eq!(post_qwen_note(&live, false).await, denied);
+    assert!(wire.out.try_recv().is_err() && relay.audio.lock().is_empty());
 }
