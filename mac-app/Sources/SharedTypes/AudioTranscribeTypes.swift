@@ -40,3 +40,26 @@ public struct AudioCapabilityAdvert: Codable, Sendable, Equatable, Hashable {
         self.languages = languages
     }
 }
+
+/// A supplier elects one profile at startup. Both use the same envelopes and
+/// PCM limits. A session never changes its model.
+public enum AudioSupplierProfile: Equatable, Sendable {
+    case whisper
+    case qwenMandarin
+
+    public static func configured(_ env: [String: String] = ProcessInfo.processInfo.environment) -> Self? {
+        switch env["TEALE_AUDIO_PROFILE"] {
+        case nil, AudioTranscribeV1.model: return .whisper
+        case "qwen3-asr-1.7b-8bit": return .qwenMandarin
+        default: return nil
+        }
+    }
+
+    public var advert: AudioCapabilityAdvert {
+        switch self {
+        case .whisper: return AudioTranscribeV1.advert
+        case .qwenMandarin:
+            return AudioCapabilityAdvert(capability: "audio.transcribe.v2", model: "qwen3-asr-1.7b-8bit", languages: ["zh"])
+        }
+    }
+}

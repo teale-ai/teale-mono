@@ -12,6 +12,41 @@ RESOURCES_DIR="${CONTENTS_DIR}/Resources"
 SIGNING_IDENTITY="${SIGNING_IDENTITY:-"-"}"
 ENTITLEMENTS="Sources/InferencePoolApp/InferencePool.entitlements"
 
+# Any explicit Qwen input selects the private build, including a stale or empty
+# setting. Refuse an incomplete candidate before xcodebuild or ad-hoc signing.
+QWEN_BUILD=0
+QWEN_XCODE_FLAGS=()
+if [[ ${TEALE_QWEN_FRAMEWORK+x} ]]; then
+    echo "TEALE_QWEN_FRAMEWORK is obsolete; supply the reviewed plain prefix" >&2
+    exit 1
+fi
+if [[ ${TEALE_QWEN_RUNTIME+x}${TEALE_QWEN_SNAPSHOT+x}${TEALE_QWEN_LOCK+x}${TEALE_QWEN_LOCK_SHA256+x}${TEALE_QWEN_KIT+x}${TEALE_QWEN_TEAM_ID+x}${TEALE_QWEN_BUILD_PYTHON+x} ]]; then
+    QWEN_BUILD=1
+    QWEN_XCODE_FLAGS=(-disableAutomaticPackageResolution -skipPackageUpdates CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO)
+    : "${TEALE_QWEN_RUNTIME:?missing staged QwenRuntime}"
+    : "${TEALE_QWEN_SNAPSHOT:?missing materialized model snapshot}"
+    : "${TEALE_QWEN_LOCK:?missing approved lock}"
+    : "${TEALE_QWEN_LOCK_SHA256:?missing independently approved digest}"
+    : "${TEALE_QWEN_KIT:?missing reviewed staging kit}"
+    : "${TEALE_QWEN_TEAM_ID:?missing expected team}"
+    : "${TEALE_QWEN_BUILD_PYTHON:?missing trusted absolute build-time Python 3.11+}"
+    if [[ "${SIGNING_IDENTITY}" != "Developer ID Application: "* ||
+          "${SIGNING_IDENTITY}" != *" (${TEALE_QWEN_TEAM_ID})" ||
+          ! "${TEALE_QWEN_TEAM_ID}" =~ ^[A-Z0-9]{10}$ ||
+          ! "${TEALE_QWEN_LOCK_SHA256}" =~ ^[0-9a-f]{64}$ ||
+          "${TEALE_QWEN_BUILD_PYTHON}" != /* || ! -x "${TEALE_QWEN_BUILD_PYTHON}" ]]; then
+        echo "Invalid Qwen identity, team, lock digest or build interpreter" >&2
+        exit 1
+    fi
+    mkdir -p .build
+    QWEN_BUILD_DIR="$(mktemp -d .build/qwen.XXXXXXXX)"
+    trap 'rm -rf "${QWEN_BUILD_DIR}"' EXIT
+    APP_DIR="${QWEN_BUILD_DIR}/${APP_NAME}.app"
+    CONTENTS_DIR="${APP_DIR}/Contents"
+    MACOS_DIR="${CONTENTS_DIR}/MacOS"
+    RESOURCES_DIR="${CONTENTS_DIR}/Resources"
+fi
+
 # Prefer Xcode over Command Line Tools for xcodebuild (needed for Metal shaders).
 if [ -d "/Applications/Xcode.app/Contents/Developer" ]; then
     export DEVELOPER_DIR="/Applications/Xcode.app/Contents/Developer"
@@ -28,6 +63,7 @@ xcodebuild \
     -configuration Release \
     -derivedDataPath "${DERIVED_DATA}" \
     -destination 'platform=macOS' \
+    ${QWEN_XCODE_FLAGS[@]+"${QWEN_XCODE_FLAGS[@]}"} \
     DEBUG_INFORMATION_FORMAT=dwarf-with-dsym \
     build \
     2>&1 | tail -5
@@ -134,7 +170,15 @@ BUILD_VERSION="${BUILD_DATE}-${BUILD_TIME}-${GIT_HASH}"
 
 # Local ad-hoc signing cannot carry restricted entitlements like multicast networking.
 # Only attach entitlements when signing with a real identity.
-if [ "${SIGNING_IDENTITY}" = "-" ]; then
+if [ "${QWEN_BUILD}" -eq 1 ]; then
+    /usr/libexec/PlistBuddy -c "Add :TealeQwenTeamID string ${TEALE_QWEN_TEAM_ID}" "${CONTENTS_DIR}/Info.plist"
+    SIGNING_IDENTITY="${SIGNING_IDENTITY}" "${TEALE_QWEN_BUILD_PYTHON}" -I -B -S \
+        scripts/qwen_bundle.py build "${APP_DIR}"
+    # Only a fully verified candidate becomes the output of a successful build.
+    rm -rf ".build/${APP_NAME}.app"
+    mv "${APP_DIR}" ".build/${APP_NAME}.app"
+    APP_DIR=".build/${APP_NAME}.app"
+elif [ "${SIGNING_IDENTITY}" = "-" ]; then
     codesign --force --deep --sign - "${APP_DIR}"
 else
     # Inside-out signing: nested executables and bundles first, then outer app.

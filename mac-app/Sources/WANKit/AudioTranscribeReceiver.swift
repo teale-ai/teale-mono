@@ -67,6 +67,8 @@ public actor AudioTranscribeReceiver {
         var replied: Bool = false
     }
 
+    public nonisolated let profile: AudioSupplierProfile
+    public nonisolated let isReady: @Sendable () -> Bool
     private let transcriber: any AudioTranscriber
     private let log: Log
     private let jobTimeoutNanos: UInt64
@@ -76,7 +78,10 @@ public actor AudioTranscribeReceiver {
     /// - Parameter jobTimeout: a job still running after this long is
     ///   cancelled and answered with audioError `timeout` (a 30 s segment
     ///   takes ~6 s on an M3 Ultra). Its slot frees when the runner returns.
-    public init(transcriber: any AudioTranscriber, log: Log? = nil, jobTimeout: TimeInterval = 120) {
+    public init(transcriber: any AudioTranscriber, log: Log? = nil, jobTimeout: TimeInterval = 120,
+                profile: AudioSupplierProfile = .whisper, isReady: @escaping @Sendable () -> Bool = { true }) {
+        self.profile = profile
+        self.isReady = isReady
         self.transcriber = transcriber
         self.log = log ?? { line in FileHandle.standardError.write(Data("[Audio] \(line)\n".utf8)) }
         self.jobTimeoutNanos = UInt64(max(jobTimeout, 0.001) * 1_000_000_000)
@@ -96,7 +101,7 @@ public actor AudioTranscribeReceiver {
         case .audioRequest(let requestId, let model, let language, let pcm):
             await startJob(requestId: requestId, model: model, language: language, pcm: pcm, peer: peer, connection: connection ?? peer, reply: reply)
         case .audioCancel(let requestId):
-            await cancelJob(requestId: requestId, peer: peer)
+            await cancelJob(requestId: requestId, peer: peer, connection: connection ?? peer)
         default:
             // audioHello / audioResult / audioError travel the other way.
             break
@@ -119,10 +124,12 @@ public actor AudioTranscribeReceiver {
 
     /// Validate a request. Returns the decoded PCM, or the audioError code.
     /// The request id must be a canonical lower-case UUID.
-    public static func validate(requestId: String, model: String, language: String, pcm: String) -> Result<Data, AudioRequestRefusal> {
-        guard isCanonicalRequestId(requestId) else { return .failure(.init(AudioErrorCode.invalidRequestId)) }
-        guard model == AudioTranscribeV1.model else { return .failure(.init(AudioErrorCode.unsupportedModel)) }
-        guard isValidLanguageField(language) else { return .failure(.init(AudioErrorCode.unsupportedLanguage)) }
+    public static func validate(requestId: String, model: String, language: String, pcm: String,
+                                profile: AudioSupplierProfile = .whisper) -> Result<Data, AudioRequestRefusal> {
+        guard isCanonicalRequestId(requestId, profile: profile) else { return .failure(.init(AudioErrorCode.invalidRequestId)) }
+        guard model == profile.advert.model else { return .failure(.init(AudioErrorCode.unsupportedModel)) }
+        let supported = profile == .whisper ? isValidLanguageField(language) : language == "zh"
+        guard supported else { return .failure(.init(AudioErrorCode.unsupportedLanguage)) }
         // Base64 of maxPCMBytes is 4 * ceil(max/3) characters; refuse longer
         // strings before decoding them.
         let maxBase64Length = 4 * ((AudioTranscribeV1.maxPCMBytes + 2) / 3)
@@ -134,9 +141,10 @@ public actor AudioTranscribeReceiver {
     }
 
     /// A UUID in its canonical lower-case text form.
-    static func isCanonicalRequestId(_ requestId: String) -> Bool {
-        guard let uuid = UUID(uuidString: requestId) else { return false }
-        return uuid.uuidString.lowercased() == requestId
+    static func isCanonicalRequestId(_ requestId: String, profile: AudioSupplierProfile = .whisper) -> Bool {
+        guard requestId.utf8.count == 36, let uuid = UUID(uuidString: requestId),
+              uuid.uuidString.lowercased() == requestId else { return false }
+        return profile == .whisper || (uuid.uuid.6 >> 4 == 4 && uuid.uuid.8 >> 6 == 2)
     }
 
     /// `auto`, or a 2-3 letter lowercase language code (`pt`, `en`, `haw`).
@@ -149,8 +157,12 @@ public actor AudioTranscribeReceiver {
     // MARK: Jobs
 
     private func startJob(requestId: String, model: String, language: String, pcm: String, peer: String, connection: String, reply: @escaping Reply) async {
+        guard isReady() else {
+            await reply(.audioError(requestId: requestId, code: AudioErrorCode.modelUnavailable))
+            return
+        }
         let audio: Data
-        switch Self.validate(requestId: requestId, model: model, language: language, pcm: pcm) {
+        switch Self.validate(requestId: requestId, model: model, language: language, pcm: pcm, profile: profile) {
         case .failure(let refusal):
             log("requestId=\(Self.loggable(requestId)) bytes=\(pcm.utf8.count / 4 * 3) duration_ms=0 code=\(refusal.code)")
             // Everything the Mac sends carries a lower-case request id.
@@ -227,8 +239,16 @@ public actor AudioTranscribeReceiver {
         let message: ClusterMessage
         switch outcome {
         case .success(let transcription):
+            let result = ClusterMessage.audioResult(requestId: current.requestId, text: transcription.text, language: transcription.language)
+            if profile == .qwenMandarin {
+                guard isReady(), transcription.language == "zh", transcription.text.utf8.count <= 8192,
+                      let encoded = try? JSONEncoder().encode(result), encoded.count <= 16_768 else {
+                    await current.reply(.audioError(requestId: current.requestId, code: AudioErrorCode.modelUnavailable))
+                    return
+                }
+            }
             log("requestId=\(current.requestId) bytes=\(current.byteCount) duration_ms=\(ms) code=ok language=\(transcription.language)")
-            message = .audioResult(requestId: current.requestId, text: transcription.text, language: transcription.language)
+            message = result
         case .failure(let error):
             let code: String
             switch error {
@@ -245,8 +265,8 @@ public actor AudioTranscribeReceiver {
         await current.reply(message)
     }
 
-    private func cancelJob(requestId: String, peer: String) async {
-        guard var current = job, current.requestId == requestId, current.peer == peer, !current.stopped else {
+    private func cancelJob(requestId: String, peer: String, connection: String) async {
+        guard var current = job, current.requestId == requestId, current.peer == peer, current.connection == connection, !current.stopped else {
             log("requestId=\(Self.loggable(requestId)) code=cancel_ignored reason=no_running_job")
             return
         }

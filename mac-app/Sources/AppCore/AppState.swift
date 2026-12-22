@@ -535,7 +535,7 @@ public final class AppState {
         let hostname = ProcessInfo.processInfo.hostName
         let deviceInfo = DeviceInfo(name: hostname, hardware: hw)
         self.clusterManager = ClusterManager(localDeviceInfo: deviceInfo)
-        self.wanManager = WANManager()
+        self.wanManager = WANManager(audioProfile: AudioSupplierProfile.configured())
         self.pinService = try? PINService(
             gatewayBaseURL: URL(string: "https://gateway.teale.com")!)
         self.authManager = AuthManager()
@@ -2111,10 +2111,8 @@ public final class AppState {
 
     @ObservationIgnored private var audioTranscribeStarted = false
 
-    /// Load the Whisper runner when `TEALE_AUDIO_TRANSCRIBE=1` (or the user
-    /// default `teale.audioTranscribe.enabled`) is set. The WAN route serves
-    /// and advertises `audio.transcribe.v1` only after the model has loaded;
-    /// until then an audioRequest gets audioError `model_unavailable`.
+    /// The existing audio switch enables the elected supplier profile. Qwen
+    /// requires an explicit profile and owns the endpoint even if loading fails.
     private func startAudioTranscribeIfConfigured() {
         // initializeAsync runs more than once (app start and each window
         // open); load the model once.
@@ -2122,6 +2120,26 @@ public final class AppState {
         guard let config = WhisperKitTranscriber.Configuration.fromEnvironment() else { return }
         audioTranscribeStarted = true
         let wan = wanManager
+        guard let profile = wan.audioProfile else { return }
+        if profile == .qwenMandarin {
+            // Offered after the first start and after each supervised restart;
+            // withdrawn at once when a worker fails or is switched off.
+            let runner = QwenASRTranscriber(didStart: { runner in
+                let receiver = AudioTranscribeReceiver(transcriber: runner, jobTimeout: 28, profile: profile,
+                                                       isReady: { runner.isReady })
+                Task { await wan.setAudioReceiver(receiver) }
+            }, didStop: {
+                Task { await wan.setAudioReceiver(nil) }
+            })
+            Task.detached(priority: .utility) {
+                do {
+                    try await runner.load()
+                } catch {
+                    Self.wanLog("Audio: Qwen unavailable")
+                }
+            }
+            return
+        }
         Task.detached(priority: .utility) {
             let runner = WhisperKitTranscriber(configuration: config)
             let started = Date()

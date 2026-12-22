@@ -74,12 +74,12 @@ extension ClusterMessage {
     /// The hello a node sends once its Whisper model is loaded, after the
     /// encrypted session is up.
     public static var audioHelloV1: ClusterMessage {
-        .audioHello(
-            capability: AudioTranscribeV1.capability,
-            model: AudioTranscribeV1.model,
-            languages: AudioTranscribeV1.languages,
-            maxCost: 0
-        )
+        audioHello(for: .whisper)
+    }
+
+    public static func audioHello(for profile: AudioSupplierProfile) -> ClusterMessage {
+        let advert = profile.advert
+        return .audioHello(capability: advert.capability, model: advert.model, languages: advert.languages, maxCost: 0)
     }
 
     /// True for the five audio cases.
