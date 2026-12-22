@@ -14,6 +14,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import inputs
 import make_lock
+import stage
 import unpack
 
 
@@ -106,11 +107,16 @@ class InputTests(unittest.TestCase):
                 self.refused()
                 self.sources["wheels"].pop()
 
-    def check(self, lock_raw=None, approved=None, model=None):
-        lock_raw = lock_raw or json.dumps({"components": {
+    def components(self, **changes):
+        comps = {
             "cpython": {"artifact": "cpython.tar.gz", "artifact_sha256": self.sources["cpython"]["sha256"]},
-            "demo-pkg": {"artifact": self.sources["wheels"][0]["name"], "artifact_sha256": self.sources["wheels"][0]["sha256"]}},
-        }).encode()
+            "demo-pkg": {"artifact": self.sources["wheels"][0]["name"], "artifact_sha256": self.sources["wheels"][0]["sha256"]},
+            stage.MODEL: {"version": "r", "artifact": "weights", "artifact_sha256": hashlib.sha256(b"weights").hexdigest()}}
+        comps.update(changes)
+        return json.dumps({"components": {k: v for k, v in comps.items() if v is not None}}).encode()
+
+    def check(self, lock_raw=None, approved=None, model=None):
+        lock_raw = lock_raw or self.components()
         lock = self.root / "lock.json"
         lock.write_bytes(lock_raw)
         folder = self.root / "model"
@@ -128,13 +134,69 @@ class InputTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "approved digest"):
             self.check(approved="0" * 64)
         with self.assertRaisesRegex(ValueError, "different archives"):
-            self.check(lock_raw=json.dumps({"components": {"cpython": {"artifact": "cpython.tar.gz",
-                                                                       "artifact_sha256": "1" * 64}}}).encode())
+            self.check(lock_raw=self.components(**{"cpython": {"artifact": "cpython.tar.gz", "artifact_sha256": "1" * 64}}))
         with self.assertRaisesRegex(ValueError, "worker pins"):
             self.check(model={"weights": (7, "2" * 64)})
         (self.downloads / self.sources["wheels"][0]["name"]).write_bytes(b"other bytes")
         with self.assertRaisesRegex(ValueError, "wrong size|digest"):
             self.check()
+
+    def test_lock_names_the_pinned_model(self):
+        weights = hashlib.sha256(b"weights").hexdigest()
+        with self.assertRaisesRegex(ValueError, "no model component"):
+            self.check(lock_raw=self.components(**{stage.MODEL: None}))
+        for model in ({"version": "other", "artifact": "weights", "artifact_sha256": weights},
+                      {"version": "r", "artifact": "weights", "artifact_sha256": "3" * 64},
+                      {"version": "r", "artifact": "other", "artifact_sha256": weights}):
+            with self.subTest(model=model), self.assertRaisesRegex(ValueError, "pinned model differ"):
+                self.check(lock_raw=self.components(**{stage.MODEL: model}))
+        # The model's weights are not a pinned archive of any other component.
+        with self.assertRaisesRegex(ValueError, "different archives"):
+            self.check(lock_raw=self.components(**{"demo-pkg": {"artifact": "weights", "artifact_sha256": weights}}))
+
+    def notice_files(self, entries):
+        # The rows make_lock.generate keeps for notice entries, by staged name.
+        return {"share/licenses/" + dest: {"root": "notices", "path": dest, "component": n["component"]}
+                for n in entries for dest in n["members"].values()}
+
+    def test_cpython_notices_cover_every_listed_library(self):
+        names = sorted(n for names in make_lock.CPYTHON_LIBRARIES.values() for n in names)
+        pinned = [{"component": "cpython", "members": {"": "cpython/" + n}} for n in names]
+        files = self.notice_files(pinned)
+        self.assertEqual(make_lock.cpython_notices({"notices": pinned}, files),
+                         ["lib/python3.12/LICENSE.txt"] + ["share/licenses/cpython/" + n for n in names])
+        # Pinned but not kept, or kept outside share/licenses/cpython/.
+        for dest, kept in (("cpython/LICENSE.zlib.txt", False), ("zlib/LICENSE.zlib.txt", True)):
+            extra = [{"component": "cpython", "members": {"": dest}}]
+            with self.subTest(dest=dest), self.assertRaisesRegex(ValueError, "lands nowhere"):
+                make_lock.cpython_notices({"notices": pinned + extra}, {**files, **(self.notice_files(extra) if kept else {})})
+        extra = [{"component": "cpython", "members": {"": "cpython/LICENSE.zlib.txt"}}]
+        with self.assertRaisesRegex(ValueError, "for no listed library"):
+            make_lock.cpython_notices({"notices": pinned + extra}, {**files, **self.notice_files(extra)})
+        fewer = [n for n in pinned if n["members"][""] != "cpython/LICENSE.sqlite.txt"]
+        with self.assertRaisesRegex(ValueError, "no license notice for CPython library sqlite"):
+            make_lock.cpython_notices({"notices": fewer}, self.notice_files(fewer))
+
+    def test_model_component_from_its_card(self):
+        folder = "share/licenses/" + stage.MODEL + "/"
+        pinned = [{"component": stage.MODEL, "members": {"": stage.MODEL + "/" + n}} for n in make_lock.MODEL_NOTICES]
+        sources = {"notices": pinned, "model": {"revision": "r", "files": [
+            {"name": "config.json", "sha256": "2" * 64}, {"name": "model.safetensors", "sha256": "1" * 64}]}}
+        files = self.notice_files(pinned)
+        data = {folder + "LICENSE-2.0.txt": b"license text", folder + "README.md": b"---\nlicense: apache-2.0\ntags:\n- mlx\n---\n# card\n"}
+        self.assertEqual(make_lock.model_component(sources, files, data), {
+            "version": "r", "artifact": "model.safetensors", "artifact_sha256": "1" * 64, "license": "Apache-2.0",
+            "notices": [folder + "LICENSE-2.0.txt", folder + "README.md"]})
+        for card in (b"---\nlicense: mit\n---\n", b"---\ntags: []\n---\nlicense: apache-2.0\n", b"license: apache-2.0\n"):
+            with self.subTest(card=card), self.assertRaisesRegex(ValueError, "another license"):
+                make_lock.model_component(sources, files, {**data, folder + "README.md": card})
+        extra = {folder + "NOTICE": {"root": "notices", "path": stage.MODEL + "/NOTICE", "component": stage.MODEL}}
+        for changed in ({**files, **extra}, {p: r for p, r in files.items() if not p.endswith("README.md")}):
+            with self.subTest(files=sorted(changed)), self.assertRaisesRegex(ValueError, "unexpected notices"):
+                make_lock.model_component(sources, changed, data)
+        sources["model"]["files"].pop()
+        with self.assertRaisesRegex(ValueError, "no pinned model.safetensors"):
+            make_lock.model_component(sources, files, data)
 
     def test_committed_lock_job_digest_and_sources_agree(self):
         raw = (HERE / "teale-qwen-runtime-v1.json").read_bytes()
@@ -144,8 +206,33 @@ class InputTests(unittest.TestCase):
         self.assertEqual(re.findall(r"QWEN_LOCK_SHA256: ([0-9a-f]{64})", job), [unpack.sha(raw)])
         sources = unpack.load_sources(HERE / "sources.json")
         pinned = {e["name"]: e["sha256"] for e in [sources["cpython"], *sources["wheels"]]}
-        self.assertEqual(pinned, {c["artifact"]: c["artifact_sha256"] for c in lock["components"].values()})
+        self.assertEqual(pinned, {c["artifact"]: c["artifact_sha256"] for n, c in lock["components"].items() if n != stage.MODEL})
         self.assertNotIn("lib/libpython3.12.dylib", {r["path"] for r in lock["files"]})
+
+    def test_committed_lock_ships_the_notices(self):
+        lock = json.loads((HERE / "teale-qwen-runtime-v1.json").read_bytes())
+        sources = unpack.load_sources(HERE / "sources.json")
+        rows = {"share/licenses/" + r["path"]: r for r in lock["files"] if r["root"] == "notices"}
+        self.assertEqual(rows.keys(), {"share/licenses/" + d for n in sources["notices"] for d in n["members"].values()})
+        self.assertEqual(lock["components"]["cpython"]["notices"], ["lib/python3.12/LICENSE.txt"] + sorted(
+            "share/licenses/cpython/" + n for names in make_lock.CPYTHON_LIBRARIES.values() for n in names))
+        folder = "share/licenses/" + stage.MODEL + "/"
+        weights, = (f for f in sources["model"]["files"] if f["name"] == "model.safetensors")
+        self.assertEqual(lock["components"][stage.MODEL], {
+            "version": sources["model"]["revision"], "artifact": "model.safetensors", "artifact_sha256": weights["sha256"],
+            "license": "Apache-2.0", "notices": [folder + "LICENSE-2.0.txt", folder + "README.md"]})
+        self.assertEqual(sorted(p for p, r in rows.items() if r["component"] == stage.MODEL),
+                         lock["components"][stage.MODEL]["notices"])
+        self.assertEqual([r for r in lock["files"] if r["component"] == stage.MODEL and r["root"] != "notices"], [])
+        # Each new notice is one raw file at a pinned revision, and the lock holds its bytes.
+        for n in sources["notices"]:
+            if n["component"] in ("cpython", stage.MODEL):
+                dest, = n["members"].values()
+                self.assertEqual((rows["share/licenses/" + dest]["bytes"], rows["share/licenses/" + dest]["sha256"]),
+                                 (n["bytes"], n["sha256"]))
+                self.assertRegex(n["url"], r"^https://(raw\.githubusercontent\.com/astral-sh/python-build-standalone/[0-9a-f]{40}/"
+                                 r"LICENSE\.[a-z0-9.-]+\.txt|huggingface\.co/mlx-community/Qwen3-ASR-1\.7B-8bit/resolve/"
+                                 + sources["model"]["revision"] + r"/README\.md|www\.apache\.org/licenses/LICENSE-2\.0\.txt)$")
 
 
 if __name__ == "__main__":

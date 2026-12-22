@@ -97,7 +97,7 @@ jobs:
         env:
           PY: ${{ steps.qwen-python.outputs.python-path }}
           # The release reviewer's approved SHA-256 of qwen/teale-qwen-runtime-v1.json.
-          QWEN_LOCK_SHA256: a41b4e3f7924c44da592243405a7ca0bf5c3a0a38fe8c37d96a8ce9aca263002
+          QWEN_LOCK_SHA256: 4c4f0bd6988347f1b2d52e9d327291ac0c06e2b40056df7b258d3506d6eef6b0
         run: |
           "$PY" -I -B -S -c 'import sys; sys.exit(sys.version_info < (3, 11))'
           Q="$(cd "$RUNNER_TEMP" && pwd -P)/qwen"

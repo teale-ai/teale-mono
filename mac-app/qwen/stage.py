@@ -25,6 +25,9 @@ NAME = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
 SAFE = re.compile(r"[A-Za-z0-9_.+@-]+")
 PINS = {"cpython": "3.12.13", "mlx-audio": "0.6.9", "mlx": "0.32.5"}
 REQUIRED = set(PINS) | {"numpy", "transformers", "tokenizers", "packaging"}
+# The speech model is not a distribution: its component owns only its license
+# notices. The model files stay outside the lock.
+MODEL = "qwen3-asr-1-7b-8bit"
 LOADERS = {SITE + "mlx_audio/" + k: v for k, v in {
     "stt/models/qwen3_asr/qwen3_asr.py": "6aea07428dd7152e9068e22d47fa4a2f66eb4c492500b5e6a248729058da2bce",
     "stt/utils.py": "3a586ccd7582e335b0b19c0e0814193cc51bcea968182532517507fbc6414f67",
@@ -113,6 +116,8 @@ def validate(lock):
         fields(r, keys)
         need(r["component"] in comps, "unknown component")
         p = output_name(r)
+        need(r["component"] != MODEL or p.startswith("share/licenses/" + MODEL + "/"),
+             "model component owns a file outside its notices")
         need(type(r["bytes"]) is int and r["bytes"] >= 0, "invalid byte count")
         digest(r["sha256"])
         digest(r["staged_sha256"])
@@ -195,7 +200,7 @@ def metadata(prefix, files, comps):
                 dependency = re.sub(r"[-_.]+", "-", match[1]).lower()
                 need(dependency in comps, "missing unconditional distribution dependency")
         result[name] = sorted(requirements)
-    need(seen == comps.keys() - {"cpython"}, "missing distribution metadata")
+    need(seen == comps.keys() - {"cpython", MODEL}, "missing distribution metadata")
     return result
 
 

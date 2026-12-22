@@ -20,7 +20,7 @@ SCRIPTS = Path(__file__).resolve().parent
 WORKER = SCRIPTS / "qwen_asr_worker.py"
 ENTITLEMENTS = SCRIPTS.parent / "Sources/InferencePoolApp/InferencePool.entitlements"
 KIT_SHA = {
-    "stage.py": "35ed1bee3da534958d815746cb1e47d35ef6eb4733ee8c500bf51e981dc956a2",
+    "stage.py": "98eaacd64df1b58743923d9c4cea510de14d2d15963c3d9a6fae0456dc1f80ca",
     "native.py": "e684250bff939ab3e10edeaacc3751a9261a6677e0da769e70528028d007ce44",
 }
 EXE = "bin/python3.12"
