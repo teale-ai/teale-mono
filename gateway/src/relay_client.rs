@@ -641,7 +641,7 @@ async fn handle_incoming(
             // included. A heartbeatAck is neither (the Mac builds it from
             // defaults).
             if let (ClusterMessage::Heartbeat(_), Some(advertised)) =
-                (&msg, teale_protocol::audio::heartbeat_adverts(&raw))
+                (&msg, teale_protocol::audio::heartbeat_offer(&raw))
             {
                 registry.update_audio_adverts(&d.from_node_id, advertised);
             }
@@ -979,6 +979,11 @@ mod tests {
 
     mod audio_dispatch {
         include!("audio_dispatch_tests.rs");
+
+        mod qwen_auto {
+            use super::*;
+            include!("audio_qwen_auto_tests.rs");
+        }
     }
 
     #[tokio::test]

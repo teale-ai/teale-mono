@@ -30,10 +30,22 @@ pub const AUTO_MODEL: &str = "teale/audio-auto";
 pub enum Service {
     Whisper,
     QwenMandarin,
+    /// A Whisper grant's window asked first at a Qwen Mac, the language left
+    /// to the model. Never a grant of its own.
+    QwenAuto,
 }
 
+/// The codes a Qwen Mac may name for an automatic window with text.
+pub const QWEN_AUTO_LANGUAGES: [&str; 30] = [
+    "ar", "cs", "da", "de", "el", "en", "es", "fa", "fi", "fil", "fr", "hi", "hu", "id", "it",
+    "ja", "ko", "mk", "ms", "nl", "pl", "pt", "ro", "ru", "sv", "th", "tr", "vi", "yue", "zh",
+];
+
 impl Service {
+    /// The grant services.
     pub const ALL: [Self; 2] = [Self::Whisper, Self::QwenMandarin];
+    /// Every service a supplier advertises and a gateway asks for.
+    pub const ASKED: [Self; 3] = [Self::Whisper, Self::QwenMandarin, Self::QwenAuto];
 
     pub fn from_grant(task: &str, model: &str) -> Option<Self> {
         Self::ALL
@@ -44,40 +56,66 @@ impl Service {
     pub fn task(self) -> &'static str {
         match self {
             Self::Whisper => TASK,
-            Self::QwenMandarin => QWEN_TASK,
+            Self::QwenMandarin | Self::QwenAuto => QWEN_TASK,
         }
     }
 
     pub fn grant_model(self) -> &'static str {
         match self {
-            Self::Whisper => AUTO_MODEL,
+            Self::Whisper | Self::QwenAuto => AUTO_MODEL,
             Self::QwenMandarin => QWEN_MODEL,
+        }
+    }
+
+    /// The grant whose windows this service answers.
+    pub fn grant(self) -> Self {
+        match self {
+            Self::QwenAuto => Self::Whisper,
+            service => service,
+        }
+    }
+
+    /// The Mac audio profile that serves it: one Qwen Mac serves both Qwen
+    /// asks, which count as one service for every counter and cap.
+    pub fn profile(self) -> Self {
+        match self {
+            Self::QwenAuto => Self::QwenMandarin,
+            service => service,
         }
     }
 
     pub fn model(self) -> &'static str {
         match self {
             Self::Whisper => MODEL,
-            Self::QwenMandarin => QWEN_MODEL,
+            Self::QwenMandarin | Self::QwenAuto => QWEN_MODEL,
         }
     }
 
     pub fn language(self) -> &'static str {
         match self {
-            Self::Whisper => "auto",
+            Self::Whisper | Self::QwenAuto => "auto",
             Self::QwenMandarin => "zh",
         }
     }
 
+    /// The old Qwen app says `["zh"]`, the new one `["auto","zh"]`.
     fn hello_languages(self, languages: &[Language]) -> bool {
         match self {
             Self::Whisper => matches!(
                 languages,
                 [Language::Pt, Language::En] | [Language::En, Language::Pt]
             ),
-            Self::QwenMandarin => languages == [Language::Zh],
+            Self::QwenMandarin => {
+                matches!(languages, [Language::Zh] | [Language::Auto, Language::Zh])
+            }
+            Self::QwenAuto => languages == [Language::Auto, Language::Zh],
         }
     }
+}
+
+/// True for a code an automatic Qwen window may carry with its text.
+pub fn qwen_auto_language(code: &str) -> bool {
+    QWEN_AUTO_LANGUAGES.contains(&code)
 }
 
 /// Language label in a supplier hello.
@@ -87,6 +125,7 @@ pub enum Language {
     Pt,
     En,
     Zh,
+    Auto,
     #[serde(other)]
     Other,
 }
@@ -225,6 +264,7 @@ pub fn advertised(payload: &serde_json::Value) -> bool {
     Adverts::read(payload).whisper
 }
 
+/// The grant services an advert offers. `qwen`: explicit `zh` windows.
 #[derive(Clone, Copy, Default)]
 pub struct Adverts {
     pub whisper: bool,
@@ -232,10 +272,42 @@ pub struct Adverts {
 }
 
 impl Adverts {
+    /// Only an `Offer` read from the new advert has the automatic Qwen ask.
     pub fn has(self, service: Service) -> bool {
         match service {
             Service::Whisper => self.whisper,
             Service::QwenMandarin => self.qwen,
+            Service::QwenAuto => false,
+        }
+    }
+
+    pub fn read(payload: &serde_json::Value) -> Self {
+        Offer::read(payload).adverts
+    }
+}
+
+/// Everything an advert offers: the grant services and the automatic Qwen
+/// ask, which only `"languages":["auto","zh"]` offers.
+#[derive(Clone, Copy, Default)]
+pub struct Offer {
+    pub adverts: Adverts,
+    pub qwen_auto: bool,
+}
+
+impl From<Adverts> for Offer {
+    fn from(adverts: Adverts) -> Self {
+        Self {
+            adverts,
+            qwen_auto: false,
+        }
+    }
+}
+
+impl Offer {
+    pub fn has(self, service: Service) -> bool {
+        match service {
+            Service::QwenAuto => self.qwen_auto,
+            service => self.adverts.has(service),
         }
     }
 
@@ -244,15 +316,20 @@ impl Adverts {
         if let Some(adverts) = payload.get("audioCapabilities").and_then(|v| v.as_array()) {
             for advert in adverts {
                 match (advert["capability"].as_str(), advert["model"].as_str()) {
-                    (Some(TASK), Some(MODEL)) => result.whisper = true,
+                    (Some(TASK), Some(MODEL)) => result.adverts.whisper = true,
                     // The supplier chooses one profile before the gateway sends PCM.
-                    (Some(QWEN_TASK), Some(QWEN_MODEL))
-                        if adverts.len() == 1
-                            && advert["languages"].as_array().is_some_and(|langs| {
-                                langs.len() == 1 && langs[0].as_str() == Some("zh")
-                            }) =>
-                    {
-                        result.qwen = true
+                    (Some(QWEN_TASK), Some(QWEN_MODEL)) if adverts.len() == 1 => {
+                        let languages = advert["languages"]
+                            .as_array()
+                            .map(|langs| langs.iter().map(|l| l.as_str()).collect::<Vec<_>>());
+                        match languages.as_deref() {
+                            Some([Some("zh")]) => result.adverts.qwen = true,
+                            Some([Some("auto"), Some("zh")]) => {
+                                result.adverts.qwen = true;
+                                result.qwen_auto = true;
+                            }
+                            _ => (),
+                        }
                     }
                     _ => (),
                 }
@@ -265,11 +342,15 @@ impl Adverts {
 /// Every heartbeat restates the complete set. Omission withdraws a service.
 /// Only the heartbeat envelope can change the adverts.
 pub fn heartbeat_adverts(raw: &[u8]) -> Option<Adverts> {
+    heartbeat_offer(raw).map(|offer| offer.adverts)
+}
+
+pub fn heartbeat_offer(raw: &[u8]) -> Option<Offer> {
     let message = serde_json::from_slice::<serde_json::Value>(raw).ok()?;
     let object = message.as_object().filter(|o| o.len() == 1)?;
     let payload = object.get("heartbeat")?;
     let payload = payload.get("_0").unwrap_or(payload);
-    payload.is_object().then(|| Adverts::read(payload))
+    payload.is_object().then(|| Offer::read(payload))
 }
 
 pub fn heartbeat(raw: &[u8]) -> Option<bool> {
@@ -334,7 +415,7 @@ impl Frame {
                 pcm,
             } => {
                 valid_id(request_id)
-                    && Service::ALL
+                    && Service::ASKED
                         .into_iter()
                         .any(|s| model == s.model() && language == s.language())
                     && pcm.len() <= MAX_PCM.div_ceil(3) * 4

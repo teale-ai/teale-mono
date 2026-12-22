@@ -11,7 +11,7 @@ use std::time::Instant;
 
 use dashmap::DashMap;
 use parking_lot::RwLock;
-use teale_protocol::audio::{Adverts, Service};
+use teale_protocol::audio::{Offer, Service};
 use tokio::sync::watch;
 
 use teale_protocol::{HeartbeatPayload, NodeCapabilities, ThermalLevel};
@@ -208,6 +208,8 @@ pub struct Registry {
     heavy_events: parking_lot::Mutex<std::collections::VecDeque<HeavyEvent>>,
     whisper: AudioSupply,
     qwen: AudioSupply,
+    /// Qwen Macs whose advert also offers automatic windows.
+    qwen_auto: AudioSupply,
 }
 
 #[derive(Default)]
@@ -286,6 +288,7 @@ impl Registry {
             heavy_events: parking_lot::Mutex::new(std::collections::VecDeque::new()),
             whisper: AudioSupply::default(),
             qwen: AudioSupply::default(),
+            qwen_auto: AudioSupply::default(),
         })
     }
 
@@ -293,6 +296,7 @@ impl Registry {
         match service {
             Service::Whisper => &self.whisper,
             Service::QwenMandarin => &self.qwen,
+            Service::QwenAuto => &self.qwen_auto,
         }
     }
 
@@ -300,16 +304,17 @@ impl Registry {
     pub(crate) fn audio_heartbeat(&self, node_id: &str, advertised: bool) {
         self.update_audio_adverts(
             node_id,
-            Adverts {
+            teale_protocol::audio::Adverts {
                 whisper: advertised,
                 qwen: false,
             },
         );
     }
 
-    pub(crate) fn update_audio_adverts(&self, node_id: &str, adverts: Adverts) {
-        for service in Service::ALL {
-            self.set_heartbeat_service(node_id, self.audio_supply(service), adverts.has(service));
+    pub(crate) fn update_audio_adverts(&self, node_id: &str, adverts: impl Into<Offer>) {
+        let offer = adverts.into();
+        for service in Service::ASKED {
+            self.set_heartbeat_service(node_id, self.audio_supply(service), offer.has(service));
         }
     }
 
@@ -342,9 +347,9 @@ impl Registry {
         let registration = Arc::new(registration);
         let adverts = peer
             .get("capabilities")
-            .map(Adverts::read)
+            .map(Offer::read)
             .unwrap_or_default();
-        for service in Service::ALL {
+        for service in Service::ASKED {
             let supply = self.audio_supply(service);
             let newer = match supply.audio_withdrawn.get_mut(node_id) {
                 None => true,
@@ -369,7 +374,7 @@ impl Registry {
     /// forwarded from the old one, the withdrawing heartbeat included. The
     /// next snapshot is that registration, so it decides.
     pub(crate) fn audio_rejoined(&self, node_id: &str) {
-        for service in Service::ALL {
+        for service in Service::ASKED {
             self.audio_supply(service).audio_withdrawn.remove(node_id);
         }
     }
@@ -942,7 +947,7 @@ impl Registry {
 
     pub fn remove_device(&self, node_id: &str) {
         self.devices.remove(node_id);
-        for service in Service::ALL {
+        for service in Service::ASKED {
             self.audio_supply(service).audio_transcribe.remove(node_id);
         }
         let idx = self.model_to_devices.read();

@@ -193,6 +193,12 @@ pub(crate) async fn post_short_note(grant: &Arc<AudioGrant>) -> (StatusCode, ser
     run(request(grant, data.len(), chunks(data))).await
 }
 
+/// The pinned long note (eight speech windows) on `grant`'s Whisper route.
+pub(crate) async fn post_long_note(grant: &Arc<AudioGrant>) -> (StatusCode, serde_json::Value) {
+    let data = fixture(LONG_DIR, LONG);
+    run(request(grant, data.len(), chunks(data))).await
+}
+
 pub(crate) const QWEN_TEST_TOKEN: &str = "disposable-offline-explicit-fixture";
 
 pub(crate) async fn post_qwen_note(
@@ -1123,4 +1129,84 @@ async fn admission_binds_requester_grant_to_exact_model_and_language() {
         drop(alive);
         assert_eq!(grant.check(), Err(Failure::Denied));
     }
+}
+
+/// Each window's segment and engine, in order: a note's scripted peer.
+struct Scripted(std::sync::Mutex<std::collections::VecDeque<(Segment, Option<Engine>)>>);
+
+#[async_trait]
+impl AudioPeer for Scripted {
+    async fn transcribe(&self, w: AdmittedPcm<'_>) -> Result<Segment, Failure> {
+        self.answer(w).await.map(|(segment, _)| segment)
+    }
+
+    async fn answer(&self, _: AdmittedPcm<'_>) -> Result<(Segment, Option<Engine>), Failure> {
+        Ok(self.0.lock().unwrap().pop_front().unwrap())
+    }
+}
+
+#[tokio::test]
+async fn a_note_that_asks_qwen_first_joins_by_script_whichever_engine_answered() {
+    use teale_protocol::audio::{QWEN_MODEL, QWEN_TASK};
+    let join = |first: &str, second: &str, engine: Option<Engine>, explicit: bool| {
+        let windows = [first, second].map(|text| {
+            let segment = Segment::Speech {
+                text: text.into(),
+                language: "zh".into(),
+            };
+            (segment, engine)
+        });
+        let (_sender, lifetime) = watch::channel(());
+        let grant = AudioGrant {
+            verifier: [1; 32],
+            scope: "audio-transcription".into(),
+            task: if explicit { QWEN_TASK } else { TASK }.into(),
+            model: if explicit { QWEN_MODEL } else { MODEL }.into(),
+            max_cost: 0,
+            access: Access::Pilot(Instant::now() + Duration::from_secs(900)),
+            lifetime: lifetime.clone(),
+            slot: Arc::new(Semaphore::new(1)),
+            pilot_slot: None,
+            peer: Arc::new(Scripted(std::sync::Mutex::new(windows.into()))),
+        };
+        async move {
+            let (text, _) = submit_windows(&grant, &lifetime, &[true, true])
+                .await
+                .unwrap();
+            drop(_sender);
+            text
+        }
+    };
+    let qwen = Some(Engine::Qwen);
+    let whisper = Some(Engine::Whisper);
+    for (first, second, joined) in [
+        ("你好。", "再见。", "你好。再见。"),
+        ("Bom dia.", "Tudo bem?", "Bom dia. Tudo bem?"),
+        ("ok", "你好", "ok你好"),
+        ("你好", "ok", "你好ok"),
+        ("こんにちは", "Tokyo", "こんにちはTokyo"),
+        ("カタカナ", "x", "カタカナx"),
+        ("x", "สวัสดี", "xสวัสดี"),
+        ("ສະບາຍດີ", "x", "ສະບາຍດີx"),
+        ("x", "សួស្តី", "xសួស្តី"),
+        ("မင်္ဂလာပါ", "x", "မင်္ဂလာပါx"),
+        ("x", "「引用」", "x「引用」"),
+        ("ｏｋ", "go", "ｏｋgo"),
+        ("x", "。y", "x。y"),
+        // Hangul is written with spaces.
+        ("안녕", "하세요", "안녕 하세요"),
+        ("Olá.", "Привет.", "Olá. Привет."),
+    ] {
+        for engine in [qwen, whisper] {
+            assert_eq!(join(first, second, engine, false).await, joined, "{first}");
+        }
+    }
+    // A note of a single-engine peer (no shared list) keeps one space, and an
+    // explicit zh note none.
+    assert_eq!(join("你好。", "再见。", None, false).await, "你好。 再见。");
+    assert_eq!(join("ok", "你好", None, false).await, "ok 你好");
+    assert_eq!(
+        join("Bom dia.", "Tudo bem?", None, true).await,
+        "Bom dia.Tudo bem?"
+    );
 }

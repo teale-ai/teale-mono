@@ -282,7 +282,7 @@ fn explicit_mandarin_service_has_exact_wire_and_advert_contracts() {
         hello.replace(audio::QWEN_MODEL, audio::MODEL),
         hello.replace(r#"["zh"]"#, r#"["zh","en"]"#),
         hello.replace("Cost\":0", "Cost\":1"),
-        request.replace("zh", "auto"),
+        request.replace("zh", "en"),
         request.replace(audio::QWEN_MODEL, audio::MODEL),
     ] {
         assert!(
@@ -312,4 +312,120 @@ fn explicit_mandarin_service_has_exact_wire_and_advert_contracts() {
         assert!(!read(wrong).qwen);
     }
     assert!(!Adverts::read(&json!({"loadedModels":[audio::QWEN_MODEL]})).qwen);
+}
+
+#[test]
+fn automatic_qwen_ask_has_the_paired_wire_and_advert_contracts() {
+    use audio::{Adverts, Offer, Service};
+    use serde_json::json;
+    let cases = include_str!("fixtures/audio_relay_v2_auto.jsonl");
+    assert_eq!(cases.lines().count(), 5);
+    for (line, limit) in
+        cases
+            .lines()
+            .zip([MAX_HELLO, MAX_REQUEST, MAX_REPLY, MAX_REPLY, MAX_REPLY])
+    {
+        let frame = Frame::decode(line.as_bytes(), limit).unwrap();
+        assert_eq!(frame.encode().unwrap(), line.as_bytes());
+    }
+    let lines: Vec<_> = cases.lines().collect();
+    let hello = Frame::decode(lines[0].as_bytes(), MAX_HELLO).unwrap();
+    assert!(hello.matches_hello(Service::QwenAuto));
+    assert!(hello.matches_hello(Service::QwenMandarin));
+    assert!(!hello.matches_hello(Service::Whisper));
+    // The old app's hello serves explicit windows only.
+    let old = include_str!("fixtures/audio_relay_v2.jsonl")
+        .lines()
+        .next()
+        .unwrap();
+    let old = Frame::decode(old.as_bytes(), MAX_HELLO).unwrap();
+    assert!(old.matches_hello(Service::QwenMandarin) && !old.matches_hello(Service::QwenAuto));
+    for wrong in [
+        r#"["zh","auto"]"#,
+        r#"["auto"]"#,
+        r#"["auto","zh","en"]"#,
+        r#"["auto","auto"]"#,
+        r#"["auto","en"]"#,
+    ] {
+        let line = lines[0].replace(r#"["auto","zh"]"#, wrong);
+        assert!(
+            Frame::decode(line.as_bytes(), MAX_HELLO).is_err(),
+            "{wrong}"
+        );
+    }
+    let id = Uuid::parse_str("00000000-0000-4000-8000-000000000002").unwrap();
+    assert_eq!(
+        Frame::request_for(Service::QwenAuto, id, &[0, 0])
+            .unwrap()
+            .encode()
+            .unwrap(),
+        lines[1].as_bytes()
+    );
+    // Only "zh" and "auto" ever reach a Qwen Mac.
+    for language in ["en", "pt", "und", "yue", ""] {
+        let line = lines[1].replace(r#""auto""#, &format!("\"{language}\""));
+        assert!(
+            Frame::decode(line.as_bytes(), MAX_REQUEST).is_err(),
+            "{language}"
+        );
+    }
+    assert!(matches!(
+        Frame::decode(lines[2].as_bytes(), MAX_REPLY),
+        Ok(Frame::AudioResult { text, language, .. }) if text == "Bom dia." && language == "pt"
+    ));
+    assert!(matches!(
+        Frame::decode(lines[3].as_bytes(), MAX_REPLY),
+        Ok(Frame::AudioResult { text, language, .. }) if text.is_empty() && language == "und"
+    ));
+    assert!(matches!(
+        Frame::decode(lines[4].as_bytes(), MAX_REPLY),
+        Ok(Frame::AudioError {
+            code: audio::ErrorCode::Internal,
+            ..
+        })
+    ));
+    // The advert: exactly ["auto","zh"] offers both Qwen asks, exactly ["zh"] the explicit one.
+    let advert = |languages: serde_json::Value| json!({"audioCapabilities":[{"capability":audio::QWEN_TASK,"model":audio::QWEN_MODEL,"languages":languages}]});
+    let new = Offer::read(&advert(json!(["auto", "zh"])));
+    assert!(new.qwen_auto && new.adverts.qwen && !new.adverts.whisper);
+    assert!(Adverts::read(&advert(json!(["auto", "zh"]))).qwen);
+    for service in Service::ASKED {
+        assert_eq!(new.has(service), service != Service::Whisper);
+    }
+    let old = Offer::read(&advert(json!(["zh"])));
+    assert!(old.adverts.qwen && !old.qwen_auto && !old.has(Service::QwenAuto));
+    for wrong in [
+        json!(["zh", "auto"]),
+        json!(["auto"]),
+        json!(["auto", "zh", "en"]),
+        json!(["auto", "auto"]),
+        json!("auto"),
+        json!(null),
+    ] {
+        let offer = Offer::read(&advert(wrong.clone()));
+        assert!(!offer.adverts.qwen && !offer.qwen_auto, "{wrong}");
+    }
+    let mut two = advert(json!(["auto", "zh"]));
+    two["audioCapabilities"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"capability":audio::TASK,"model":audio::MODEL,"languages":["pt","en"]}));
+    let two = Offer::read(&two);
+    assert!(two.adverts.whisper && !two.adverts.qwen && !two.qwen_auto);
+    let heartbeat =
+        serde_json::to_vec(&json!({"heartbeat":{"_0":advert(json!(["auto","zh"]))}})).unwrap();
+    assert!(audio::heartbeat_offer(&heartbeat).is_some_and(|o| o.qwen_auto));
+    assert!(audio::heartbeat_adverts(&heartbeat).is_some_and(|a| a.qwen && !a.whisper));
+    // The 30 codes a Qwen Mac may name, Filipino as "fil".
+    assert_eq!(audio::QWEN_AUTO_LANGUAGES.len(), 30);
+    let unique: std::collections::HashSet<_> = audio::QWEN_AUTO_LANGUAGES.iter().collect();
+    assert_eq!(unique.len(), 30);
+    for code in audio::QWEN_AUTO_LANGUAGES {
+        assert!(audio::qwen_auto_language(code) && audio::valid_language_code(code));
+    }
+    for code in [
+        "und", "tl", "he", "uk", "no", "zh-cn", "ZH", "", "English", "auto",
+    ] {
+        assert!(!audio::qwen_auto_language(code), "{code}");
+    }
 }

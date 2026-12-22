@@ -21,6 +21,8 @@ pub(crate) mod noise;
 const NOISE_OVERHEAD: usize = 24;
 const MSG2_BYTES: usize = 1 + 32 + 12 + 16; // marker, ephemeral, timestamp, tag
 pub(crate) const WINDOW_TIMEOUT: Duration = Duration::from_secs(60);
+/// The Qwen step of an automatic window: the Mac ends a job at 28 to 30 seconds.
+pub(crate) const QWEN_AUTO_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Invalid ends the caller's note with 422, so each one is logged where it
 /// starts, in static words: no frame, text, id or size.
@@ -453,8 +455,11 @@ impl<'a> AudioDispatcher<'a> {
         };
         {
             let mut slot = self.relay.audio.lock();
-            // `total` caps this window's service alone; `per_supplier` counts every service.
-            let service = slot.values().filter(|s| s.service == window.service);
+            // `total` caps this window's service alone, both Qwen asks as one;
+            // `per_supplier` counts every service.
+            let service = slot
+                .values()
+                .filter(|s| s.service.profile() == window.service.profile());
             if service.count() >= limits.total.min(Limits::MAX_ACTIVE)
                 || slot.values().filter(|s| s.peer == self.peer).count() >= limits.per_supplier
                 || !self.registry.admit(self.peer, false, None)
@@ -533,10 +538,9 @@ impl<'a> AudioDispatcher<'a> {
         plain: &[u8],
         id: &str,
     ) -> Result<Option<Frame>, AttemptError> {
-        if let (Some(ClusterMessage::Heartbeat(_)), Some(advertised)) = (
-            ClusterMessage::parse(plain),
-            audio::heartbeat_adverts(plain),
-        ) {
+        if let (Some(ClusterMessage::Heartbeat(_)), Some(advertised)) =
+            (ClusterMessage::parse(plain), audio::heartbeat_offer(plain))
+        {
             self.registry.update_audio_adverts(self.peer, advertised);
             return Ok(None);
         }
@@ -715,7 +719,7 @@ impl<'a> AudioDispatcher<'a> {
             };
             if let (Some(ClusterMessage::Heartbeat(_)), Some(advertised)) = (
                 ClusterMessage::parse(&plain),
-                audio::heartbeat_adverts(&plain),
+                audio::heartbeat_offer(&plain),
             ) {
                 self.registry.update_audio_adverts(self.peer, advertised);
             }
