@@ -175,7 +175,7 @@ final class QwenASRTranscriber: AudioTranscriber, @unchecked Sendable {
             "certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = \"\(team)\""
         var code: SecStaticCode?
         var expected: SecRequirement?
-        let flags = SecCSFlags(rawValue: kSecCSStrictValidate | kSecCSCheckNestedCode | kSecCSCheckAllArchitectures | kSecCSNoNetworkAccess)
+        let flags = SecCSFlags(rawValue: kSecCSStrictValidate | kSecCSCheckNestedCode | kSecCSCheckAllArchitectures | SecCSFlags.noNetworkAccess.rawValue)
         guard SecStaticCodeCreateWithPath(app as CFURL, [], &code) == errSecSuccess, let code,
               SecRequirementCreateWithString(requirement as CFString, [], &expected) == errSecSuccess, let expected,
               SecStaticCodeCheckValidity(code, flags, expected) == errSecSuccess else {
