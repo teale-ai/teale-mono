@@ -19,10 +19,21 @@ private final class Supervision: @unchecked Sendable {
     private var logged: [String] = []
     private var answers: [ClusterMessage] = []
     private var overlap = false
+    // Diagnostic only: an ordered trail of events, timers and threads.
+    private let born = Date()
+    private var trail: [String] = []
+
+    func note(_ what: String) {
+        let line = "\(Int(Date().timeIntervalSince(born) * 1000))ms \(diagThread()) \(what)"
+        lock.withLock { trail.append(line) }
+    }
+
+    var notes: [String] { lock.withLock { trail } }
 
     var clock: QwenASRTranscriber.RestartClock {
         QwenASRTranscriber.RestartClock(now: { self.lock.withLock { self.time } }, after: { delay, work in
             self.lock.withLock { self.timers.append((self.time + delay, delay, work)) }
+            self.note("timer \(delay)")
         })
     }
     /// Waits of the timers scheduled and not yet fired.
@@ -39,6 +50,7 @@ private final class Supervision: @unchecked Sendable {
             timers.removeAll { $0.due <= time }
             return due
         }
+        note("advance \(seconds) fires \(due.count)")
         due.forEach { $0() }
     }
 
@@ -51,6 +63,7 @@ private final class Supervision: @unchecked Sendable {
             defer { waiters.removeAll { $0.event == event && $0.count <= total } }
             return waiters.filter { $0.event == event && $0.count <= total }.map(\.done)
         }
+        note(event)
         reached.forEach { $0.fulfill() }
     }
 
@@ -183,6 +196,9 @@ final class QwenProcessTests: XCTestCase {
         supervision.advance(0.5)
         XCTAssertEqual(supervision.pending, [])
         await reach(supervision, "start", failure + 1)
+        if supervision.count("start") < failure + 1 {
+            await diagnose(supervision, engine, "restart\(failure)", old: engine.workerPID)
+        }
         XCTAssertEqual(supervision.count("launch"), failure + 1)
         XCTAssertEqual(supervision.count("stop"), failure)
         XCTAssertTrue(engine.isReady)
@@ -548,6 +564,7 @@ final class QwenProcessTests: XCTestCase {
         XCTAssertFalse(engine.isReady)
         supervision.advance(2)
         await waitForStarted(in: dir)
+        if engine.workerPID == first { await diagnose(supervision, engine, "warmup", old: first) }
         // The new worker runs but has not loaded and warmed up.
         XCTAssertNotEqual(engine.workerPID, first)
         XCTAssertFalse(engine.isReady)
@@ -602,4 +619,219 @@ final class QwenProcessTests: XCTestCase {
             engine.stop()
         }
     }
+
+    // MARK: - Diagnostic only (round 1 on Darwin); prints lines starting QWEN-DIAG.
+
+    private func say(_ line: String) {
+        FileHandle.standardError.write(Data("QWEN-DIAG \(line)\n".utf8))
+    }
+
+    /// Polls every 10 ms; the wait in ms, or nil after `limit` seconds.
+    private func poll(_ limit: TimeInterval, _ condition: () -> Bool) async -> Int? {
+        let start = Date()
+        while !condition() {
+            if Date().timeIntervalSince(start) > limit { return nil }
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+        return Int(Date().timeIntervalSince(start) * 1000)
+    }
+
+    private func counts(_ supervision: Supervision) -> String {
+        let names = ["launch", "start", "stop"]
+        return names.map { "\($0)=\(supervision.count($0))" }.joined(separator: " ") + " pending=\(supervision.pending)"
+    }
+
+    /// The trail, the runner's state, the old worker's state, the fd budget
+    /// and a socket pair made as qwen_open_channel makes it; then waits 15 s
+    /// for a late launch and checks whether the old worker was reaped.
+    private func diagnose(_ supervision: Supervision, _ engine: QwenASRTranscriber, _ tag: String, old: pid_t?) async {
+        for line in supervision.notes { say("\(tag) \(line)") }
+        say("\(tag) \(counts(supervision)) ready=\(engine.isReady) pid=\(String(describing: engine.workerPID))")
+        if let old {
+            let alive = kill(old, 0), aliveErrno = alive == 0 ? 0 : errno
+            say("\(tag) old=\(old) kill0=\(alive) errno=\(aliveErrno)")
+        }
+        let (limit, open) = diagFileDescriptors()
+        let (made, madeErrno) = diagOpenChannel()
+        say("\(tag) nofile=\(limit) open=\(open) channel=\(made) errno=\(madeErrno)")
+        let seen = supervision.notes.count
+        let late = await poll(15) { supervision.count("launch") > 1 }
+        say("\(tag) late launch after \(late.map { "\($0)ms" } ?? "none in 15 s"); \(counts(supervision))")
+        for line in supervision.notes.dropFirst(seen) { say("\(tag) \(line)") }
+        if let old {
+            var status: Int32 = 0
+            let reaped = waitpid(old, &status, WNOHANG), reapedErrno = reaped == -1 ? errno : 0
+            say("\(tag) waitpid(old)=\(reaped) errno=\(reapedErrno)")
+        }
+    }
+
+    /// Foundation alone: waitUntilExit on a child killed from outside, called
+    /// once isRunning is false (or at once), from the launching context or
+    /// another one. Never fails; prints one line per round.
+    func testZDiagnosticWaitUntilExitAfterObservedExit() async throws {
+        say("env \(ProcessInfo.processInfo.operatingSystemVersionString) cpus=\(ProcessInfo.processInfo.activeProcessorCount)")
+        for mode in ["queue", "same-thread", "other-thread", "queue-kill-wait", "handler-other-thread"] {
+            for round in 1...4 {
+                let queue = DispatchQueue(label: "qwen-diag-\(mode)-\(round)", qos: .utility)
+                let first = DiagLane(), second = DiagLane()
+                let launchOn: (@escaping () -> Void) -> Void = mode.hasPrefix("queue") ? { queue.async(execute: $0) } : { first.run($0) }
+                let waitOn: (@escaping () -> Void) -> Void = mode.hasPrefix("queue") ? { queue.async(execute: $0) } :
+                    mode == "same-thread" ? { first.run($0) } : { second.run($0) }
+                let exited = DispatchSemaphore(value: 0)
+                let fds = diagSocketPair()
+                let local = FileHandle(fileDescriptor: fds.0, closeOnDealloc: true)
+                let launched: (Process, String)? = await withCheckedContinuation { continuation in
+                    launchOn {
+                        let process = Process()
+                        process.executableURL = URL(fileURLWithPath: "/bin/sh")
+                        process.arguments = ["-c", "printf x; exec /bin/sleep 60"]
+                        process.environment = [:]
+                        let child = FileHandle(fileDescriptor: fds.1, closeOnDealloc: true)
+                        process.standardInput = child
+                        process.standardOutput = child
+                        process.standardError = FileHandle.nullDevice
+                        if mode.hasPrefix("handler") { process.terminationHandler = { _ in exited.signal() } }
+                        do { try process.run() } catch { continuation.resume(returning: nil); return }
+                        try? child.close()
+                        continuation.resume(returning: (process, diagThread()))
+                    }
+                }
+                guard let launched else { say("probe \(mode) #\(round) launch threw"); continue }
+                let (process, launchThread) = launched
+                _ = try? local.read(upToCount: 1)
+                let pid = process.processIdentifier
+                kill(pid, SIGKILL)
+                var seen = "-"
+                if mode != "queue-kill-wait" {
+                    seen = (await poll(3) { !process.isRunning }).map { "\($0)ms" } ?? "never"
+                }
+                let state = DiagBox()
+                waitOn {
+                    state.set("thread", diagThread())
+                    state.set("running", "\(process.isRunning)")
+                    if mode.hasPrefix("handler") {
+                        state.set("signal", exited.wait(timeout: .now() + 3) == .success ? "yes" : "timeout")
+                    } else {
+                        process.waitUntilExit()
+                    }
+                    state.set("done", "yes")
+                }
+                let returned = await poll(3) { state.get("done") != nil }
+                let gone = kill(pid, 0) == -1 && errno == ESRCH
+                say("probe \(mode) #\(round) launch=\(launchThread) wait=\(state.get("thread") ?? "-") seen=\(seen) " +
+                    "running=\(state.get("running") ?? "-") returned=\(returned.map { "\($0)ms" } ?? "HUNG 3s") " +
+                    "signal=\(state.get("signal") ?? "-") reaped=\(gone)")
+            }
+        }
+    }
+
+    /// The worker-exit restart through the runner, repeated: an idle or a
+    /// serving second worker, killed from outside or by the memory limit.
+    /// Never fails; prints one line per round and the trail of a stuck one.
+    func testZDiagnosticWorkerExitRestartLoop() async throws {
+        let cases: [(String, [String], Bool)] = [("idle-idle-kill", [Self.idle, Self.idle], false),
+                                                 ("idle-serving-kill", [Self.idle, Self.serving], false),
+                                                 ("idle-serving-fat", [Self.idle, Self.serving], true)]
+        for (label, scripts, fat) in cases {
+            for round in 1...6 {
+                let supervision = Supervision()
+                let engine = supervised(scripts, supervision)
+                do { try await engine.load() } catch { say("loop \(label) #\(round) load threw"); continue }
+                guard let first = engine.workerPID else { continue }
+                if fat { supervision.fatten(first) } else { kill(first, SIGKILL) }
+                let stopped = await poll(3) { supervision.count("stop") >= 1 }
+                supervision.advance(2)
+                let started = await poll(3) { supervision.count("start") >= 2 }
+                say("loop \(label) #\(round) stop=\(stopped.map { "\($0)ms" } ?? "none") start2=\(started.map { "\($0)ms" } ?? "NONE 3s") " +
+                    counts(supervision))
+                if started == nil { for line in supervision.notes { say("loop \(label) #\(round) \(line)") } }
+                engine.stop()
+            }
+        }
+    }
+}
+
+/// Diagnostic only: a thread that runs jobs in order and never runs its run loop.
+private final class DiagLane: @unchecked Sendable {
+    private let lock = NSLock()
+    private var jobs: [() -> Void] = []
+    private let waiting = DispatchSemaphore(value: 0)
+
+    init() {
+        let thread = Thread { [self] in
+            while true {
+                waiting.wait()
+                let job = lock.withLock { jobs.removeFirst() }
+                job()
+            }
+        }
+        thread.start()
+    }
+
+    func run(_ job: @escaping () -> Void) {
+        lock.withLock { jobs.append(job) }
+        waiting.signal()
+    }
+}
+
+/// Diagnostic only: strings set on one thread and read on another.
+private final class DiagBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var values: [String: String] = [:]
+    func set(_ key: String, _ value: String) { lock.withLock { values[key] = value } }
+    func get(_ key: String) -> String? { lock.withLock { values[key] } }
+}
+
+private func diagThread() -> String {
+    #if canImport(Darwin)
+    var id: UInt64 = 0
+    pthread_threadid_np(nil, &id)
+    return "t\(id)"
+    #else
+    return "t" + String(String(UInt(pthread_self()), radix: 16).suffix(5))
+    #endif
+}
+
+private func diagSocketPair() -> (Int32, Int32) {
+    var fds: [Int32] = [-1, -1]
+    #if canImport(Darwin)
+    _ = socketpair(AF_UNIX, SOCK_STREAM, 0, &fds)
+    #else
+    _ = socketpair(AF_UNIX, Int32(SOCK_STREAM.rawValue), 0, &fds)
+    #endif
+    return (fds[0], fds[1])
+}
+
+/// The soft open-file limit and how many descriptors below it are open.
+private func diagFileDescriptors() -> (UInt64, Int) {
+    var limit = rlimit()
+    #if canImport(Darwin)
+    _ = getrlimit(RLIMIT_NOFILE, &limit)
+    #else
+    _ = getrlimit(__rlimit_resource_t(RLIMIT_NOFILE.rawValue), &limit)
+    #endif
+    let soft = UInt64(limit.rlim_cur)
+    let open = (0..<Int32(min(soft, 10_000))).filter { fcntl($0, F_GETFD) != -1 }.count
+    return (soft, open)
+}
+
+/// The steps of qwen_open_channel: (0 or -1, errno), descriptors closed again.
+private func diagOpenChannel() -> (Int32, Int32) {
+    var fds: [Int32] = [-1, -1]
+    #if canImport(Darwin)
+    guard socketpair(AF_UNIX, SOCK_STREAM, 0, &fds) == 0 else { return (-1, errno) }
+    #else
+    guard socketpair(AF_UNIX, Int32(SOCK_STREAM.rawValue), 0, &fds) == 0 else { return (-1, errno) }
+    #endif
+    defer { close(fds[0]); close(fds[1]) }
+    var enabled: Int32 = 1
+    for fd in fds {
+        guard fcntl(fd, F_SETFD, FD_CLOEXEC) >= 0 else { return (-1, errno) }
+        #if canImport(Darwin)
+        guard setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &enabled, socklen_t(MemoryLayout<Int32>.size)) == 0 else { return (-1, errno) }
+        #else
+        _ = enabled
+        #endif
+    }
+    return (0, 0)
 }
