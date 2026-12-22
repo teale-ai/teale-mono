@@ -500,6 +500,63 @@ final class RelayAudioSessionTests: XCTestCase {
         XCTAssertFalse(String(decoding: resultJSON, as: UTF8.self).contains("_0"))
     }
 
+    func testQwenOnlyEndpointPinsFirstHelloAndRejectsLegacyClient() async throws {
+        let mac = WANNodeIdentity()
+        let gateway = GatewayStandIn()
+        let wire = RelayWire()
+        let connection = makeConnection(mac: mac, gatewayNodeID: gateway.nodeID, wire: wire)
+        let manager = WANManager(audioProfile: .qwenMandarin)
+        manager.trustedRelayStaticKeys = [gateway.staticKeyHex]
+        let receiver = AudioTranscribeReceiver(transcriber: StubTranscriber(text: "你好。"), log: { _ in }, profile: .qwenMandarin)
+        await manager.setAudioReceiver(receiver)
+        await manager.setAudioReceiver(AudioTranscribeReceiver(transcriber: StubTranscriber(), log: { _ in }))
+        XCTAssertEqual(manager.advertisedAudioCapabilities, [.init(capability: "audio.transcribe.v2", model: "qwen3-asr-1.7b-8bit", languages: ["zh"])])
+        await manager.configureRelayResponder(connection)
+        let session = try await gateway.handshake(with: connection, macIdentity: mac, wire: wire)
+        let sent = await waitForSent(wire, count: 2)
+        guard sent.count == 2 else { return XCTFail("expected one hello") }
+        let hello = try ClusterMessage.decodeWire(session.decrypt(sent[1]))
+        guard case .audioHello("audio.transcribe.v2", "qwen3-asr-1.7b-8bit", ["zh"], 0) = hello else {
+            return XCTFail("wrong hello")
+        }
+        let id = "00000000-0000-4000-8000-000000000001"
+        let transport = WANTransportConnection.relayed(connection)
+        await manager.handleAudioMessage(.audioRequest(requestId: id, model: model, language: "auto", pcm: "%"),
+                                         on: transport, fromPeer: gateway.nodeID)
+        let refused = await waitForSent(wire, count: 3)
+        guard refused.count == 3, case .audioError(id, "unsupported_model") = try ClusterMessage.decodeWire(session.decrypt(refused[2])) else {
+            return XCTFail("legacy request ran on Qwen endpoint")
+        }
+        await manager.handleAudioMessage(.audioRequest(requestId: id, model: "qwen3-asr-1.7b-8bit", language: "zh", pcm: "AAA="),
+                                         on: transport, fromPeer: gateway.nodeID)
+        let done = await waitForSent(wire, count: 4)
+        guard done.count == 4, case .audioResult(id, "你好。", "zh") = try ClusterMessage.decodeWire(session.decrypt(done[3])) else {
+            return XCTFail("expected the agreed result")
+        }
+        await manager.setAudioReceiver(nil)
+        XCTAssertNil(manager.advertisedAudioCapabilities)
+        await manager.setAudioReceiver(AudioTranscribeReceiver(transcriber: StubTranscriber(), profile: .qwenMandarin, isReady: { false }))
+        XCTAssertNil(manager.advertisedAudioCapabilities)
+    }
+
+    func testSessionOpenedBeforeQwenReadinessCannotCarryQwenAudio() async throws {
+        let mac = WANNodeIdentity()
+        let gateway = GatewayStandIn()
+        let wire = RelayWire()
+        let connection = makeConnection(mac: mac, gatewayNodeID: gateway.nodeID, wire: wire)
+        let manager = WANManager(audioProfile: .qwenMandarin)
+        manager.trustedRelayStaticKeys = [gateway.staticKeyHex]
+        await manager.configureRelayResponder(connection)
+        let session = try await gateway.handshake(with: connection, macIdentity: mac, wire: wire)
+        await manager.setAudioReceiver(AudioTranscribeReceiver(transcriber: StubTranscriber(), profile: .qwenMandarin))
+        await manager.handleAudioMessage(.audioRequest(requestId: "00000000-0000-4000-8000-000000000001", model: "qwen3-asr-1.7b-8bit", language: "zh", pcm: "AAA="),
+                                         on: .relayed(connection), fromPeer: gateway.nodeID)
+        let sent = await waitForSent(wire, count: 2)
+        guard sent.count == 2, case .audioError(_, "not_authorized") = try ClusterMessage.decodeWire(session.decrypt(sent[1])) else {
+            return XCTFail("unnegotiated session accepted audio")
+        }
+    }
+
     /// A full-size segment (960,000 PCM bytes = 30 s) crosses the encrypted
     /// relay session, and the relayData frame that carries it fits the Mac's
     /// 4 MiB WebSocket message limit.

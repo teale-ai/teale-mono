@@ -1,6 +1,7 @@
 import Foundation
 import CryptoKit
 import ClusterKit
+import SharedTypes
 
 public enum WANTransportConnection: Sendable {
     case direct(WireGuardPeerConnection)
@@ -107,6 +108,8 @@ public actor RelayPeerConnection {
     /// True when the remote side started this session's Noise handshake and
     /// its static key passed the responder check (the gateway, authenticated).
     public private(set) var initiatorAuthenticated = false
+    /// The model offered in the first encrypted hello on this connection.
+    public private(set) var offeredAudioModel: String?
     /// Hex of the remote static key a responder handshake authenticated.
     public private(set) var remoteStaticKeyHex: String?
 
@@ -223,9 +226,12 @@ public actor RelayPeerConnection {
             Self.log("relay session \(sessionID.prefix(8)) with \(remoteNodeID.prefix(16))... encrypted (Noise_IK responder)")
             if let first = await firstEncryptedMessage?() {
                 do {
-                    try await rawSend(try session.encrypt(try JSONEncoder().encode(first)))
+                    let packet = try session.encrypt(try JSONEncoder().encode(first))
+                    if case .audioHello(_, let model, _, _) = first { offeredAudioModel = model }
+                    try await rawSend(packet)
                     Self.log("sent \(Self.caseName(first)) on session \(sessionID.prefix(8))")
                 } catch {
+                    offeredAudioModel = nil
                     Self.log("sending \(Self.caseName(first)) on session \(sessionID.prefix(8)) failed (\(Self.errorKind(error)))")
                 }
             }
@@ -358,6 +364,8 @@ public actor RelayPeerConnection {
             encrypted = false
         }
 
+        // The v2 gateway bounds the entire JSON request in addition to its PCM.
+        if offeredAudioModel == AudioSupplierProfile.qwenMandarin.advert.model, jsonData.count > 1_281_024 { return }
         let message: ClusterMessage
         do {
             message = try ClusterMessage.decodeWire(jsonData)

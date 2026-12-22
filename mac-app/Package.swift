@@ -201,10 +201,13 @@ let package = Package(
             ]
         ),
 
+        .target(name: "QwenProcess"),
+
         // MARK: - AppCore (shared headless orchestration)
         .target(
             name: "AppCore",
             dependencies: [
+                "QwenProcess",
                 "PINKit",
                 "SharedTypes",
                 "HardwareProfile",

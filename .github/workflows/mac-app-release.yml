@@ -10,6 +10,11 @@ on:
         required: false
         default: false
         type: boolean
+      qwen:
+        description: 'Also bundle the private Qwen speech runtime and model (only with artifact_only)'
+        required: false
+        default: false
+        type: boolean
 
 jobs:
   build-and-release:
@@ -23,6 +28,12 @@ jobs:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
+
+      - name: Refuse Qwen outside an artifact-only run
+        if: inputs.qwen == true && inputs.artifact_only != true
+        run: |
+          echo "::error::qwen=true requires artifact_only=true"
+          exit 1
 
       - name: Generate version tag
         id: version
@@ -64,11 +75,88 @@ jobs:
           rm /tmp/cert.p12
 
       - name: Build app bundle (signed)
+        if: inputs.qwen != true
         env:
           SIGNING_IDENTITY: ${{ secrets.DEVELOPER_ID_IDENTITY }}
           TEALE_CLI_BINARY: ${{ github.workspace }}/target/release/teale
           TEALE_RELEASE_TAG: ${{ steps.version.outputs.tag }}
         run: ./bundle.sh
+
+      # Qwen path: the runner reads, copies and signs the pinned bytes. It never
+      # imports or starts the staged Python (its wheels are built for macOS 27).
+      - name: Set up the Qwen build Python
+        id: qwen-python
+        if: inputs.qwen == true && inputs.artifact_only == true
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+          update-environment: false
+
+      - name: Fetch, check and stage the Qwen runtime
+        if: inputs.qwen == true && inputs.artifact_only == true
+        env:
+          PY: ${{ steps.qwen-python.outputs.python-path }}
+          # The release reviewer's approved SHA-256 of qwen/teale-qwen-runtime-v1.json.
+          QWEN_LOCK_SHA256: a41b4e3f7924c44da592243405a7ca0bf5c3a0a38fe8c37d96a8ce9aca263002
+        run: |
+          "$PY" -I -B -S -c 'import sys; sys.exit(sys.version_info < (3, 11))'
+          Q="$(cd "$RUNNER_TEMP" && pwd -P)/qwen"
+          KIT="$(pwd -P)/qwen"
+          mkdir -m 700 "$Q" "$Q/downloads" "$Q/model" "$Q/evidence"
+          "$PY" -I -B -S qwen/inputs.py list > "$Q/inputs.tsv"
+          while IFS=$'\t' read -r folder name url; do
+            curl -fsSL --retry 3 --proto '=https' --proto-redir '=https' -o "$Q/$folder/$name" "$url"
+          done < "$Q/inputs.tsv"
+          "$PY" -I -B -S qwen/inputs.py check --downloads "$Q/downloads" --model "$Q/model" \
+            --lock "$KIT/teale-qwen-runtime-v1.json" --approved-sha256 "$QWEN_LOCK_SHA256" \
+            --worker scripts/qwen_asr_worker.py
+          "$PY" -I -B -S qwen/unpack.py --sources qwen/sources.json --downloads "$Q/downloads" --out "$Q/trees"
+          (umask 077 && "$PY" -I -B -S "$KIT/stage.py" --lock "$KIT/teale-qwen-runtime-v1.json" \
+            --approved-sha256 "$QWEN_LOCK_SHA256" --base "$Q/trees/base" --site "$Q/trees/site" \
+            --notices "$Q/trees/notices" --out "$Q/stage")
+          cp "$Q/stage/inventory.json" "$Q/evidence/inventory.json"
+          {
+            echo "QWEN_ROOT=$Q"
+            echo "QWEN_PYTHON=$PY"
+            echo "QWEN_LOCK_SHA256=$QWEN_LOCK_SHA256"
+          } >> "$GITHUB_ENV"
+
+      - name: Build app bundle (signed, Qwen)
+        if: inputs.qwen == true && inputs.artifact_only == true
+        env:
+          SIGNING_IDENTITY: ${{ secrets.DEVELOPER_ID_IDENTITY }}
+          TEALE_CLI_BINARY: ${{ github.workspace }}/target/release/teale
+          TEALE_RELEASE_TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          # The team is cut from the identity inside this step and never printed.
+          if [[ ! "$SIGNING_IDENTITY" =~ ^Developer\ ID\ Application:\ .+\ \(([A-Z0-9]{10})\)$ ]]; then
+            echo "::error::DEVELOPER_ID_IDENTITY is not a full Developer ID Application identity"
+            exit 1
+          fi
+          TEAM="${BASH_REMATCH[1]}"
+          echo "::add-mask::$TEAM"
+          case "$QWEN_PYTHON" in
+            /*) ;;
+            *) echo "::error::the build Python is not an absolute path"; exit 1 ;;
+          esac
+          case "$QWEN_PYTHON" in
+            "$QWEN_ROOT"/*) echo "::error::the build Python must not be the staged one"; exit 1 ;;
+          esac
+          export TEALE_QWEN_TEAM_ID="$TEAM"
+          export TEALE_QWEN_RUNTIME="$QWEN_ROOT/stage/QwenRuntime"
+          export TEALE_QWEN_SNAPSHOT="$QWEN_ROOT/model"
+          export TEALE_QWEN_LOCK="$(pwd -P)/qwen/teale-qwen-runtime-v1.json"
+          export TEALE_QWEN_LOCK_SHA256="$QWEN_LOCK_SHA256"
+          export TEALE_QWEN_KIT="$(pwd -P)/qwen"
+          export TEALE_QWEN_BUILD_PYTHON="$QWEN_PYTHON"
+          # bundle.sh builds the Qwen candidate without package resolution: fetch
+          # exactly the versions in Package.resolved first.
+          xcodebuild -resolvePackageDependencies -scheme Teale -derivedDataPath .build/xcode \
+            -disableAutomaticPackageResolution
+          ./bundle.sh
+          "$TEALE_QWEN_BUILD_PYTHON" -I -B -S scripts/qwen_bundle.py verify "$(pwd -P)/.build/Teale.app" \
+            > "$QWEN_ROOT/evidence/verify.txt"
+          cat "$QWEN_ROOT/evidence/verify.txt"
 
       - name: Verify signed .app
         run: |
@@ -135,6 +223,15 @@ jobs:
             mac-app/.build/teale-macos-arm64
             mac-app/.build/Teale.dSYM.zip
             mac-app/.build/checksums.txt
+
+      - name: Upload Qwen evidence (artifact_only)
+        if: inputs.qwen == true && inputs.artifact_only == true
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ steps.version.outputs.tag }}-qwen-evidence
+          path: |
+            ${{ env.QWEN_ROOT }}/evidence/inventory.json
+            ${{ env.QWEN_ROOT }}/evidence/verify.txt
 
       - name: Create Release
         if: inputs.artifact_only != true

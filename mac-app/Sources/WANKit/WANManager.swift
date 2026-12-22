@@ -269,21 +269,20 @@ public final class WANManager: @unchecked Sendable {
     /// socksClose, forwarded untouched with the transport they arrived on.
     public var onSocksMessage: ((ClusterMessage, WANTransportConnection, String) async -> Void)?
 
-    /// Serves `audio.transcribe.v1` jobs (audioRequest/audioCancel). Set only
-    /// while the Whisper model is loaded, through `setAudioReceiver(_:)`, which
-    /// also advertises the capability. Audio never reaches the chat/LLM path.
+    /// The loaded receiver for this supplier's elected audio profile.
     /// Guarded by `audioLock`: written from the loader task, read from the
     /// connection listeners.
     public var audioReceiver: AudioTranscribeReceiver? {
         audioLock.lock(); defer { audioLock.unlock() }
         return _audioReceiver
     }
+    /// Fixed for the lifetime of this process. A nil election disables audio.
+    public let audioProfile: AudioSupplierProfile?
     private let audioLock = NSLock()
     private var _audioReceiver: AudioTranscribeReceiver?
-    private var _localAudioCapabilities: [AudioCapabilityAdvert]?
     private var localAudioCapabilities: [AudioCapabilityAdvert]? {
-        audioLock.lock(); defer { audioLock.unlock() }
-        return _localAudioCapabilities
+        guard let receiver = audioReceiver, receiver.isReady() else { return nil }
+        return [receiver.profile.advert]
     }
 
     /// Hex X25519 static keys trusted to open an encrypted relay session and
@@ -307,16 +306,17 @@ public final class WANManager: @unchecked Sendable {
             .filter { $0.count == 64 && $0.allSatisfy(\.isHexDigit) })
     }
 
-    public init() {}
+    public init(audioProfile: AudioSupplierProfile? = .whisper) {
+        self.audioProfile = audioProfile
+    }
 
-    // MARK: - Audio (audio.transcribe.v1)
+    // MARK: - Audio transcription
 
-    /// Install (model loaded and ready) or remove (nil: unloaded or failed)
-    /// the audio receiver, and advertise `audio.transcribe.v1` exactly while a
-    /// receiver is installed: `audioHello` on each authenticated relay
-    /// session, and the `audioCapabilities` field of the relay registration
-    /// (`NodeCapabilities`) and of every WAN heartbeat (`HeartbeatPayload`).
+    /// Publish only the elected, ready profile in registration and heartbeats.
+    /// Legacy Whisper can announce a late load. Qwen requires a fresh
+    /// authenticated session with its exact first hello.
     public func setAudioReceiver(_ receiver: AudioTranscribeReceiver?) async {
+        guard receiver == nil || receiver?.profile == audioProfile else { return }
         storeAudioReceiver(receiver)
         guard isEnabled else { return }
         do {
@@ -326,7 +326,7 @@ public final class WANManager: @unchecked Sendable {
         }
         // A model that loads after sessions are up announces itself on each
         // authenticated relay session now.
-        if receiver != nil {
+        if receiver != nil, audioProfile == .whisper {
             for (_, peer) in connectedPeers.snapshot {
                 guard case .relayed(let relayed) = peer.connection, await relayed.initiatorAuthenticated else { continue }
                 do {
@@ -343,7 +343,6 @@ public final class WANManager: @unchecked Sendable {
     private func storeAudioReceiver(_ receiver: AudioTranscribeReceiver?) {
         audioLock.lock(); defer { audioLock.unlock() }
         _audioReceiver = receiver
-        _localAudioCapabilities = receiver == nil ? nil : [AudioTranscribeV1.advert]
     }
 
     /// The Mac authenticates the initiator of a relay Noise handshake: its
@@ -354,7 +353,7 @@ public final class WANManager: @unchecked Sendable {
 
     /// Accept Noise handshakes the remote side starts on a relay session it
     /// opened (the gateway initiates). The first encrypted message is
-    /// `audioHello` while the Whisper model is loaded.
+    /// the exact audio hello when the selected runner is ready.
     func configureRelayResponder(_ connection: RelayPeerConnection) async {
         await connection.configureResponder(
             check: { [weak self] nodeID, remoteStatic in
@@ -363,7 +362,8 @@ public final class WANManager: @unchecked Sendable {
                 return self.isTrustedRelayInitiator(nodeID: nodeID, staticKeyHex: hex)
             },
             firstEncryptedMessage: { [weak self] in
-                self?.audioReceiver != nil ? ClusterMessage.audioHelloV1 : nil
+                guard let receiver = self?.audioReceiver, receiver.isReady() else { return nil }
+                return ClusterMessage.audioHello(for: receiver.profile)
             }
         )
     }
@@ -377,9 +377,19 @@ public final class WANManager: @unchecked Sendable {
     /// anything else gets audioError `not_authorized`. Replies go back on the
     /// same session.
     func handleAudioMessage(_ message: ClusterMessage, on connection: WANTransportConnection, fromPeer peerNodeID: String) async {
+        // An invalid v2 id cannot be correlated. Never reflect an unbounded
+        // client string in an error, including on an unauthorized session.
+        if audioProfile == .qwenMandarin, case .audioRequest(let id, _, _, _) = message,
+           !AudioTranscribeReceiver.isCanonicalRequestId(id, profile: .qwenMandarin) { return }
         var authorized = false
         if case .relayed(let relayed) = connection {
             authorized = await relayed.initiatorAuthenticated
+            if audioProfile == .qwenMandarin {
+                let offered = await relayed.offeredAudioModel
+                let remoteKey = await relayed.remoteStaticKeyHex
+                authorized = authorized && offered == AudioSupplierProfile.qwenMandarin.advert.model
+                    && remoteKey.map(trustedRelayStaticKeys.contains) == true
+            }
         }
         guard authorized else {
             wanLog("Audio: refused audio message from \(peerNodeID.prefix(16))... (not an authenticated gateway session)")
@@ -389,6 +399,17 @@ public final class WANManager: @unchecked Sendable {
             return
         }
         await handleAudioMessage(message, fromPeer: peerNodeID, connection: Self.audioConnectionKey(connection)) { reply in
+            if self.audioProfile == .qwenMandarin, case .audioResult(let id, _, _) = reply {
+                guard case .relayed(let relayed) = connection, let key = await relayed.remoteStaticKeyHex,
+                      self.trustedRelayStaticKeys.contains(key) else {
+                    try? await connection.send(.audioError(requestId: id, code: AudioErrorCode.notAuthorized))
+                    return
+                }
+                guard self.audioReceiver?.isReady() == true else {
+                    try? await connection.send(.audioError(requestId: id, code: AudioErrorCode.modelUnavailable))
+                    return
+                }
+            }
             try? await connection.send(reply)
         }
     }
@@ -408,7 +429,7 @@ public final class WANManager: @unchecked Sendable {
             await receiver.handle(message, fromPeer: peerNodeID, connection: connection, reply: reply)
             return
         }
-        // No Whisper model loaded: refuse requests; nothing runs to cancel.
+        // No receiver is installed.
         if case .audioRequest(let requestId, _, _, _) = message {
             FileHandle.standardError.write(Data("[Audio] requestId=\(UUID(uuidString: requestId) != nil ? requestId : "<invalid>") code=model_unavailable\n".utf8))
             await reply(.audioError(requestId: requestId, code: AudioErrorCode.modelUnavailable))
