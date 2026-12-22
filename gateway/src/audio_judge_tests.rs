@@ -527,7 +527,7 @@ async fn a_caller_gone_during_the_double_ask_ends_both() {
 }
 
 /// A peer of the shared list built by hand, with its SIGUSR2 `switch`, its
-/// Whisper suppliers in order, and its own judging lock. The signal itself
+/// Whisper suppliers in order, and its own turns. The signal itself
 /// is tested by `after_sigusr2_automatic_windows_go_to_whisper_only`.
 fn by_hand(
     registry: &Arc<Registry>,
@@ -541,6 +541,7 @@ fn by_hand(
         relay: relay.clone(),
         identity: StaticSecret::from([11; 32]),
         empty_reasks: 0,
+        turns: Default::default(),
     });
     let route = |service, macs: &[&str]| Route {
         service,
@@ -562,7 +563,6 @@ fn by_hand(
         qwen: route(Service::QwenAuto, &[QWEN]),
         whisper: Arc::new(route(Service::Whisper, whisper)),
         switch,
-        judging: Default::default(),
     }
 }
 
@@ -702,8 +702,8 @@ async fn without_the_list_a_judged_window_keeps_today_s_one_whisper_request() {
 }
 
 /// Two notes at once on one Whisper Mac, with a second Qwen Mac: the second
-/// note's first window waits for its turn instead of going unjudged, and is
-/// judged on that window.
+/// note's Qwen ask takes the free Qwen Mac, its Whisper ask waits for its
+/// turn instead of going unjudged, and it is judged on that window.
 #[tokio::test(start_paused = true)]
 async fn two_notes_at_once_on_one_whisper_mac_are_judged_in_turn() {
     let warnings = Warnings::default();
@@ -727,17 +727,22 @@ async fn two_notes_at_once_on_one_whisper_mac_are_judged_in_turn() {
     advertise_auto(&registry, QWEN_2);
     let (_live, lifetime) = watch::channel(());
     let (mut macs, _split) = split(&registry, &relay, out, [QWEN, QWEN_2, PRIMARY]);
-    let [qwen, _, whisper] = &mut macs;
+    let [qwen, qwen_2, whisper] = &mut macs;
     let peer = route(&grants, ROUTED);
     let (mut first, mut second) = (Verdict::default(), Verdict::default());
     let (one, two, ()) = tokio::join!(
         peer.judged(segment(&lifetime), &mut first),
         peer.judged(segment(&lifetime), &mut second),
         async {
-            // Each note's two asks in turn; the second Qwen Mac is never needed.
-            for text in ["Bom dia.", "Boa tarde."] {
-                tokio::join!(qwen.qwen_says(text, "pt"), whisper.whisper_says(text, "pt"));
-            }
+            // One Qwen Mac each; the Whisper Mac takes the notes in turn.
+            tokio::join!(
+                qwen.qwen_says("Bom dia.", "pt"),
+                qwen_2.qwen_says("Boa tarde.", "pt"),
+                async {
+                    whisper.whisper_says("Bom dia.", "pt").await;
+                    whisper.whisper_says("Boa tarde.", "pt").await;
+                }
+            );
         }
     );
     assert!(answered(&one, "Bom dia.", "pt", Engine::Qwen));
@@ -750,11 +755,12 @@ async fn two_notes_at_once_on_one_whisper_mac_are_judged_in_turn() {
     assert!(warnings.take().is_empty());
 }
 
-/// One Mac of each engine, two notes whose first windows overlap: one note
-/// is judged at a time, so the second's asks go out once the first's have
-/// ended, and both notes are judged on their first window and answered.
+/// One Mac of each engine, two notes whose first windows overlap: each of
+/// the second note's asks waits for its own Mac's turn, the Qwen ask while
+/// the first note's Whisper ask is still open, and both notes are judged on
+/// their first window and answered.
 #[tokio::test(start_paused = true)]
-async fn with_one_mac_of_each_two_first_windows_are_judged_one_after_the_other() {
+async fn with_one_mac_of_each_two_first_windows_take_turns_at_each_mac() {
     let warnings = Warnings::default();
     let _log = tracing::subscriber::set_default(warnings.clone());
     let registry = Registry::new(ReliabilityConfig::default());
@@ -778,11 +784,16 @@ async fn with_one_mac_of_each_two_first_windows_are_judged_one_after_the_other()
             qwen.reply(&mut qwen_noise, &result_json(&qwen_id, "Bom dia.", "pt"))
                 .await;
             qwen.outgoing("relayClose").await;
+            // The Qwen Mac's next turn goes to the second note at once.
+            let (mut next_noise, next_id) = qwen.accept_auto(QWEN, 41).await;
+            assert_eq!(relay.audio.lock().len(), 2);
             whisper
                 .reply(&mut noise, &result_json(&id, "Bom dia.", "pt"))
                 .await;
             whisper.outgoing("relayClose").await;
-            qwen.qwen_says("Boa tarde.", "pt").await;
+            qwen.reply(&mut next_noise, &result_json(&next_id, "Boa tarde.", "pt"))
+                .await;
+            qwen.outgoing("relayClose").await;
             whisper.whisper_says("Boa tarde.", "pt").await;
         }
     );
@@ -1008,4 +1019,9 @@ async fn a_note_in_a_language_qwen_does_not_know_is_whisper_s_whole() {
         grant.slot.acquire_many(2),
     );
     drop(slots.await.expect("a note slot was kept").unwrap());
+}
+
+mod turns {
+    use super::*;
+    include!("audio_turns_tests.rs");
 }

@@ -1,5 +1,5 @@
 use super::audio_http::{Access, AudioGrant, AudioGrants, AudioPeer};
-use crate::audio::Limits;
+use crate::audio::{Limits, NOTES_IN_PROGRESS};
 #[path = "audio_pool.rs"]
 pub(crate) mod pool;
 #[path = "audio_pool_config.rs"]
@@ -195,6 +195,7 @@ pub(crate) fn configured_grants(
         relay: relay.clone(),
         identity: StaticSecret::from(decode(&settings.gateway_secret_hex)?),
         empty_reasks: settings.empty_reasks,
+        turns: Default::default(),
     });
     let pilot = Route {
         service: Service::Whisper,
@@ -269,9 +270,8 @@ pub(crate) fn configured_grants(
     )?;
     let (revoke, lifetime) = watch::channel(());
     let (revoke_qwen, qwen_lifetime) = watch::channel(());
-    let judging = Arc::new(tokio::sync::Mutex::new(()));
-    let whisper_slot = Arc::new(Semaphore::new(whisper_limits.total));
-    let qwen_slot = Arc::new(Semaphore::new(qwen_limits.total));
+    let whisper_slot = Arc::new(Semaphore::new(NOTES_IN_PROGRESS));
+    let qwen_slot = Arc::new(Semaphore::new(NOTES_IN_PROGRESS));
     let grants = policies
         .into_iter()
         .map(|(verifier, access, route, automatic)| {
@@ -279,15 +279,14 @@ pub(crate) fn configured_grants(
                 Service::Whisper => (&whisper_slot, &lifetime),
                 _ => (&qwen_slot, &qwen_lifetime),
             };
-            let pilot_slot = (route.limits.total > 1 && matches!(&access, Access::Pilot(_)))
-                .then(|| Arc::new(Semaphore::new(1)));
+            let pilot_slot =
+                matches!(&access, Access::Pilot(_)).then(|| Arc::new(Semaphore::new(1)));
             let (task, model) = (route.service.task(), route.service.grant_model());
             let peer: Arc<dyn AudioPeer> = match automatic {
                 Some(qwen) => Arc::new(QwenFirst {
                     qwen,
                     whisper: route,
                     switch: qwen_lifetime.clone(),
-                    judging: judging.clone(),
                 }),
                 None => route,
             };
@@ -485,10 +484,11 @@ mod tests {
     async fn settings_without_qwen_give_the_base_limits_and_qwen_entries_change_none() {
         use teale_protocol::audio::{QWEN_TASK, TASK};
         let v1 = |permits, pilot| (TASK.to_string(), permits, pilot);
-        // a0f0233 with the same settings: pilot, 0x33, 0x44.
-        let alone = vec![v1(1, None); 3];
-        let backed = vec![v1(2, Some(1)), v1(2, None), v1(2, None)];
-        assert_eq!(sizes(None), (vec![v1(1, None)], [(1, 1), (1, 1)]));
+        // Pilot, 0x33, 0x44: the notes in progress, the pilot's one.
+        let notes = NOTES_IN_PROGRESS;
+        let alone = vec![v1(notes, Some(1)), v1(notes, None), v1(notes, None)];
+        let backed = alone.clone();
+        assert_eq!(sizes(None), (vec![v1(notes, Some(1))], [(1, 1), (1, 1)]));
         let unchanged = |backups: &[u8], whisper: &Vec<Grant>, total| {
             assert_eq!(
                 sizes(Some(private(backups, &[]))),
@@ -496,7 +496,7 @@ mod tests {
             );
             for qwen in [&[0x23][..], &[0x23, 0x24]] {
                 let mut grants = whisper.clone();
-                grants.push((QWEN_TASK.to_string(), qwen.len(), None));
+                grants.push((QWEN_TASK.to_string(), notes, None));
                 assert_eq!(
                     sizes(Some(private(backups, qwen))),
                     (grants, [(1, total), (1, qwen.len())])
@@ -512,9 +512,15 @@ mod tests {
         let (grants, [whisper, qwen]) = sizes(Some(private(&[], &[0x23, 0x24])));
         assert_eq!((whisper, qwen), ((1, 1), (1, Limits::MAX_ACTIVE)));
         let permits: Vec<_> = grants.iter().map(|(_, n, pilot)| (*n, *pilot)).collect();
+        let notes = NOTES_IN_PROGRESS;
         assert_eq!(
             permits,
-            [(1, None), (1, None), (1, None), (Limits::MAX_ACTIVE, None)]
+            [
+                (notes, Some(1)),
+                (notes, None),
+                (notes, None),
+                (notes, None)
+            ]
         );
     }
 
@@ -528,8 +534,9 @@ mod tests {
                 serde_json::json!(list.iter().map(|&s| supplier(s)).collect::<Vec<_>>());
             sizes(Some(config))
         };
-        let alone = vec![v1(1, None); 3];
-        let pooled = vec![v1(2, Some(1)), v1(2, None), v1(2, None)];
+        let notes = NOTES_IN_PROGRESS;
+        let alone = vec![v1(notes, Some(1)), v1(notes, None), v1(notes, None)];
+        let pooled = alone.clone();
         // The primary alone in the list: one host, as before.
         assert_eq!(shared(&[], &[], &[0x11]), (alone.clone(), [(1, 1), (1, 1)]));
         assert_eq!(shared(&[], &[], &[]), (alone, [(1, 1), (1, 1)]));
@@ -548,11 +555,11 @@ mod tests {
             (pooled.clone(), [(1, 2), (1, 2)])
         );
         // An explicit route's own Mac does not pool automatic notes.
-        let mut grants = vec![v1(1, None); 3];
-        grants.push((QWEN_TASK.to_string(), 1, None));
+        let mut grants = pooled.clone();
+        grants.push((QWEN_TASK.to_string(), notes, None));
         assert_eq!(shared(&[], &[0x24], &[0x11]), (grants, [(1, 1), (1, 1)]));
         let mut grants = pooled;
-        grants.push((QWEN_TASK.to_string(), 1, None));
+        grants.push((QWEN_TASK.to_string(), notes, None));
         assert_eq!(shared(&[], &[0x24], &[0x23]), (grants, [(1, 2), (1, 1)]));
     }
 

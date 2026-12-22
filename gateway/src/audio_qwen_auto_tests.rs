@@ -539,37 +539,48 @@ async fn explicit_and_automatic_qwen_sessions_share_one_cap() {
     let mut wire = Peer::new(&registry, &relay, out);
     let automatic = || route(&grants, ROUTED).answer(segment(&lifetime));
     let explicit = || route(&grants, qwen_verifier()).transcribe(qwen_segment(&lifetime));
-    // An explicit window holds the Qwen session: the automatic one goes to Whisper.
+    // An explicit window holds the Qwen session: the automatic one waits for
+    // the cap, then takes its own Qwen Mac.
     let (held, other) = tokio::join!(explicit(), async {
         let (mut channel, id) = wire.accept_qwen(QWEN_2, 42).await;
-        let session = (wire.target, wire.id.clone());
-        let (other, ()) = tokio::join!(automatic(), async {
-            let (mut next, next_id) = wire.accept(PRIMARY, 31).await;
-            assert_eq!(relay.audio.lock().len(), 2);
+        let mut other = Box::pin(automatic());
+        assert!(futures_util::poll!(&mut other).is_pending());
+        assert_eq!(relay.audio.lock().len(), 1);
+        wire.reply(&mut channel, &result_json(&id, "你好。", "zh"))
+            .await;
+        wire.outgoing("relayClose").await;
+        let (other, ()) = tokio::join!(other, async {
+            let (mut next, next_id) = wire.accept_auto(QWEN, 41).await;
+            assert_eq!(relay.audio.lock().len(), 1);
             wire.reply(&mut next, &result_json(&next_id, "Olá.", "pt"))
                 .await;
             wire.outgoing("relayClose").await;
         });
-        (wire.target, wire.id) = session;
-        wire.reply(&mut channel, &result_json(&id, "你好。", "zh"))
-            .await;
-        wire.outgoing("relayClose").await;
         other
     });
     assert!(speech(&held, "你好。", "zh"));
-    assert!(answered(&other, "Olá.", "pt", Engine::Whisper));
-    assert_eq!(warnings.take(), [FALLBACK]);
-    // The reverse: an automatic window holds it, the explicit one is unavailable.
+    assert!(answered(&other, "Olá.", "pt", Engine::Qwen));
+    assert!(warnings.take().is_empty());
+    // The reverse: an automatic window holds it, the explicit one waits.
     let (held, other) = tokio::join!(automatic(), async {
         let (mut channel, id) = wire.accept_auto(QWEN, 41).await;
-        let other = explicit().await;
+        let mut other = Box::pin(explicit());
+        assert!(futures_util::poll!(&mut other).is_pending());
+        assert_eq!(relay.audio.lock().len(), 1);
         wire.reply(&mut channel, &result_json(&id, "Bom dia.", "pt"))
             .await;
         wire.outgoing("relayClose").await;
+        let (other, ()) = tokio::join!(other, async {
+            let (mut next, next_id) = wire.accept_qwen(QWEN_2, 42).await;
+            assert_eq!(relay.audio.lock().len(), 1);
+            wire.reply(&mut next, &result_json(&next_id, "你好。", "zh"))
+                .await;
+            wire.outgoing("relayClose").await;
+        });
         other
     });
     assert!(answered(&held, "Bom dia.", "pt", Engine::Qwen));
-    assert!(matches!(other, Err(HttpFailure::Unavailable)));
+    assert!(speech(&other, "你好。", "zh"));
     assert!(wire.out.try_recv().is_err() && relay.audio.lock().is_empty());
 }
 

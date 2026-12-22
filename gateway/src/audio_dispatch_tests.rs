@@ -1,6 +1,7 @@
 use super::{caps, handle_incoming, relay_with_outbox};
 use crate::audio::{
-    noise, AttemptError, AudioDispatcher, AuthorizedWindow, Budget, Limits, WINDOW_TIMEOUT,
+    noise, AttemptError, AudioDispatcher, AuthorizedWindow, Budget, Limits, NOTES_IN_PROGRESS,
+    WINDOW_TIMEOUT,
 };
 use crate::handlers::{
     audio_http::{AdmittedPcm, AudioGrants, AudioPeer, Failure as HttpFailure, Segment},
@@ -1317,7 +1318,7 @@ async fn audio_pool_fails_over_only_within_the_requesters_pin_route() {
         ));
     }
     assert!(grant(0x55).pilot_slot.is_some());
-    assert_eq!(grant(0x66).slot.available_permits(), 2);
+    assert_eq!(grant(0x66).slot.available_permits(), NOTES_IN_PROGRESS);
     // The primary advertises, then never acknowledges relayOpen. No PCM is
     // delivered to it. The one authorized backup completes exactly one segment.
     registry.upsert_device(primary.clone(), "primary".into(), caps(&[]));
@@ -2168,6 +2169,15 @@ async fn detected_language_codes_and_scripts_through_http() {
     let mut wire = Peer::new(&registry, &relay, out);
     let warnings = Warnings::default();
     let _log = tracing::subscriber::set_default(warnings.clone());
+    // The registry's 30-second staleness runs on the wall clock: keep the
+    // Mac fresh within each note too, as its discover responses do.
+    let fresh = registry.clone();
+    tokio::spawn(async move {
+        loop {
+            fresh.upsert_device(PRIMARY.into(), "synthetic".into(), caps(&[]));
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        }
+    });
 
     // Each reply goes through the wire decoder, dispatcher, pool and HTTP text screen.
     for (code, sentence) in [
@@ -2669,6 +2679,7 @@ mod cross_family_ordering {
                 relay: relay.clone(),
                 identity: StaticSecret::from([11; 32]),
                 empty_reasks: 2,
+                turns: Default::default(),
             }),
             suppliers: [(PRIMARY, 31), (BACKUP, 22)]
                 .into_iter()
@@ -2869,8 +2880,12 @@ mod cross_family_ordering {
             id: String::new(),
         };
         for (grants, credential) in primary_only_grants(&registry, &relay, None) {
-            assert!(grants.0.iter().all(|g| g.pilot_slot.is_none()
-                && g.slot.available_permits() == 1
+            assert!(grants.0.iter().all(|g| g
+                .pilot_slot
+                .as_ref()
+                .map(|pilot| pilot.available_permits())
+                == (g.verifier == PILOT).then_some(1)
+                && g.slot.available_permits() == NOTES_IN_PROGRESS
                 && Arc::ptr_eq(&grants.0[0].slot, &g.slot)));
             let supplier = async {
                 let (mut first, id) = wire.accept(PRIMARY, 31).await;
@@ -2902,8 +2917,12 @@ mod cross_family_ordering {
         let (_live, lifetime) = watch::channel(());
         let mut wire = Peer::new(&registry, &relay, out);
         for (grants, credential) in primary_only_grants(&registry, &relay, Some(0)) {
-            assert!(grants.0.iter().all(|g| g.pilot_slot.is_none()
-                && g.slot.available_permits() == 1
+            assert!(grants.0.iter().all(|g| g
+                .pilot_slot
+                .as_ref()
+                .map(|pilot| pilot.available_permits())
+                == (g.verifier == PILOT).then_some(1)
+                && g.slot.available_permits() == NOTES_IN_PROGRESS
                 && Arc::ptr_eq(&grants.0[0].slot, &g.slot)));
             for stall in [false, true] {
                 let supplier = async {
@@ -3775,6 +3794,15 @@ async fn qwen_http_note_returns_free_mandarin_or_discards_partial_text() {
     let (grants, _db) =
         configured_pin(&registry, &relay, ROUTED, Some(0), &[(BACKUP, 22)]).unwrap();
     advertise_qwen(&registry, BACKUP);
+    // The registry's 30-second staleness runs on the wall clock: keep the
+    // Mac fresh, as its discover responses do.
+    let fresh = registry.clone();
+    tokio::spawn(async move {
+        loop {
+            fresh.upsert_device(BACKUP.into(), "synthetic".into(), caps(&[]));
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        }
+    });
     let mut wire = Peer::new(&registry, &relay, out);
     for partial in [false, true] {
         let supplier = async {
@@ -3893,8 +3921,9 @@ async fn a_whisper_note_runs_while_a_qwen_note_holds_its_slot_and_the_reverse() 
         assert!(!note.is_finished());
         assert_eq!(waiting(grant), [1, 1]);
     }
-    // What `handle` holds while a Qwen note runs.
-    let running = qwen.slot.clone().try_acquire_owned().unwrap();
+    // What `handle` holds while the most Qwen notes run.
+    let all = NOTES_IN_PROGRESS as u32;
+    let running = qwen.slot.clone().try_acquire_many_owned(all).unwrap();
     let (note, ()) = tokio::join!(
         post_short_note(whisper),
         wire.answer(PRIMARY, 31, "Olá.", "pt")
@@ -3927,7 +3956,7 @@ async fn a_whisper_note_runs_while_a_qwen_note_holds_its_slot_and_the_reverse() 
         )
     );
     assert_eq!(waiting(qwen), [0, 0]);
-    let running = whisper.slot.clone().try_acquire_owned().unwrap();
+    let running = whisper.slot.clone().try_acquire_many_owned(all).unwrap();
     let (note, ()) = tokio::join!(post_qwen_note(&grants, false), async {
         let (mut channel, id) = wire.accept_qwen(BACKUP, 22).await;
         wire.reply(&mut channel, &result_json(&id, "你好。", "zh"))
@@ -3952,7 +3981,7 @@ async fn a_whisper_note_runs_while_a_qwen_note_holds_its_slot_and_the_reverse() 
     assert!(second.await.unwrap_err().is_cancelled());
     assert_eq!(waiting(whisper), [0, 0]);
     drop(running);
-    assert_eq!(whisper.slot.available_permits(), 1);
+    assert_eq!(whisper.slot.available_permits(), NOTES_IN_PROGRESS);
     assert!(wire.out.try_recv().is_err() && relay.audio.lock().is_empty());
 }
 
@@ -3995,8 +4024,9 @@ async fn sigusr1_ends_a_member_note_waiting_its_turn() {
         .clone();
     assert!(matches!(whisper.access, Access::Member(_)));
     advertise(&registry, PRIMARY);
-    // What `handle` holds while another note runs.
-    let running = whisper.slot.clone().try_acquire_owned().unwrap();
+    // What `handle` holds while the most other notes run.
+    let all = NOTES_IN_PROGRESS as u32;
+    let running = whisper.slot.clone().try_acquire_many_owned(all).unwrap();
     let note = tokio::spawn({
         let whisper = whisper.clone();
         async move { post_short_note(&whisper).await }
@@ -4022,7 +4052,7 @@ async fn sigusr1_ends_a_member_note_waiting_its_turn() {
     assert_eq!(ended, (StatusCode::FORBIDDEN, json!({"error":"denied"})));
     assert_eq!(waiting(&whisper), [0, 0]);
     drop(running);
-    assert_eq!(whisper.slot.available_permits(), 1);
+    assert_eq!(whisper.slot.available_permits(), NOTES_IN_PROGRESS);
     let mut wire = Peer::new(&registry, &relay, out);
     assert!(wire.out.try_recv().is_err() && relay.audio.lock().is_empty());
 }

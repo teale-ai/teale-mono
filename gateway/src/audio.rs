@@ -162,6 +162,10 @@ impl Limits {
     pub const MAX_ACTIVE: usize = 2;
 }
 
+/// Voice notes in progress at once, per counter: the ordinary notes', and
+/// each explicit Qwen route's. The pilot keeps its one note.
+pub(crate) const NOTES_IN_PROGRESS: usize = 32;
+
 /// One attempt's time. `segment` ends every attempt for the window; `setup`
 /// ends the relay open and handshake; `in_flight` caps the wait for the
 /// reply once the request is sent (None: until `segment`).
@@ -388,7 +392,7 @@ impl<'a> AudioDispatcher<'a> {
     /// The pinned peer advertises the audio capability (`audioCapabilities`
     /// on its latest registration or heartbeat, never `loadedModels`), is
     /// healthy, and has load room. `reserved`: this job holds one slot.
-    fn available(&self, service: Service, reserved: bool) -> bool {
+    pub(crate) fn available(&self, service: Service, reserved: bool) -> bool {
         self.registry
             .audio_service_supply(self.peer, service)
             .is_some_and(|d| self.scheduler.permits_audio(&d, self.registry, reserved))
