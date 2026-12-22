@@ -9,6 +9,9 @@
     "name": "example-supplier",
     "deviceId": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
   },
+  "qwenSuppliers": [
+    {"name": "example-qwen-mac", "deviceId": "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"}
+  ],
   "release": {
     "command": ["ssh", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes", "-o", "ConnectTimeout=8",
                 "-o", "ClearAllForwardings=yes", "-o", "ForwardAgent=no", "release-host.example"],

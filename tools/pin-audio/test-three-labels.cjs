@@ -6,7 +6,7 @@ const crypto=require('node:crypto');
 const {strict:assert}=require('node:assert');
 const packets=require('./envelopes.cjs');
 const {getRequest,processRequest}=require('./operator.cjs');
-const {add,secret}=require('./roster.cjs');
+const {add,addAll,secret}=require('./roster.cjs');
 const {rehearsal,report}=require('./test-pair.cjs');
 const labels=['Q','Example-Box-2','z'+'a1-'.repeat(10)+'9'];
 const random=()=>crypto.randomBytes(32).toString('hex');
@@ -49,6 +49,33 @@ async function test(harness) {
   const opened=packets.unseal(operator,packets.read(sealed,0o600,32768),operator,state.network).payload;
   assert.deepEqual(opened.rows,rows);
   console.log('Roster: three labels, duplicates refused, 64 requesters sealed and reopened, 65 refused.');
+
+  // A batch goes through add for every entry: a batch past 64 is refused whole,
+  // and at() names the entry that crossed the cap.
+  const batch=[1,2,3,4,5].map(index=>synthetic('batch-'+index));
+  let reached;
+  assert.throws(()=>addAll(rows.slice(0,62),batch,pilot,index=>{reached=index;}));
+  assert.equal(reached,2);
+  assert.throws(()=>addAll(rows.slice(0,60),batch,pilot));
+  assert.deepEqual(addAll(rows.slice(0,60),batch.slice(0,4),pilot),[...rows.slice(0,60),...batch.slice(0,4)]);
+  assert.throws(()=>addAll(rows.slice(0,60),[batch[0],{...batch[1],label:batch[0].label}],pilot));
+  assert.deepEqual(addAll(rows,[],pilot),rows);
+
+  // Without a Qwen list the value keeps today's keys; with one, the list follows.
+  const suppliers=[1,2,3,4].map(()=>({supplier_id:random(),supplier_public_hex:random()}));
+  assert.equal(JSON.stringify(secret(state.pinId,rows,[])),JSON.stringify(secret(state.pinId,rows)));
+  assert.deepEqual(Object.keys(secret(state.pinId,rows)),['pin_id','requesters']);
+  const listed=secret(state.pinId,rows,suppliers.map(entry=>({supplier_public_hex:entry.supplier_public_hex,supplier_id:entry.supplier_id})));
+  assert.deepEqual(Object.keys(listed),['pin_id','requesters','qwen_suppliers']);
+  assert.equal(JSON.stringify(listed.qwen_suppliers),JSON.stringify(suppliers));
+  const withList=random();
+  const sealedList=target('roster-'+withList+'.sealed');
+  packets.save(sealedList,packets.seal(operator,operator,{receipt:withList,pinId:state.pinId,rows,merge:'0'.repeat(40),version:1,
+    previousReceipt:receipt,added:0,qwenSuppliers:suppliers},state.network));
+  const reopened=packets.unseal(operator,packets.read(sealedList,0o600,32768),operator,state.network).payload;
+  assert.deepEqual(reopened.rows,rows);
+  assert.deepEqual(reopened.qwenSuppliers,suppliers);
+  console.log('Roster: a batch past 64 refused whole; 64 requesters and four Qwen suppliers sealed and reopened.');
 }
 
 const harness=rehearsal();

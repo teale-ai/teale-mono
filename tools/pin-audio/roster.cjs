@@ -8,7 +8,9 @@ const fs=require('node:fs');
 const crypto=require('node:crypto');
 const packets=require('./envelopes.cjs');
 const {localKeys}=require('./requester.cjs');
-const {inventory,getRequest,processRequest}=require('./operator.cjs');
+const {allowedNodes,inventory,getRequest,processRequest}=require('./operator.cjs');
+const {text}=require('./config.cjs');
+const fleetFile=path.join(__dirname,'..','..','gateway','gateway.toml');
 // The gateway accepts 1 to 64 requesters (gateway/src/handlers/audio_relay.rs).
 const most=64;
 let stage='input';
@@ -20,9 +22,16 @@ const validID = value => typeof value==='string' && /^[0-9a-f]{8}-(?:[0-9a-f]{4}
 const positive = value => Number.isSafeInteger(value) && value > 0;
 const preflightStages = ['input','live rollout','configuration','main and deployment','preflight','supplier readiness'];
 const releaseStages = new Set([...preflightStages,'deployment and health','stage and verify only',
-  'release host lock','release host busy','release host identity','release reservation','recovery health','verify live roster value','rollback and health']);
+  'release host lock','release host busy','release host identity','release reservation','recovery health','verify live roster value','rollback and health',
+  'voice notes off']);
 const pendingCommand='node roster.cjs pending';
 const recoverCommand='node roster.cjs recover';
+const voiceOff='Voice notes are off for every box: the gateway refused its audio settings.';
+const rollbackCommand=receipt=>receipt===undefined?
+  'Identify the previous receipt in operator records, then run node roster.cjs rollback with that receipt or absent.':
+  'node roster.cjs rollback '+(receipt===null?'absent':receipt);
+// A gateway older than the audio field in /health answers without it.
+const unchecked=reply=>reply.audio==='unchecked'?' Voice notes not checked.':'';
 
 function interrupted() {
   if (pendingFile && fs.existsSync(pendingFile)) failure.next=pendingCommand;
@@ -102,28 +111,36 @@ async function remote(settings,payload) {
       failure.next=list;
       failure.remote='Fly accepted the import from release '+payload.version+'. Roster status: '+status+'.';
     } else if (deploying && ['deploy requested','deploy returned','roster deployed'].includes(reply.effect) && positive(reply.version) && reply.version>payload.version) {
-      failure.remote='Newer release '+reply.version+' is live. '+(reply.effect==='roster deployed'?'The roster was deployed. Health is unverified.':'Roster and health verification did not finish.');
+      failure.remote='Newer release '+reply.version+' is live. '+(reply.effect!=='roster deployed'?'Roster and health verification did not finish.':
+        'The roster was deployed. '+(reply.error==='voice notes off'?voiceOff:'Health is unverified.'));
       if (['Unknown','Partial','unrecognized'].includes(reply.status)) failure.remote+=' Fly reports roster status '+reply.status+'.';
       failure.next='flyctl status -a '+release.flyApp+' --json';
+    } else if (rollingBack && reply.error==='voice notes off') {
+      failure.remote=(reply.effect==='unchanged'?'No rollback write was needed.':'The rollback was deployed'+(positive(reply.version)?' on release '+reply.version:'')+'.')+' '+voiceOff;
     }
-    if (['recover','observe','verify-live'].includes(payload.mode) && ['live rollout','recovery health','verify live roster value'].includes(reply.error)) {
+    if (['recover','observe','verify-live'].includes(payload.mode) && ['live rollout','recovery health','verify live roster value','voice notes off'].includes(reply.error)) {
       const seen=['absent','Deployed','Staged','Unknown','Partial','unrecognized'].includes(reply.status)?reply.status:'unconfirmed';
       failure.remote='Observed roster: '+seen+(positive(reply.version)?' on release '+reply.version:'')+
         ({ 'recovery health':'. Health verification failed.', 'verify live roster value':'. Live value or snapshot verification failed.',
-          'live rollout':'. Release or inventory verification failed.' }[reply.error]);
+          'live rollout':'. Release or inventory verification failed.', 'voice notes off':'. '+voiceOff }[reply.error]);
     } else if (!importing && !deploying && !rollingBack && ['Unknown','Partial','unrecognized'].includes(reply.status)) {
       failure.remote='Fly reports roster status '+reply.status+'. This command made no remote change.';
     }
     throw stopped;
   }
+  // Replies of commands that end on the health check carry its audio field: on,
+  // unchecked, or null where recovery skips health for a staged roster.
+  const observed=['audio','otherSecrets','receipt','status','version'];
   const fields={
-    rollback:['receipt','version'],stage:['receipt','staged','version'],activate:['deployed','version'],rehearse:['rehearsed','version']
+    rollback:['audio','receipt','version'],stage:['receipt','staged','version'],activate:['audio','deployed','version'],rehearse:['rehearsed','version'],
+    recover:observed,observe:observed,'verify-live':observed
   };
   const reserving=payload.attempt && ['inspect','staged','prepare-rollback'].includes(payload.mode);
   const expected=reserving?['lockId','otherSecrets','receipt','status','version']:
     fields[payload.mode] || ['otherSecrets','receipt','status','version'];
   assert.deepEqual(Object.keys(reply).sort(),expected);
   if (reserving) assert(validID(reply.lockId));
+  if (expected.includes('audio')) assert(['on','unchecked'].includes(reply.audio) || (expected===observed && reply.audio===null && reply.status==='Staged'));
   return reply;
 }
 
@@ -164,8 +181,8 @@ function persist(file,bytes,directoryFd,onRename) {
   } finally { fs.rmSync(tmp,{force:true}); }
 }
 
-function add(previous,request,excluded) {
-  const rows=[...previous,request];
+// Labels, device ids, exchange keys and grants are unique; no grant is the pilot's.
+function checkRows(rows,excluded) {
   assert(rows.length<=most);
   const labels=new Set();
   const unique=new Set([excluded]);
@@ -181,20 +198,86 @@ function add(previous,request,excluded) {
   return rows;
 }
 
-// The TEALE_AUDIO_PIN value for a roster.
-function secret(pinId,rows) {
-  return {pin_id:pinId,requesters:rows.map(row=>({device_id:row.from.deviceID,grant_sha256:row.digest}))};
+function add(previous,request,excluded) {
+  return checkRows([...previous,request],excluded);
 }
 
-function display(rows,pinId,showValue) {
-  const value=JSON.stringify(secret(pinId,rows));
+// A batch: every request appended in order through add, so its checks and
+// the cap hold for each. at(index) runs before each one.
+function addAll(previous,requests,excluded,at=()=>{}) {
+  let rows=previous;
+  requests.forEach((request,index)=>{
+    at(index);
+    rows=add(rows,request,excluded);
+  });
+  return rows;
+}
+
+// The TEALE_AUDIO_PIN value for a roster. qwen_suppliers only when the
+// shared Qwen list has entries, so a roster without one keeps today's bytes.
+function secret(pinId,rows,suppliers=[]) {
+  const value={pin_id:pinId,requesters:rows.map(row=>({device_id:row.from.deviceID,grant_sha256:row.digest}))};
+  if (suppliers.length) value.qwen_suppliers=suppliers.map(entry=>({supplier_id:entry.supplier_id,supplier_public_hex:entry.supplier_public_hex}));
+  return value;
+}
+
+// A receipt or record without qwenSuppliers has no shared Qwen list.
+const listOf=record=>record.qwenSuppliers || [];
+const withList=suppliers=>suppliers.length?{qwenSuppliers:suppliers}:{};
+
+// A batch manifest: 1 to 32 entries {label, fingerprint, request}, each request
+// path relative to the manifest's folder. The requests open later, as one box's.
+function readManifest(file) {
+  stage='manifest';
+  const folder=path.dirname(path.resolve(file));
+  const entries=JSON.parse(packets.read(file,undefined,16384));
+  assert(Array.isArray(entries) && entries.length>=1 && entries.length<=32);
+  return entries.map((entry,index)=>{
+    stage='manifest: entry '+(index+1);
+    assert(entry && typeof entry==='object' && !Array.isArray(entry));
+    assert.deepEqual(Object.keys(entry).sort(),['fingerprint','label','request']);
+    assert(text(entry.request) && !path.isAbsolute(entry.request));
+    return {label:entry.label,fingerprint:entry.fingerprint,request:path.resolve(folder,entry.request)};
+  });
+}
+
+// The configured Qwen Macs as the settings list them. Each is one active,
+// serving, exit-free member of that name on Teale's fleet; its exchange key is
+// the one the gateway matches. Counting the supplier, at most four Macs, each
+// with its own key, none of them a requester. The owner account is not checked.
+function resolveSuppliers(config,authority,rows) {
+  const fleet=allowedNodes(fs.readFileSync(fleetFile,'utf8'));
+  const named=name=>{
+    const matches=authority.members.filter(row=>row.displayName===name);
+    assert.equal(matches.length,1);
+    return matches[0];
+  };
+  const suppliers=config.qwenSuppliers.map(({name,deviceId})=>{
+    const member=named(name);
+    assert(member.deviceId===deviceId && member.nodePubkey===deviceId && member.status==='active');
+    assert(member.servesModels===true && member.offersExit===false && fleet.includes(deviceId));
+    return {supplier_id:deviceId,supplier_public_hex:packets.checkKey(member.wgPubkey)};
+  });
+  const hosts=new Map([[authority.supplier,named(config.supplier.name).wgPubkey]]);
+  for (const entry of suppliers) {
+    assert(!rows.some(row=>row.from.deviceID===entry.supplier_id));
+    assert([undefined,entry.supplier_public_hex].includes(hosts.get(entry.supplier_id)));
+    hosts.set(entry.supplier_id,entry.supplier_public_hex);
+  }
+  assert(hosts.size<=4 && new Set(hosts.values()).size===hosts.size);
+  assert(new Set(suppliers.map(entry=>entry.supplier_public_hex)).size===suppliers.length);
+  return suppliers;
+}
+
+function display(rows,pinId,showValue,suppliers) {
+  const value=JSON.stringify(secret(pinId,rows,suppliers));
   console.log(rows.map(row=>packets.checkLabel(row.label)).join(' '));
   console.log(showValue?value:'SHA-256 '+crypto.createHash('sha256').update(value).digest('hex'));
 }
 
 function showPending(intent,archived) {
   if (intent.mode==='rollback' && intent.rollback===null) console.log('Intended roster: absent.');
-  else display(intent.rows,intent.pinId,false);
+  else display(intent.rows,intent.pinId,false,listOf(intent));
   console.log((archived?'Archived ':'Pending ')+intent.mode+' from release '+intent.before.version+'.');
   console.log('Recorded roster:',intent.before.status,'on release',intent.before.version+'.');
   if (intent.mode==='activate') console.log('Staged receipt: node roster.cjs show '+intent.before.receipt);
@@ -224,6 +307,7 @@ function verifyRecovery(intent,current,rollbackArg,opened) {
     const receipt=opened(current.receipt);
     assert.equal(receipt.pinId,intent.pinId);
     assert.deepEqual(receipt.rows,intent.rows);
+    assert.deepEqual(listOf(receipt),listOf(intent));
     assert.equal(receipt.merge,intent.merge);
     assert.equal(receipt.version,intent.before.version);
     if (intent.mode==='activate') assert.equal(current.receipt,intent.before.receipt);
@@ -233,14 +317,18 @@ function verifyRecovery(intent,current,rollbackArg,opened) {
 
 async function run() {
   const args=process.argv.slice(2);
-  const [mode,label,fingerprint,file,merge,version]=args;
+  const [mode,label,fingerprint,file]=args;
   const changing=mode==='stage' || mode==='activate';
+  // stage|activate takes <label> <fingerprint> <request>, --batch <manifest> or
+  // --suppliers, then <main-sha> <release>. A label never starts with a dash.
+  const form=changing && label==='--batch'?'batch':changing && label==='--suppliers'?'suppliers':'box';
+  const [merge,version]=args.slice({box:4,batch:3,suppliers:2}[form]);
   const rollbackMode=mode==='rollback';
   const verified=mode==='recover' && label==='--verified-live';
   let liveProof;
   const attempt=changing || rollbackMode?crypto.randomUUID():undefined;
   if (changing) {
-    assert(args.length===6 && /^[0-9a-f]{40}$/.test(merge));
+    assert(args.length==={box:6,batch:5,suppliers:4}[form] && /^[0-9a-f]{40}$/.test(merge));
     assert(/^[1-9][0-9]*$/.test(version) && positive(Number(version)));
   } else if (mode==='show') {
     assert(args.length===2 || (args.length===3 && fingerprint==='--show-value'));
@@ -273,7 +361,7 @@ async function run() {
   if (mode==='show') {
     stage='open receipt';
     const receipt=opened(label);
-    display(receipt.rows,receipt.pinId,args.length===3);
+    display(receipt.rows,receipt.pinId,args.length===3,listOf(receipt));
     return;
   }
 
@@ -309,7 +397,7 @@ async function run() {
       failure.record='Pending record archived, directory flush unconfirmed.';
       failure.next=pendingCommand+' '+id;
       fs.fsyncSync(fd);
-      console.log('Pending record cleared. Observed roster:',current.status,'on release',current.version);
+      console.log('Pending record cleared. Observed roster:',current.status,'on release',current.version+(current.audio==='unchecked'?'.'+unchecked(current):''));
       console.log('Archived attempt: '+pendingCommand+' '+id);
     }
     if (mode==='pending' || mode==='recover') {
@@ -322,9 +410,7 @@ async function run() {
       failure.remote='Could not confirm the current release-host state.';
       failure.next=recoverCommand;
       const rollback=intent.rollbackAttempt?intent.rollbackAttempt.target:intent.rollback;
-      const target=rollback===null?'absent':rollback;
-      let rollbackNext=target?'node roster.cjs rollback '+target:
-        'Identify the previous receipt in operator records, then run node roster.cjs rollback with that receipt or absent.';
+      let rollbackNext=rollbackCommand(rollback);
       stage='reconcile pending receipt';
       let current;
       try {
@@ -339,11 +425,12 @@ async function run() {
           assert.equal(source.pinId,intent.pinId);
           if (!intent.rollbackAttempt && intent.mode==='activate' && liveProof.sourceReceipt===intent.before.receipt) {
             assert.deepEqual(source.rows,intent.rows);
+            assert.deepEqual(listOf(source),listOf(intent));
             assert.equal(source.merge,intent.merge);
             assert.equal(source.version,intent.before.version);
           }
           request={mode:'verify-live',lockId:intent.before.lockId,receipt:liveProof.observedReceipt,version:liveProof.version,otherSecrets:intent.before.otherSecrets,
-            valueHash:packets.digest(Buffer.from(JSON.stringify(secret(source.pinId,source.rows))))};
+            valueHash:packets.digest(Buffer.from(JSON.stringify(secret(source.pinId,source.rows,listOf(source)))))};
         }
         current=checkSnapshot(await remote(config.release,request));
         failure.remote='Observed roster: '+current.status+' on release '+current.version+
@@ -362,7 +449,7 @@ async function run() {
           const dest=receiptFile(current.receipt);
           if (fs.existsSync(dest)) {
             const prior=opened(current.receipt);
-            assert.deepEqual(secret(prior.pinId,prior.rows),secret(source.pinId,source.rows));
+            assert.deepEqual(secret(prior.pinId,prior.rows,listOf(prior)),secret(source.pinId,source.rows,listOf(source)));
           }
           persist(dest,seal({...source,receipt:current.receipt}),fd,()=>{
             failure.record='Verified live receipt written. Sealed pending record retained.';
@@ -396,7 +483,7 @@ async function run() {
           failure.remote+=' '+why;
           if (why.startsWith('No matching') || verified) failure.next=rollbackNext;
         }
-        if (stage==='recovery health' || stage==='verify live roster value') failure.next=rollbackNext;
+        if (['recovery health','verify live roster value','voice notes off'].includes(stage)) failure.next=rollbackNext;
         if (stage==='live rollout') failure.remote+=' Wait for a stable release and retry recovery.';
         needsLegacyRecovery(intent);
         if (mode!=='pending') throw error;
@@ -431,7 +518,8 @@ async function run() {
       const source=target?opened(target):null;
       if (source) assert.equal(source.pinId,pinId);
       const rows=source?source.rows:[];
-      const intent=existing || {mode,app,before:current,pinId,rows,rollback:target};
+      const suppliers=source?listOf(source):[];
+      const intent=existing || {mode,app,before:current,pinId,rows,rollback:target,...withList(suppliers)};
       intent.rollbackAttempt={attempt,target};
       persist(pendingFile,seal(intent),fd,()=>{
         failure.record='Pending rollback record written, directory flush unconfirmed.';
@@ -439,17 +527,17 @@ async function run() {
       });
       failure.record='Sealed pending record retained.';
       stage='rollback response';
-      const result=await remote(config.release,{mode,attempt,target,reimport:fingerprint==='--reimport',config:secret(pinId,rows),...current});
+      const result=await remote(config.release,{mode,attempt,target,reimport:fingerprint==='--reimport',config:secret(pinId,rows,suppliers),...current});
       assert(positive(result.version) && result.version>=current.version);
       if (target===null) assert.equal(result.receipt,null);
       else packets.checkKey(result.receipt);
       // A rollback can itself be interrupted. Keep the original evidence until
       // a separate locked recovery verifies the restored value and its receipt.
       if (result.receipt===target) {
-        console.log('Rollback checked on release',result.version+'. Pending record retained.');
+        console.log('Rollback checked on release',result.version+'. Pending record retained.'+unchecked(result));
         console.log('Next: '+recoverCommand);
       } else {
-        console.log('Rollback deploy completed on release',result.version+'. The live value needs verification. Pending record retained.');
+        console.log('Rollback deploy completed on release',result.version+'. The live value needs verification. Pending record retained.'+unchecked(result));
         console.log('Next: '+recoverCommand+' --verified-live '+target+' '+result.receipt+' '+result.version);
       }
       return;
@@ -460,13 +548,15 @@ async function run() {
       failure.next='node roster.cjs pending';
       throw Error('pending');
     }
+    const entries=form==='batch'?readManifest(fingerprint):undefined;
     const excluded=packets.checkKey(packets.read(config.pilotVerifierFile,0o600).toString().trim());
     stage='roster';
     const authority=await inventory(config);
     const current=checkSnapshot(await remote(config.release,{mode:mode==='activate'?'staged':'inspect',attempt}));
-    assert(mode==='activate'?current.status==='Staged':['Deployed','absent'].includes(current.status));
+    assert(mode==='activate'?current.status==='Staged':form==='suppliers'?current.status==='Deployed':['Deployed','absent'].includes(current.status));
     let previous=[];
     let rollback=current.receipt;
+    let base=null;
     if (current.receipt) {
       const state=current.status==='Staged'?'staged':'deployed';
       failure.remote='Roster is '+state+' on release '+current.version+'. This command made no remote change.';
@@ -484,20 +574,44 @@ async function run() {
         failure.record='Completed staging receipt retained. No activation record written.';
       }
       previous=receipt.rows;
+      base=receipt;
     }
     const random=()=>crypto.randomBytes(32).toString('hex');
-    const request=mode==='rehearse'?{label:'rehearsal-'+crypto.randomBytes(4).toString('hex'),from:{deviceID:random(),wgPubkey:random()},digest:random()}:getRequest(keys,file,label,fingerprint,config.network);
-    if (mode==='activate') assert.deepEqual(previous.pop(),request);
-    const rows=add(previous,request,excluded);
+    // In a batch the Stopped at line names the manifest entry or row that failed.
+    const at=index=>{ if (entries) stage='roster: entry '+(index+1); };
+    const requests=mode==='rehearse'?[{label:'rehearsal-'+crypto.randomBytes(4).toString('hex'),from:{deviceID:random(),wgPubkey:random()},digest:random()}]:
+      form==='batch'?entries.map((entry,index)=>{at(index); return getRequest(keys,entry.request,entry.label,entry.fingerprint,config.network);}):
+      form==='box'?[getRequest(keys,file,label,fingerprint,config.network)]:[];
+    stage='roster';
+    if (mode==='activate') {
+      // The staged receipt records how many rows its stage added; a box stage none.
+      assert.equal(base.added,{box:undefined,batch:requests.length,suppliers:0}[form]);
+      assert.deepEqual(form==='box'?[previous.pop()]:previous.splice(previous.length-requests.length),requests);
+    }
+    if (form==='suppliers') assert(previous.length>0);
+    const rows=form==='suppliers'?checkRows(previous,excluded):addAll(previous,requests,excluded,at);
+    // The live list carries over; activate deploys the staged one.
+    let suppliers=base?listOf(base):[];
+    if (form==='suppliers') {
+      stage='qwen suppliers';
+      const resolved=resolveSuppliers(config,authority,rows);
+      if (mode==='stage') assert.notDeepEqual(resolved,suppliers);
+      else assert.deepEqual(resolved,suppliers);
+      suppliers=resolved;
+    }
+    stage='roster';
     if (changing) {
       assert.equal(current.version,Number(version));
       stage='verify every active device';
-      for (const row of rows) await processRequest('verify',keys,authority,row);
+      for (const row of rows) {
+        if (entries) stage='verify every active device: '+row.label;
+        await processRequest('verify',keys,authority,row);
+      }
     }
     const pinId=authority.pinId;
     if (mode==='rehearse') {
       stage='rehearsal';
-      const result=await remote(config.release,{mode,config:secret(pinId,rows),...current});
+      const result=await remote(config.release,{mode,config:secret(pinId,rows,suppliers),...current});
       assert(result.rehearsed===true && result.version===current.version);
       console.log('Rehearsed against release',current.version,'with disposable input. No changes.');
       return;
@@ -505,7 +619,7 @@ async function run() {
 
     stage='write pending receipt';
     const receiptState=mode==='activate'?'Completed staging receipt retained.':'No new completed receipt.';
-    persist(pendingFile,seal({mode,app,before:current,pinId,rows,merge,rollback,attempt}),fd,()=>{
+    persist(pendingFile,seal({mode,app,before:current,pinId,rows,merge,rollback,attempt,...withList(suppliers)}),fd,()=>{
       failure.record='Pending record written, directory flush unconfirmed. '+receiptState;
       failure.next='node roster.cjs recover';
     });
@@ -513,8 +627,9 @@ async function run() {
     stage='release response';
     let result;
     try {
-      result=await remote(config.release,{mode,attempt,config:secret(pinId,rows),merge,...current});
+      result=await remote(config.release,{mode,attempt,config:secret(pinId,rows,suppliers),merge,...current});
     } catch (error) {
+      if (stage==='voice notes off') failure.next=rollbackCommand(rollback);
       if (error.beforeMutation===true) {
         // A valid release error explicitly said it never called import/deploy.
         failure.next='node roster.cjs recover';
@@ -534,9 +649,10 @@ async function run() {
       const target=receiptFile(receipt);
       if (fs.existsSync(target)) {
         const earlier=opened(receipt);
-        assert.deepEqual(secret(earlier.pinId,earlier.rows),secret(pinId,rows));
+        assert.deepEqual(secret(earlier.pinId,earlier.rows,listOf(earlier)),secret(pinId,rows,suppliers));
       }
-      persist(target,seal({receipt,pinId,rows,merge,version:current.version,previousReceipt:current.receipt}),fd,()=>{
+      const added=form==='box'?{}:{added:requests.length};
+      persist(target,seal({receipt,pinId,rows,merge,version:current.version,previousReceipt:current.receipt,...added,...withList(suppliers)}),fd,()=>{
         failure.record='Sealed pending record retained. Completed receipt written, directory flush unconfirmed.';
       });
       failure.record='Sealed pending record and completed staging receipt recorded.';
@@ -551,12 +667,13 @@ async function run() {
     failure.record='Completed staging receipt retained. Pending record removed, directory flush unconfirmed.';
     failure.next='flyctl secrets list -a '+app+' --json';
     fs.fsyncSync(fd);
-    if (mode==='stage') console.log('PIN configuration staged only. Retained',previous.length,'existing requesters.');
-    else console.log('Private roster deployed on healthy release',result.version,'with pilot intact. Synthetic check still required.');
+    if (mode==='stage') console.log('PIN configuration staged only. Retained',previous.length,'existing requesters.'+
+      {box:'',batch:' Added '+requests.length+'.',suppliers:' Qwen suppliers: '+suppliers.length+'.'}[form]);
+    else console.log('Private roster deployed on healthy release',result.version,'with pilot intact. Synthetic check still required.'+unchecked(result));
   } finally { fs.closeSync(fd); }
 }
 
-module.exports={add,secret};
+module.exports={add,addAll,secret};
 if (require.main===module) {
   for (const [signal,code] of [['SIGINT',130],['SIGHUP',129],['SIGTERM',143]]) {
     process.once(signal,()=>{
