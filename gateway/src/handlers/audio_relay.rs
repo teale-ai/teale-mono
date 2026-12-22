@@ -1,4 +1,4 @@
-use super::audio_http::{Access, AudioGrant, AudioGrants};
+use super::audio_http::{Access, AudioGrant, AudioGrants, AudioPeer};
 use crate::audio::Limits;
 #[path = "audio_pool.rs"]
 pub(crate) mod pool;
@@ -8,7 +8,7 @@ use crate::db::DbPool;
 use crate::state::AppState;
 use crate::{registry::Registry, relay_client::RelayHandle, scheduler::Scheduler};
 use axum::{Extension, Router};
-use pool::{Eligible, Pool, Route, Supplier};
+use pool::{Eligible, Pool, QwenFirst, Route, Supplier};
 use pool_config::{decode, PinSettings, SupplierPin};
 use serde::Deserialize;
 use std::collections::HashMap;
@@ -85,17 +85,17 @@ fn expiry(unix: u64, now: SystemTime) -> anyhow::Result<Instant> {
 }
 
 /// One service's note semaphore and relay session cap, from its own routes
-/// alone: Qwen routes never change Whisper's, which stay as before them.
+/// alone: explicit Qwen routes never change Whisper's. Automatic notes are
+/// pooled over every host they may reach, the shared Qwen list included.
 fn limits(config: Option<&PinSettings>, service: Service) -> Limits {
-    let pooled = config.is_some_and(|c| match service {
-        Service::Whisper => c
-            .requesters
-            .iter()
-            .any(|r| !r.fallback_suppliers.is_empty()),
-        Service::QwenMandarin => c
-            .qwen_mandarin_requesters
-            .iter()
-            .any(|r| r.suppliers.len() > 1),
+    let pooled = config.is_some_and(|c| match service.profile() {
+        Service::Whisper => c.automatic_hosts > 1,
+        _ => {
+            c.qwen_suppliers.len() > 1
+                || c.qwen_mandarin_requesters
+                    .iter()
+                    .any(|r| r.suppliers.len() > 1)
+        }
     });
     Limits {
         per_supplier: config.map_or(1, |c| c.per_supplier_limit),
@@ -156,9 +156,9 @@ pub(crate) fn configured_grants(
         .transpose()?;
     let whisper_limits = limits(config.as_ref(), Service::Whisper);
     let qwen_limits = limits(config.as_ref(), Service::QwenMandarin);
-    let sized = |service| match service {
+    let sized = |service: Service| match service.profile() {
         Service::Whisper => whisper_limits,
-        Service::QwenMandarin => qwen_limits,
+        _ => qwen_limits,
     };
     let pool = Arc::new(Pool {
         registry: registry.clone(),
@@ -179,9 +179,15 @@ pub(crate) fn configured_grants(
     } else {
         expires?
     };
-    let mut policies = vec![(verifier, Access::Pilot(pilot_deadline), Arc::new(pilot))];
+    let mut policies = vec![(
+        verifier,
+        Access::Pilot(pilot_deadline),
+        Arc::new(pilot),
+        None,
+    )];
     if let Some(config) = config {
         let db = db.ok_or_else(|| anyhow::anyhow!("missing PIN database"))?;
+        let shared = config.qwen_suppliers;
         let whisper = config.requesters.into_iter().map(|r| {
             let pins = std::iter::once(primary.clone())
                 .chain(r.fallback_suppliers)
@@ -198,6 +204,18 @@ pub(crate) fn configured_grants(
         });
         for (service, requester, grant_sha256, pins) in whisper.chain(qwen) {
             let digest = decode(&grant_sha256)?;
+            // An automatic note asks the shared Qwen list first.
+            let automatic = (service == Service::Whisper && !shared.is_empty())
+                .then(|| {
+                    anyhow::Ok(Route {
+                        service: Service::QwenAuto,
+                        limits: qwen_limits,
+                        pool: pool.clone(),
+                        suppliers: shared.iter().map(supplier).collect::<anyhow::Result<_>>()?,
+                        eligible: member(db, &config.pin_id, requester.clone(), &shared),
+                    })
+                })
+                .transpose()?;
             let route = Arc::new(Route {
                 service,
                 limits: sized(service),
@@ -207,13 +225,18 @@ pub(crate) fn configured_grants(
             });
             let check = route.clone();
             let access = Access::Member(Arc::new(move || check.any_eligible()));
-            policies.push((digest, access, route));
+            policies.push((digest, access, route, automatic));
         }
     }
     // All trust material, at startup, including equivalent key encodings.
     pool::validate(
         &pool.identity,
-        policies.iter().flat_map(|(_, _, route)| &route.suppliers),
+        policies.iter().flat_map(|(_, _, route, automatic)| {
+            route
+                .suppliers
+                .iter()
+                .chain(automatic.iter().flat_map(|qwen| &qwen.suppliers))
+        }),
     )?;
     let (revoke, lifetime) = watch::channel(());
     let (revoke_qwen, qwen_lifetime) = watch::channel(());
@@ -221,18 +244,27 @@ pub(crate) fn configured_grants(
     let qwen_slot = Arc::new(Semaphore::new(qwen_limits.total));
     let grants = policies
         .into_iter()
-        .map(|(verifier, access, peer)| {
-            let (slot, lifetime) = match peer.service {
+        .map(|(verifier, access, route, automatic)| {
+            let (slot, lifetime) = match route.service.profile() {
                 Service::Whisper => (&whisper_slot, &lifetime),
-                Service::QwenMandarin => (&qwen_slot, &qwen_lifetime),
+                _ => (&qwen_slot, &qwen_lifetime),
             };
-            let pilot_slot = (peer.limits.total > 1 && matches!(&access, Access::Pilot(_)))
+            let pilot_slot = (route.limits.total > 1 && matches!(&access, Access::Pilot(_)))
                 .then(|| Arc::new(Semaphore::new(1)));
+            let (task, model) = (route.service.task(), route.service.grant_model());
+            let peer: Arc<dyn AudioPeer> = match automatic {
+                Some(qwen) => Arc::new(QwenFirst {
+                    qwen,
+                    whisper: route,
+                    switch: qwen_lifetime.clone(),
+                }),
+                None => route,
+            };
             Arc::new(AudioGrant {
                 verifier,
                 scope: "audio-transcription".into(),
-                task: peer.service.task().into(),
-                model: peer.service.grant_model().into(),
+                task: task.into(),
+                model: model.into(),
                 max_cost: 0,
                 access,
                 lifetime: lifetime.clone(),
@@ -453,5 +485,43 @@ mod tests {
             permits,
             [(1, None), (1, None), (1, None), (Limits::MAX_ACTIVE, None)]
         );
+    }
+
+    #[tokio::test]
+    async fn the_shared_qwen_list_pools_automatic_notes_over_every_host_they_reach() {
+        use teale_protocol::audio::{QWEN_TASK, TASK};
+        let v1 = |permits, pilot| (TASK.to_string(), permits, pilot);
+        let shared = |backups: &[u8], explicit: &[u8], list: &[u8]| {
+            let mut config = private(backups, explicit);
+            config["qwen_suppliers"] =
+                serde_json::json!(list.iter().map(|&s| supplier(s)).collect::<Vec<_>>());
+            sizes(Some(config))
+        };
+        let alone = vec![v1(1, None); 3];
+        let pooled = vec![v1(2, Some(1)), v1(2, None), v1(2, None)];
+        // The primary alone in the list: one host, as before.
+        assert_eq!(shared(&[], &[], &[0x11]), (alone.clone(), [(1, 1), (1, 1)]));
+        assert_eq!(shared(&[], &[], &[]), (alone, [(1, 1), (1, 1)]));
+        // Another Mac: automatic notes pool; one Qwen session.
+        assert_eq!(
+            shared(&[], &[], &[0x23]),
+            (pooled.clone(), [(1, 2), (1, 1)])
+        );
+        assert_eq!(
+            shared(&[0x22], &[], &[0x22]),
+            (pooled.clone(), [(1, 2), (1, 1)])
+        );
+        // Two list entries pool the Qwen sessions too.
+        assert_eq!(
+            shared(&[], &[], &[0x23, 0x11]),
+            (pooled.clone(), [(1, 2), (1, 2)])
+        );
+        // An explicit route's own Mac does not pool automatic notes.
+        let mut grants = vec![v1(1, None); 3];
+        grants.push((QWEN_TASK.to_string(), 1, None));
+        assert_eq!(shared(&[], &[0x24], &[0x11]), (grants, [(1, 1), (1, 1)]));
+        let mut grants = pooled;
+        grants.push((QWEN_TASK.to_string(), 1, None));
+        assert_eq!(shared(&[], &[0x24], &[0x23]), (grants, [(1, 2), (1, 1)]));
     }
 }

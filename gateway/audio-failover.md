@@ -43,7 +43,7 @@ The gateway requests automatic transcription in any language the model detects. 
 
 The gateway turns each carriage return, line feed, tab, line separator and paragraph separator into one space. It keeps a zero-width joiner or non-joiner only when the characters immediately before and after it are both alphanumeric. It drops joiners elsewhere and all other control and format characters. When it drops one or more of these characters from a window, it logs `audio transcript: invisible characters removed` once, with no fields.
 
-The gateway trims whitespace at both ends of each window. A window left empty contributes neither text nor a language. The gateway joins the remaining windows in order with one space. The limits are 16,768 bytes per window before cleaning and 1,048,576 bytes for the joined note.
+The gateway trims whitespace at both ends of each window. A window left empty contributes neither text nor a language. The gateway joins the remaining windows in order with one space, except in a PIN that lists `qwen_suppliers` (below). The limits are 16,768 bytes per window before cleaning and 1,048,576 bytes for the joined note.
 
 Only one result per segment enters the note, in segment order. A later terminal failure discards partial text. A new HTTP submission is a new note. The gateway and relay remain shared availability dependencies.
 
@@ -79,6 +79,45 @@ Asks run one at a time under the same note admission and cost limit. The first r
 
 Count `audio empty window: asking again` for the number of additional asks sent. Count `audio empty window: recovered text` for the number of initially empty windows that yielded text on a later ask. A window can generate two ask lines and at most one recovery line. Both messages have fixed text and no fields.
 
+## Qwen first for every voice note
+
+An optional `qwen_suppliers` array in `TEALE_AUDIO_PIN` lists Qwen Macs, in order, that every requester's ordinary voice note asks first, in any language. It is shared by all `requesters` entries and is not itself a requester. The pilot credential never uses it. Without the array, or with an empty array, nothing changes: every note is routed, joined and logged as before.
+
+```json
+{
+  "pin_id": "00000000-0000-4000-8000-000000000001",
+  "requesters": [
+    {
+      "device_id": "3333333333333333333333333333333333333333333333333333333333333333",
+      "grant_sha256": "4444444444444444444444444444444444444444444444444444444444444444"
+    }
+  ],
+  "qwen_suppliers": [
+    {
+      "supplier_id": "7777777777777777777777777777777777777777777777777777777777777777",
+      "supplier_public_hex": "8888888888888888888888888888888888888888888888888888888888888888"
+    }
+  ]
+}
+```
+
+List at most four entries, each like a `fallback_suppliers` entry and none twice. The whole-file rules still hold: one key per device across every list, at most four distinct suppliers in the file, no requester device as a supplier, no key reused. The primary and any fallback may also stand in the list with the same key. A Mac serves one audio profile at a time and its advert decides which route can use it, so an operator moves a Mac between Whisper and Qwen by restarting the app with or without `TEALE_AUDIO_PROFILE`. A Whisper route never sends Whisper audio to a Mac that advertises only Qwen; it moves on to its next supplier.
+
+For each speech window of a requester's note, the gateway asks the list in order with the language left to the model. A Mac is a candidate only when the requester is an active member of the PIN paired with it under the exact configured key, as for a fallback, and when its current advert says `"languages":["auto","zh"]`. A Mac with the older advert `["zh"]` still serves the explicit Mandarin route but never an automatic window. The failover, the single resend and the empty re-asks above apply inside this step, which gets at most 30 seconds per window.
+
+The window's result is Qwen's when it has text in one of the 30 languages the Mac may name. When Qwen hears no speech after its re-asks, the window is skipped and Whisper is not asked. When the caller is gone or the note has ended, nothing more is sent. Every other outcome asks the requester's Whisper route exactly as before, once: no candidate, every Mac busy, a lost request, the 30 seconds over, any supplier error, a refused hello, or a result with an unlisted language. Each such window logs `audio qwen window: whisper fallback`. The Qwen session is closed before Whisper is asked, and a late Qwen answer is never used.
+
+In a PIN with the list, two windows are joined with nothing between them when the character before or after the join is Han, Hiragana, Katakana, Thai, Lao, Khmer or Myanmar script, CJK punctuation (U+3000 to U+303F) or a full-width form (U+FF00 to U+FFEF); otherwise with one space. This holds whichever engine answered, so a Chinese note that Whisper answers is also joined without spaces. The explicit Mandarin route still joins its windows directly. At the end of each note with speech, the gateway logs one of `audio note: qwen`, `audio note: whisper` or `audio note: mixed`, by the engines that gave its speech windows. The reply keeps its four keys; its `language` is still the first speech window's label.
+
+Automatic notes count as pooled, two at a time, when the file lists more than one distinct supplier across the primary, the fallbacks and `qwen_suppliers`. Qwen relay sessions, explicit and automatic together, are capped at two when the list has more than one entry or an explicit route lists more than one supplier, and at one otherwise. One supplier still takes one session at a time.
+
+Switches and the way back:
+
+- `SIGUSR1` is unchanged: it ends every audio grant.
+- `SIGUSR2` ends the explicit Qwen grants and, from the same moment, sends no automatic window to Qwen until the gateway restarts. Windows already at a Qwen Mac may finish. The list, not the switch, decides how windows are joined and logged: after `SIGUSR2` a note in a PIN with the list is still joined by script and still logs `audio note: whisper`.
+- Removing `qwen_suppliers` and restarting the gateway restores the previous behaviour.
+- A Mac restarted without `TEALE_AUDIO_PROFILE` advertises Whisper again; the gateway needs no change.
+
 ## Verify and roll back
 
 Run the following commands from the monorepo in the dependency-equipped gateway development environment. The routing tests use in-process relay events, an in-memory PIN database, synthetic PCM, and disposable identities.
@@ -89,4 +128,4 @@ cargo test --locked -p teale-gateway --lib audio_dispatch
 cargo test --locked -p teale-gateway --lib audio_relay
 ```
 
-Set `empty_reasks` to 0 to accept the first empty result. To restore the single-supplier route, remove every `fallback_suppliers` array and the optional `per_supplier_limit`, then restart the gateway with its original configuration. The resend has no setting: with the original configuration a lost request is still resent once, to the same supplier. Only an older gateway build removes it. For immediate grant revocation, the existing Unix `SIGUSR1` handler revokes audio grants in the running process. Restarting recreates grants from configuration, so remove or rotate revoked credentials before restart. An older gateway requires the original field set.
+Set `empty_reasks` to 0 to accept the first empty result. To restore the single-supplier route, remove every `fallback_suppliers` array and the optional `per_supplier_limit`, then restart the gateway with its original configuration. The resend has no setting: with the original configuration a lost request is still resent once, to the same supplier. Only an older gateway build removes it. For immediate grant revocation, the existing Unix `SIGUSR1` handler revokes audio grants in the running process, and `SIGUSR2` the Qwen use alone, as described above. Restarting recreates grants from configuration, so remove or rotate revoked credentials before restart. An older gateway requires the original field set.

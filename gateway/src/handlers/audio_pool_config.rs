@@ -21,8 +21,14 @@ pub(super) struct PinSettings {
     pub requesters: Vec<Requester>,
     #[serde(default)]
     pub qwen_mandarin_requesters: Vec<QwenRequester>,
+    /// The Qwen Macs every requester's automatic note asks first, in order.
+    #[serde(default)]
+    pub qwen_suppliers: Vec<SupplierPin>,
     #[serde(default = "one")]
     pub per_supplier_limit: usize,
+    /// Distinct hosts across the primary, the fallbacks and `qwen_suppliers`.
+    #[serde(skip)]
+    pub automatic_hosts: usize,
 }
 
 fn one() -> usize {
@@ -62,7 +68,7 @@ impl PinSettings {
             raw.len() <= 128 * 1024,
             "private audio configuration too large"
         );
-        let config: Self = serde_json::from_slice(raw)
+        let mut config: Self = serde_json::from_slice(raw)
             .map_err(|_| anyhow::anyhow!("invalid private audio configuration"))?;
         anyhow::ensure!(uuid::Uuid::parse_str(&config.pin_id)?.to_string() == config.pin_id);
         anyhow::ensure!(
@@ -81,6 +87,16 @@ impl PinSettings {
             .qwen_mandarin_requesters
             .iter()
             .map(|r| (true, &r.device_id, &r.grant_sha256, &r.suppliers));
+        let mut automatic = HashSet::from([primary_id]);
+        let mut pin = |route: &mut HashSet<[u8; 32]>, backup: &SupplierPin| {
+            let id = decode(&backup.supplier_id)?;
+            let key = decode(&backup.supplier_public_hex)?;
+            anyhow::ensure!(backup.supplier_id == hex::encode(id) && route.insert(id));
+            anyhow::ensure!(backup.supplier_public_hex == hex::encode(key));
+            anyhow::ensure!(hosts.insert(id, key).is_none_or(|old| old == key));
+            anyhow::ensure!(hosts.len() <= MAX_SUPPLIERS);
+            Ok(id)
+        };
         for (explicit, device_id, grant_sha256, suppliers) in whisper.chain(qwen) {
             let device = decode(device_id)?;
             anyhow::ensure!(
@@ -95,18 +111,23 @@ impl PinSettings {
                 HashSet::from([primary_id])
             };
             for backup in suppliers {
-                let id = decode(&backup.supplier_id)?;
-                let key = decode(&backup.supplier_public_hex)?;
-                anyhow::ensure!(backup.supplier_id == hex::encode(id) && route.insert(id));
-                anyhow::ensure!(backup.supplier_public_hex == hex::encode(key));
-                anyhow::ensure!(hosts.insert(id, key).is_none_or(|old| old == key));
-                anyhow::ensure!(hosts.len() <= MAX_SUPPLIERS);
+                let id = pin(&mut route, backup)?;
+                if !explicit {
+                    automatic.insert(id);
+                }
             }
+        }
+        // Not a requester's route: a primary or fallback may stand here too.
+        anyhow::ensure!(config.qwen_suppliers.len() <= MAX_SUPPLIERS);
+        let mut shared = HashSet::new();
+        for supplier in &config.qwen_suppliers {
+            automatic.insert(pin(&mut shared, supplier)?);
         }
         anyhow::ensure!(policies
             .iter()
             .all(|(_, device)| !hosts.contains_key(device)));
         anyhow::ensure!(hosts.values().collect::<HashSet<_>>().len() == hosts.len());
+        config.automatic_hosts = automatic.len();
         Ok(config)
     }
 }
@@ -228,5 +249,119 @@ mod tests {
             assert!(parse(&config).is_err());
         }
         assert!(PinSettings::parse(&vec![b' '; 128 * 1024 + 1], [0xcc; 32], &primary()).is_err());
+    }
+
+    fn ids(pins: &[SupplierPin]) -> Vec<String> {
+        pins.iter().map(|s| s.supplier_id.clone()).collect()
+    }
+
+    #[test]
+    fn the_shared_qwen_list_parses_in_order_and_joins_the_whole_file_rules() {
+        // Today's file: no field, or an empty list, parse alike.
+        let mut empty = settings();
+        empty["qwen_suppliers"] = json!([]);
+        for config in [parse(&settings()).unwrap(), parse(&empty).unwrap()] {
+            assert!(config.qwen_suppliers.is_empty());
+            assert_eq!(config.per_supplier_limit, 1);
+            assert_eq!(config.pin_id, "00000000-0000-4000-8000-000000000001");
+            let requesters: Vec<_> = config
+                .requesters
+                .iter()
+                .map(|r| r.device_id.clone())
+                .collect();
+            assert_eq!(requesters, ["33".repeat(32), "99".repeat(32)]);
+            assert_eq!(
+                ids(&config.requesters[0].fallback_suppliers),
+                ["55".repeat(32), "77".repeat(32)]
+            );
+            assert!(config.qwen_mandarin_requesters.is_empty());
+            // The primary and the two fallbacks.
+            assert_eq!(config.automatic_hosts, 3);
+        }
+        // Hosts so far: 0x11 (primary), 0x55, 0x77.
+        let mut valid = settings();
+        valid["qwen_suppliers"] = json!([backup(0xab, 0xcd)]);
+        let config = parse(&valid).unwrap();
+        assert_eq!(ids(&config.qwen_suppliers), ["ab".repeat(32)]);
+        assert_eq!(config.automatic_hosts, 4);
+        // The primary and a fallback may stand in the list, with the same key.
+        valid["qwen_suppliers"] =
+            json!([backup(0x77, 0x88), backup(0x11, 0x22), backup(0x55, 0x66)]);
+        let config = parse(&valid).unwrap();
+        assert_eq!(
+            ids(&config.qwen_suppliers),
+            ["77".repeat(32), "11".repeat(32), "55".repeat(32)]
+        );
+        assert_eq!(config.automatic_hosts, 3);
+        valid["qwen_suppliers"] = json!([
+            backup(0x11, 0x22),
+            backup(0x55, 0x66),
+            backup(0x77, 0x88),
+            backup(0xab, 0xcd)
+        ]);
+        assert!(parse(&valid).is_ok());
+        for bad in [
+            // Five entries.
+            json!([
+                backup(0x11, 0x22),
+                backup(0x55, 0x66),
+                backup(0x77, 0x88),
+                backup(0xab, 0xcd),
+                backup(0x11, 0x22)
+            ]),
+            // A duplicate.
+            json!([backup(0xab, 0xcd), backup(0xab, 0xcd)]),
+            // A second key for a known id.
+            json!([backup(0x55, 0x67)]),
+            json!([backup(0x11, 0x23)]),
+            // A key of another host.
+            json!([backup(0xab, 0x66)]),
+            // A fifth distinct host.
+            json!([backup(0xab, 0xcd), backup(0xbc, 0xde)]),
+            // A requester device.
+            json!([backup(0x33, 0x34)]),
+            json!([backup(0x99, 0x9a)]),
+            // Malformed entries and lists.
+            json!([backup(0xab, 0)]),
+            json!([{"supplier_id":"AB".repeat(32),"supplier_public_hex":"cd".repeat(32)}]),
+            json!([{"supplier_id":"ab".repeat(32),"supplier_public_hex":"CD".repeat(32)}]),
+            json!([{"supplier_id":"ab".repeat(32)}]),
+            json!([{"supplier_id":"ab".repeat(32),"supplier_public_hex":"cd".repeat(32),"languages":["auto"]}]),
+            json!({"supplier_id":"ab".repeat(32),"supplier_public_hex":"cd".repeat(32)}),
+            Value::Null,
+        ] {
+            let mut config = settings();
+            config["qwen_suppliers"] = bad.clone();
+            assert!(parse(&config).is_err(), "{bad}");
+        }
+        // An explicit route's host counts toward the four, as for every list.
+        let mut config = settings();
+        config["qwen_mandarin_requesters"] = json!([{"device_id":"33".repeat(32), "grant_sha256":"dd".repeat(32), "suppliers":[backup(0xbc, 0xde)]}]);
+        config["qwen_suppliers"] = json!([backup(0xbc, 0xde)]);
+        assert!(parse(&config).is_ok());
+        config["qwen_suppliers"] = json!([backup(0xab, 0xcd)]);
+        assert!(parse(&config).is_err());
+    }
+
+    #[test]
+    fn the_shared_list_is_no_requester_and_does_not_count_toward_sixty_four() {
+        let requesters: Vec<_> = (0..64u8)
+            .map(|i| {
+                json!({"device_id": hex::encode([[i; 16], [0x01; 16]].concat()),
+                    "grant_sha256": hex::encode([[i; 16], [0x02; 16]].concat())})
+            })
+            .collect();
+        let mut config =
+            json!({"pin_id": "00000000-0000-4000-8000-000000000001", "requesters": requesters});
+        config["qwen_suppliers"] = json!([
+            backup(0x55, 0x66),
+            backup(0x77, 0x88),
+            backup(0xab, 0xcd),
+            backup(0x11, 0x22)
+        ]);
+        assert_eq!(parse(&config).unwrap().requesters.len(), 64);
+        config["qwen_suppliers"] = json!([]);
+        config["requesters"] = json!([]);
+        assert!(parse(&config).is_err());
     }
 }

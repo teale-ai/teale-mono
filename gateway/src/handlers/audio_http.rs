@@ -12,7 +12,10 @@ use axum::{
     Json,
 };
 use futures_util::future::poll_fn;
-use icu_properties::{props::GeneralCategory as G, CodePointMapData};
+use icu_properties::{
+    props::{GeneralCategory as G, Script},
+    CodePointMapData,
+};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
@@ -82,9 +85,22 @@ pub(crate) enum Segment {
     NoSpeech,
 }
 
+/// The engine that answered a window of a note that asks Qwen first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Engine {
+    Qwen,
+    Whisper,
+}
+
 #[async_trait]
 pub(crate) trait AudioPeer: Send + Sync {
     async fn transcribe(&self, window: AdmittedPcm<'_>) -> Result<Segment, Failure>;
+
+    /// A note's window. `None`: a peer of one engine, whose note is joined
+    /// and logged as before the shared Qwen list.
+    async fn answer(&self, window: AdmittedPcm<'_>) -> Result<(Segment, Option<Engine>), Failure> {
+        Ok((self.transcribe(window).await?, None))
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -305,12 +321,19 @@ async fn handle(mut req: Request, permit: Permit) -> Result<Response, Failure> {
         let mut note = Note::default();
         media::decode(&ogg, grant, &lifetime, &slot, &mut note).await?;
         grant.check()?;
+        let engines = note.language.is_some().then_some(note.engines);
         let response = Json(json!({
             "status": if note.language.is_some() { "ok" } else { "no_speech" },
             "text": note.text, "language": note.language, "cost": 0
         }))
         .into_response();
         grant.check()?;
+        match engines {
+            Some([true, false]) => tracing::info!("audio note: qwen"),
+            Some([false, true]) => tracing::info!("audio note: whisper"),
+            Some([true, true]) => tracing::info!("audio note: mixed"),
+            _ => (),
+        }
         Ok(response)
     };
     tokio::select! {
@@ -329,6 +352,24 @@ async fn handle(mut req: Request, permit: Permit) -> Result<Response, Failure> {
 struct Note {
     text: String,
     language: Option<String>,
+    /// Whether Qwen, then Whisper, gave a speech window of a note that asks
+    /// Qwen first.
+    engines: [bool; 2],
+}
+
+/// A character of a script written without spaces, or CJK punctuation or a
+/// full-width form: two windows meeting at one are joined directly.
+fn unspaced(ch: char) -> bool {
+    matches!(
+        CodePointMapData::<Script>::new().get(ch),
+        Script::Han
+            | Script::Hiragana
+            | Script::Katakana
+            | Script::Thai
+            | Script::Lao
+            | Script::Khmer
+            | Script::Myanmar
+    ) || matches!(ch, '\u{3000}'..='\u{303f}' | '\u{ff00}'..='\u{ffef}')
 }
 
 // Static words only: no text, ids, sizes or names.
@@ -352,9 +393,9 @@ impl Note {
         if !media::speech(pcm) {
             return Ok(());
         }
-        let segment = grant
+        let (segment, engine) = grant
             .peer
-            .transcribe(AdmittedPcm {
+            .answer(AdmittedPcm {
                 task: &grant.task,
                 model: &grant.model,
                 max_cost: grant.max_cost,
@@ -400,9 +441,16 @@ impl Note {
             return Ok(());
         }
         // Mandarin is written without spaces: a note pinned to zh joins its windows directly.
+        // A note that asks Qwen first joins them directly where either side is such a script.
         let separator = match Service::from_grant(&grant.task, &grant.model) {
             _ if self.text.is_empty() => "",
             Some(service) if service.language() == "zh" => "",
+            _ if engine.is_some()
+                && (self.text.chars().next_back().is_some_and(unspaced)
+                    || text.chars().next().is_some_and(unspaced)) =>
+            {
+                ""
+            }
             _ => " ",
         };
         if self.text.len() + separator.len() + text.len() > MAX_TEXT {
@@ -411,13 +459,18 @@ impl Note {
         self.text.push_str(separator);
         self.text.push_str(text);
         self.language.get_or_insert(language);
+        match engine {
+            Some(Engine::Qwen) => self.engines[0] = true,
+            Some(Engine::Whisper) => self.engines[1] = true,
+            None => (),
+        }
         Ok(())
     }
 }
 
 #[cfg(test)]
 pub(crate) use tests::{
-    post_qwen_note, post_short_note, submit_windows, QWEN_TEST_TOKEN, TEST_TOKEN,
+    post_long_note, post_qwen_note, post_short_note, submit_windows, QWEN_TEST_TOKEN, TEST_TOKEN,
 };
 #[cfg(test)]
 #[path = "audio_http_tests.rs"]
