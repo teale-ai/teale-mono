@@ -1143,3 +1143,263 @@ fn explicit_selection_requires_the_exact_model_and_language_together() {
         assert_eq!(parse(args), Err(Invalid));
     }
 }
+
+// ------------------------------------------------------------ a Mac account
+
+/// A temp Mac account: <base>/Users/sender/Library/Application Support/
+/// Teale/<grant>, read by the walk a Mac builds for /Users/sender.
+struct Account {
+    _dir: tempfile::TempDir,
+    base: PathBuf,
+    home: PathBuf,
+    uid: u32,
+}
+
+impl Account {
+    fn new() -> Account {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let home = base.join("Users/sender");
+        let teale = home.join("Library/Application Support/Teale");
+        std::fs::create_dir_all(&teale).unwrap();
+        for d in [
+            base.join("Users"),
+            home.clone(),
+            home.join("Library"),
+            home.join("Library/Application Support"),
+            teale.clone(),
+        ] {
+            std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let grant = teale.join(CREDENTIAL_NAME);
+        std::fs::write(&grant, format!("{}\n", fake_grant())).unwrap();
+        std::fs::set_permissions(&grant, std::fs::Permissions::from_mode(0o400)).unwrap();
+        let uid = std::fs::metadata(&base).unwrap().uid();
+        Account {
+            _dir: dir,
+            base,
+            home,
+            uid,
+        }
+    }
+
+    fn teale(&self) -> PathBuf {
+        self.home.join("Library/Application Support/Teale")
+    }
+
+    /// The walk a Mac builds for this account, started at the temp base.
+    fn walk(&self) -> CredentialWalk {
+        let mut walk = account_walk(self.uid, self.uid, b"/Users/sender").unwrap();
+        walk.base = self.base.clone();
+        walk
+    }
+
+    /// Every folder the walk checks, from the base down to Teale.
+    fn folders(&self) -> Vec<PathBuf> {
+        let home = &self.home;
+        vec![
+            self.base.clone(),
+            self.base.join("Users"),
+            home.clone(),
+            home.join("Library"),
+            home.join("Library/Application Support"),
+            self.teale(),
+        ]
+    }
+
+    fn chmod(&self, path: &Path, mode: u32) {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    fn read(&self) -> Result<Grant, Failure> {
+        read_grant(&self.walk(), Selection::Auto)
+    }
+}
+
+#[tokio::test]
+async fn a_mac_account_reads_its_own_grant_and_sends_it() {
+    let walk = account_walk(501, 501, b"/Users/sender").unwrap();
+    assert_eq!(walk.base, Path::new("/"));
+    let parts: Vec<&[u8]> = walk.dirs.iter().map(Vec::as_slice).collect();
+    let expected: [&[u8]; 5] = [
+        b"Users",
+        b"sender",
+        b"Library",
+        b"Application Support",
+        b"Teale",
+    ];
+    assert_eq!(parts, expected);
+    assert_eq!(walk.dir_owners, [0, 501]);
+    assert_eq!(walk.provisioning_group, None);
+    assert_eq!((walk.owner, walk.group), (501, None));
+
+    let account = Account::new();
+    assert_eq!(account.read().unwrap().0, fake_grant());
+    // The group is not checked: the same file under a walk that checks a
+    // group it does not have is refused, the Mac's walk reads it.
+    let gid = std::fs::metadata(account.teale().join(CREDENTIAL_NAME))
+        .unwrap()
+        .gid();
+    let mut walk = account.walk();
+    walk.group = Some(gid + 1);
+    assert_eq!(read_grant(&walk, Selection::Auto).unwrap_err(), Invalid);
+
+    // The whole exchange with the Mac walk sends that grant.
+    let audio = account.base.join("note.opus");
+    std::fs::write(&audio, TONE).unwrap();
+    let (port, server) = serve(
+        LEAF,
+        LEAF_KEY,
+        json_reply("200 OK", OK_REPLY),
+        Duration::ZERO,
+    );
+    let result = within(
+        Duration::from_secs(20),
+        exchange(
+            audio.as_os_str().as_bytes(),
+            Selection::Auto,
+            account.walk(),
+            &endpoint(port),
+            same_file,
+        ),
+    )
+    .await;
+    assert_eq!(result.unwrap().text, "Olá, tudo bem? Ação às três.");
+    let bearer = format!("Bearer {}", fake_grant());
+    let seen = server.join().unwrap().unwrap();
+    assert_eq!(seen.header("authorization"), Some(bearer.as_str()));
+
+    // The Mandarin grant is the second name in the same folder.
+    let teale = account.teale();
+    std::fs::rename(teale.join(CREDENTIAL_NAME), teale.join(QWEN_CREDENTIAL)).unwrap();
+    assert_eq!(account.read().unwrap_err(), Invalid);
+    let grant = read_grant(&account.walk(), Selection::QwenMandarin).unwrap();
+    assert_eq!(grant.0, fake_grant());
+}
+
+#[test]
+fn a_mac_folder_writable_by_group_or_others_is_refused() {
+    let account = Account::new();
+    for folder in account.folders() {
+        let mode = std::fs::metadata(&folder).unwrap().mode() & 0o7777;
+        for bad in [mode | 0o020, mode | 0o002] {
+            account.chmod(&folder, bad);
+            assert_eq!(account.read().unwrap_err(), Invalid, "{folder:?} {bad:o}");
+        }
+        account.chmod(&folder, mode);
+        assert!(account.read().is_ok(), "{folder:?}");
+    }
+    // A Mac has no provisioning mode, not even on the grant's own folder.
+    account.chmod(&account.teale(), 0o1771);
+    assert_eq!(account.read().unwrap_err(), Invalid);
+}
+
+#[test]
+fn a_mac_folder_owned_by_neither_root_nor_the_caller_is_refused() {
+    let account = Account::new();
+    // The temp tree is ours alone, so the policy's caller for the folders
+    // is someone else: no folder on the way is root's or that caller's.
+    let mut walk = account.walk();
+    walk.dir_owners = vec![0, account.uid + 1];
+    assert_eq!(read_grant(&walk, Selection::Auto).unwrap_err(), Invalid);
+    // Root may own a folder on the way: `/` is root's.
+    let root = open_path(b"/", DIR_FLAGS).unwrap();
+    assert!(check_parent(&root, &account.walk().dir_owners, None).is_ok());
+    assert_eq!(
+        check_parent(&root, &[account.uid + 1], None).unwrap_err(),
+        Invalid
+    );
+}
+
+#[test]
+fn a_link_in_place_of_the_home_folder_library_or_teale_is_refused() {
+    let account = Account::new();
+    let home = account.home.clone();
+    for folder in [home.clone(), home.join("Library"), account.teale()] {
+        let real = folder.with_file_name("real");
+        std::fs::rename(&folder, &real).unwrap();
+        symlink(&real, &folder).unwrap();
+        assert_eq!(account.read().unwrap_err(), Invalid, "{folder:?}");
+        std::fs::remove_file(&folder).unwrap();
+        std::fs::rename(&real, &folder).unwrap();
+        assert!(account.read().is_ok(), "{folder:?}");
+    }
+}
+
+#[test]
+fn a_mac_grant_must_be_mode_0400_with_one_link_and_the_callers() {
+    let account = Account::new();
+    let grant = account.teale().join(CREDENTIAL_NAME);
+    account.chmod(&grant, 0o600);
+    assert_eq!(account.read().unwrap_err(), Invalid);
+    account.chmod(&grant, 0o400);
+    assert!(account.read().is_ok());
+
+    let second = account.teale().join("second");
+    std::fs::hard_link(&grant, &second).unwrap();
+    assert_eq!(account.read().unwrap_err(), Invalid);
+    std::fs::remove_file(&second).unwrap();
+    assert!(account.read().is_ok());
+
+    let mut walk = account.walk();
+    walk.owner = account.uid + 1;
+    assert_eq!(read_grant(&walk, Selection::Auto).unwrap_err(), Invalid);
+}
+
+#[test]
+fn a_mac_walk_needs_one_user_not_root_and_an_absolute_home() {
+    assert!(account_walk(501, 501, b"/Users/sender").is_ok());
+    for (uid, euid, home) in [
+        (0, 0, &b"/var/root"[..]),
+        (501, 0, b"/Users/sender"),
+        (0, 501, b"/Users/sender"),
+        (501, 502, b"/Users/sender"),
+        (501, 501, b"Users/sender"),
+        (501, 501, b""),
+    ] {
+        assert_eq!(
+            account_walk(uid, euid, home).err(),
+            Some(Invalid),
+            "{uid} {euid} {home:?}"
+        );
+    }
+}
+
+#[test]
+fn the_home_folder_comes_from_the_account_record_not_from_home() {
+    // SAFETY: getuid has no preconditions.
+    let uid = unsafe { libc::getuid() };
+    let home = account_home(uid).unwrap();
+    assert!(home.starts_with(b"/"));
+    if let Some(expected) = std::env::var_os("TEALE_TEST_ACCOUNT_HOME") {
+        // The child, with HOME set to somewhere else.
+        let elsewhere = std::env::var_os("HOME").unwrap();
+        assert_ne!(elsewhere.as_bytes(), &home[..]);
+        assert_eq!(expected.as_bytes(), &home[..]);
+        return;
+    }
+    // SAFETY: getpwuid has no preconditions; its record is read at once,
+    // and no other test calls it.
+    let record = unsafe { libc::getpwuid(uid) };
+    assert!(!record.is_null());
+    // SAFETY: a record from getpwuid has a NUL-terminated pw_dir.
+    let pw_dir = unsafe { std::ffi::CStr::from_ptr((*record).pw_dir) };
+    assert_eq!(pw_dir.to_bytes(), &home[..]);
+    let elsewhere = tempfile::tempdir().unwrap();
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "transcribe::tests::the_home_folder_comes_from_the_account_record_not_from_home",
+            "--test-threads=1",
+        ])
+        .env("HOME", elsewhere.path())
+        .env(
+            "TEALE_TEST_ACCOUNT_HOME",
+            std::ffi::OsStr::from_bytes(&home),
+        )
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "{stdout}");
+    assert!(stdout.contains("test result: ok. 1 passed"), "{stdout}");
+}
