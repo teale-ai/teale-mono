@@ -2164,7 +2164,9 @@ async fn detected_language_codes_and_scripts_through_http() {
     let registry = Registry::new(ReliabilityConfig::default());
     let (relay, out) = relay_with_outbox(&Default::default());
     let verifier = Sha256::digest(TEST_TOKEN).into();
-    let (grants, _db) = synthetic_pin_with_limit(&registry, &relay, verifier, Some(0)).unwrap();
+    // No backup: with none to follow, the primary's setup is not cut to
+    // 5 seconds, which a stand-in on a starved test thread can outlast.
+    let (grants, _db) = pin_with_routes(&registry, &relay, verifier, Some(0), &[], &[]).unwrap();
     let grant = grants.0.iter().find(|g| g.verifier == verifier).unwrap();
     let mut wire = Peer::new(&registry, &relay, out);
     let warnings = Warnings::default();
@@ -4262,6 +4264,17 @@ async fn sigusr2_ends_qwen_grants_alone_and_sigusr1_ends_both() {
     let (whisper, qwen) = (grant(verifier), grant(qwen_verifier()));
     advertise(&registry, PRIMARY);
     advertise_qwen(&registry, BACKUP);
+    // The registry's 30-second staleness runs on the wall clock: keep both
+    // Macs fresh, as their discover responses do.
+    let fresh = registry.clone();
+    tokio::spawn(async move {
+        loop {
+            for mac in [PRIMARY, BACKUP] {
+                fresh.upsert_device(mac.into(), "synthetic".into(), caps(&[]));
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        }
+    });
     let mut wire = Peer::new(&registry, &relay, out);
     let denied = (StatusCode::FORBIDDEN, json!({"error":"denied"}));
     let served = (
