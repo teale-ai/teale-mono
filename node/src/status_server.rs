@@ -2283,9 +2283,13 @@ async fn proxy_chat_completion(
                 .as_ref()
                 .map(|config| config.port)
                 .unwrap_or(11436);
+            let api_key = state
+                .llama_template
+                .as_ref()
+                .and_then(|config| config.api_key.clone());
             (
                 format!("http://127.0.0.1:{port}/v1/chat/completions"),
-                None,
+                api_key,
                 PreparedPrivacyRequest {
                     request,
                     placeholder_map: HashMap::new(),
@@ -3153,6 +3157,7 @@ mod tests {
             context_size: 8192,
             port: 11436,
             extra_args: vec![],
+            api_key: None,
         }
     }
 

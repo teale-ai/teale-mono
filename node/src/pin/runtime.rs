@@ -132,6 +132,10 @@ pub async fn spawn_pin_runtime(
     swap: Arc<crate::swap::SwapManager>,
     status: Arc<crate::status_server::StatusState>,
 ) -> Result<Option<Arc<PinRuntime>>> {
+    if config.pin.enabled == Some(false) {
+        tracing::info!("PIN runtime off ([pin] enabled = false)");
+        return Ok(None);
+    }
     let gateway_url = crate::gateway_wallet::derive_gateway_url(&config.relay.url)?;
     let data_dir = config
         .pin
@@ -464,5 +468,70 @@ mod tests {
         assert!(settings.din_priority_equal);
         assert!(!settings.din_contribute);
         assert!(settings.allow_remote_models);
+    }
+
+    #[tokio::test]
+    async fn disabled_pin_starts_no_runtime() {
+        let dir = temp_dir();
+        let pin_dir = dir.join("pin-data");
+        let config: crate::config::Config = toml::from_str(&format!(
+            r#"
+            [relay]
+            url = "ws://127.0.0.1:9/ws"
+
+            [llama]
+            binary = "unused"
+            model = ""
+
+            [node]
+            display_name = "pin-off"
+
+            [pin]
+            enabled = false
+            data_dir = "{}"
+            "#,
+            pin_dir.display()
+        ))
+        .unwrap();
+        let identity = Arc::new(NodeIdentity::load_or_create_in(dir.join("id.key")).unwrap());
+        let node_state = Arc::new(crate::cluster::NodeRuntimeState::new(1));
+        let llama = config.llama.clone().unwrap();
+        let swap = crate::swap::SwapManager::new(
+            crate::backend::Backend::Unavailable,
+            None,
+            String::new(),
+            None,
+            llama.clone(),
+            vec![],
+            node_state.clone(),
+        );
+        let status = Arc::new(crate::status_server::StatusState::new(
+            "pin-off".to_string(),
+            crate::hardware::detect_hardware(&config.node),
+            dir.clone(),
+            crate::model_registry::RegistryStore::new(dir.join("model-registry.json")),
+            Default::default(),
+            swap.clone(),
+            Some(llama),
+            crate::account_session::AccountSessionStore::in_data_dir(&dir),
+            config.relay.url.clone(),
+            node_state.clone(),
+        ));
+
+        let runtime = spawn_pin_runtime(&config, identity, node_state, swap, status.clone())
+            .await
+            .unwrap();
+
+        assert!(
+            runtime.is_none(),
+            "[pin] enabled = false started a PIN runtime"
+        );
+        assert!(status.pin_runtime().is_none());
+        // PinManager::new creates the data dir before the UDP bind and the
+        // sync loop (STUN, control plane); none of them ran.
+        assert!(
+            !pin_dir.exists(),
+            "PIN data dir created: the runtime started"
+        );
     }
 }
