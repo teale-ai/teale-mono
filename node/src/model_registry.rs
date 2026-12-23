@@ -37,6 +37,73 @@ pub struct RegistryStore {
     path: PathBuf,
 }
 
+/// The user's supply pause (`teale supply off`), kept in a file beside the
+/// registry so that a restart or a crash does not put a paused node back
+/// into service. No file: not paused.
+#[derive(Debug, Clone)]
+pub struct SupplyPauseStore {
+    path: PathBuf,
+}
+
+#[derive(Serialize, Deserialize)]
+struct SupplyPauseFile {
+    paused: bool,
+}
+
+impl SupplyPauseStore {
+    pub fn beside(registry: &RegistryStore) -> Self {
+        Self {
+            path: registry.path().with_file_name("supply-state.json"),
+        }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn load(&self) -> anyhow::Result<bool> {
+        match std::fs::read_to_string(&self.path) {
+            Ok(content) => Ok(serde_json::from_str::<SupplyPauseFile>(&content)?.paused),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// Paused: write the file through a temporary file and a rename, so a
+    /// crash leaves the old file or the new one, never part of one.
+    /// Not paused: remove it.
+    pub fn save(&self, paused: bool) -> anyhow::Result<()> {
+        if !paused {
+            return match std::fs::remove_file(&self.path) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+                _ => Ok(()),
+            };
+        }
+        if let Some(parent) = self.path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent)?;
+        }
+        let content = serde_json::to_vec(&SupplyPauseFile { paused })?;
+        let tmp = self.path.with_file_name(format!(
+            "supply-state.json.{}.tmp",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let written = write_then_rename(&tmp, &self.path, &content);
+        if written.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        Ok(written?)
+    }
+}
+
+fn write_then_rename(tmp: &Path, path: &Path, content: &[u8]) -> std::io::Result<()> {
+    let mut file = std::fs::File::create(tmp)?;
+    std::io::Write::write_all(&mut file, content)?;
+    file.sync_all()?;
+    // Closed before the rename: Windows may refuse to move an open file.
+    drop(file);
+    std::fs::rename(tmp, path)
+}
+
 impl RegistryStore {
     pub fn new(path: impl Into<PathBuf>) -> Self {
         Self { path: path.into() }
