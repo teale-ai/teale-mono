@@ -301,15 +301,20 @@ sys.exit(result.returncode)
     const options=()=>({cwd:temp,env:{HOME:temp,localFault,PATH:'/usr/bin:/bin',TEALE_PIN_OPERATOR_CONFIG:configFile,
       network,pinId,supplier,members:JSON.stringify(members)},encoding:'utf8'});
     const roster=(...args)=>spawnSync(process.execPath,commandArgs(args),{...options(),timeout:60000});
+    // A spawn error and a signal come first: a child the timeout ended reads
+    // as ETIMEDOUT, not as an exit status with empty stderr.
+    const outcome=(args,result)=>args[0]+': '+(result.error?result.error.message+'. ':'')+
+      (result.signal?'Signal '+result.signal+'. ':'')+result.stderr;
     const ok=(...args)=>{
       const result=roster(...args);
-      assert.equal(result.status,0,args[0]+': '+result.stderr);
+      assert.equal(result.status,0,outcome(args,result));
       return result.stdout.trim();
     };
     const stops=(where,...args)=>{
       const result=roster(...args);
+      assert(!result.error,outcome(args,result));
       assert.notEqual(result.status,0);
-      assert(result.stderr.includes('Stopped at '+where),args[0]+': '+result.stderr);
+      assert(result.stderr.includes('Stopped at '+where),outcome(args,result));
     };
     const runTool=(tool,args,input)=>spawnSync(path.join(bin,tool),args,{input,encoding:'utf8',timeout:5000});
     const fly=(args,input)=>{
@@ -945,6 +950,18 @@ sys.exit(result.returncode)
       ]) refused(where,...batch('stage',file));
       refused('roster: entry 1',...batch('stage',manifest(null,JSON.stringify([{...good,fingerprint:'0'.repeat(32)}]).padEnd(16384))));
       console.log('Batch manifest shapes refused, nothing written.');
+
+      // The pilot verifier file is read after the manifest: a fault in it stops
+      // a batch where it stops one box, not at the last manifest entry.
+      const pilotFile=path.join(temp,config.pilotVerifierFile), pilotBytes=fs.readFileSync(pilotFile);
+      const shapes=manifest([shape,shape]);
+      for (const fault of [()=>fs.rmSync(pilotFile),()=>fs.chmodSync(pilotFile,0o644),()=>fs.writeFileSync(pilotFile,'not-a-key\n')]) {
+        fault();
+        for (const args of [single('stage',shape),batch('stage',shapes)]) refused('operator state lock',...args);
+        fs.rmSync(pilotFile,{force:true});
+        packets.save(pilotFile,pilotBytes);
+      }
+      console.log('A missing, world-readable or malformed pilot verifier file stops a batch where it stops one box.');
 
       // Three boxes through one manifest: one import, one deploy, one new release.
       const first=['Batch-A','Batch-B','Batch-C'].map(label=>newBox(label));

@@ -228,17 +228,21 @@ const withList=suppliers=>suppliers.length?{qwenSuppliers:suppliers}:{};
 // A batch manifest: 1 to 32 entries {label, fingerprint, request}, each request
 // path relative to the manifest's folder. The requests open later, as one box's.
 function readManifest(file) {
+  const outer=stage;
   stage='manifest';
   const folder=path.dirname(path.resolve(file));
   const entries=JSON.parse(packets.read(file,undefined,16384));
   assert(Array.isArray(entries) && entries.length>=1 && entries.length<=32);
-  return entries.map((entry,index)=>{
+  const checked=entries.map((entry,index)=>{
     stage='manifest: entry '+(index+1);
     assert(entry && typeof entry==='object' && !Array.isArray(entry));
     assert.deepEqual(Object.keys(entry).sort(),['fingerprint','label','request']);
     assert(text(entry.request) && !path.isAbsolute(entry.request));
     return {label:entry.label,fingerprint:entry.fingerprint,request:path.resolve(folder,entry.request)};
   });
+  // A later fault is not the manifest's: it stops where one box's would.
+  stage=outer;
+  return checked;
 }
 
 // The configured Qwen Macs as the settings list them. Each is one active,
