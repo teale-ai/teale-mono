@@ -267,7 +267,10 @@ pub async fn handle_relay_data(
             let state_owned = state.clone();
             let session_key = session_owned.clone();
             let request_id_owned = req.request_id.clone();
+            // `require_signed_open`: the end of the request forgets the session.
+            let request_end = gate.and_then(|gate| gate.request_started(session));
             let handle = tokio::spawn(async move {
+                let _request_end = request_end;
                 handle_inference_request(
                     &relay_handle,
                     &from_owned,

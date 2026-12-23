@@ -14,6 +14,15 @@ url = "wss://relay.teale.com/ws"
 # networks do not come over the relay (they use the PIN data plane), so
 # PIN members need not be listed.
 # allowed_senders = ["<node id>"]
+# Also require every session open to be signed by its sender (a node id is
+# the sender's public key): the open must carry a timestamp within 300
+# seconds of this machine's clock and a valid signature, and use a session
+# id not seen before; relay data then counts only on such a session, from
+# the sender that opened it. The gateway sends signed opens when its
+# `sign_session_open` is on. Needs allowed_senders. A refused open is
+# logged with its reason (for example how far the clocks differ) at most
+# once a minute per sender.
+# require_signed_open = true
 
 [llama]
 # Path to llama-server binary

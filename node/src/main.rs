@@ -651,7 +651,11 @@ async fn run_relay_session(
     tray_status: Arc<status_server::StatusState>,
     shutdown_signal: Arc<Notify>,
 ) -> anyhow::Result<()> {
-    let gate = relay_gate::RelayGate::from_config(&config.relay, &state.relay_gate_memory)?;
+    let gate = relay_gate::RelayGate::from_config(
+        &config.relay,
+        &state.relay_gate_memory,
+        &identity.node_id(),
+    )?;
     let (relay, mut incoming) =
         RelayClient::connect(&config.relay.url, identity, gate.clone()).await?;
     let relay = Arc::new(relay);

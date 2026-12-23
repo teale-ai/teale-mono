@@ -455,3 +455,119 @@ async fn without_allowed_senders_every_sender_is_served_as_before() {
     assert_eq!(node.backend_hits(), 1);
     node.stop().await;
 }
+
+fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64
+}
+
+/// A relayOpen signed the way a gateway with `sign_session_open` signs it.
+pub(crate) fn signed_open(
+    key: &ed25519_dalek::SigningKey,
+    to: &str,
+    session: &str,
+    timestamp: i64,
+) -> Value {
+    use ed25519_dalek::Signer;
+    let from = hex::encode(key.verifying_key().as_bytes());
+    let text = teale_protocol::relay_open_signing_string(&from, to, session, timestamp);
+    let signature = hex::encode(key.sign(text.as_bytes()).to_bytes());
+    json!({ "relayOpen": {
+        "fromNodeID": from, "toNodeID": to, "sessionID": session,
+        "timestamp": timestamp, "signature": signature
+    } })
+}
+
+#[tokio::test]
+async fn require_signed_open_answers_and_serves_only_a_proven_session() {
+    let gateway_key = ed25519_dalek::SigningKey::generate(&mut rand::rngs::OsRng);
+    let other_key = ed25519_dalek::SigningKey::generate(&mut rand::rngs::OsRng);
+    let gateway = hex::encode(gateway_key.verifying_key().as_bytes());
+    let other = hex::encode(other_key.verifying_key().as_bytes());
+    let keys = format!("allowed_senders = [\"{gateway}\"]\nrequire_signed_open = true");
+    let mut node = Harness::start(&keys, 8).await;
+    let me = node.node_id.clone();
+    let now = unix_now();
+
+    let mut forged = signed_open(&other_key, &me, "s-forged", now);
+    forged["relayOpen"]["fromNodeID"] = json!(gateway);
+    let refused_opens = [
+        ("s-unsigned", open(&gateway, &me, "s-unsigned")),
+        ("s-forged", forged),
+        (
+            "s-late",
+            signed_open(&gateway_key, &me, "s-late", now - 301),
+        ),
+        (
+            "s-early",
+            signed_open(&gateway_key, &me, "s-early", now + 301),
+        ),
+        // Signed for another node: the signature covers the receiver.
+        (
+            "s-elsewhere",
+            signed_open(&gateway_key, &random_node_id(), "s-elsewhere", now),
+        ),
+        // A valid signature, but by a sender that is not listed.
+        (
+            "s-unlisted",
+            signed_open(&other_key, &me, "s-unlisted", now),
+        ),
+    ];
+    for (session, message) in refused_opens {
+        let from = message["relayOpen"]["fromNodeID"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        node.send(message);
+        node.send(data(
+            &from,
+            &me,
+            session,
+            inference_request(&format!("r-{session}")),
+        ));
+    }
+    // Data on a session that was never opened, naming the listed sender.
+    node.send(data(&gateway, &me, "s-never", inference_request("r-never")));
+    // A valid open: answered, and its request served.
+    node.send(signed_open(&gateway_key, &me, "s-good", now));
+    node.send(data(&gateway, &me, "s-good", inference_request("r-good")));
+    let mut seen = node.until(answers("r-good")).await;
+
+    // The gateway closes the session; a second open of the same session id
+    // (a replay of the valid one) is refused, and data on it is dropped.
+    node.send(close(&gateway, &me, "s-good"));
+    node.send(signed_open(&gateway_key, &me, "s-good", now));
+    node.send(data(&gateway, &me, "s-good", inference_request("r-replay")));
+    // A fresh valid session ends the scenario: its hello is answered by the
+    // main loop after everything above was handled.
+    node.send(signed_open(&gateway_key, &me, "s-marker", now));
+    node.send(data(&gateway, &me, "s-marker", hello()));
+    seen.extend(
+        node.until(|m| cluster(m).is_some_and(|c| c.get("helloAck").is_some()))
+            .await,
+    );
+
+    let readies: Vec<&str> = seen
+        .iter()
+        .filter_map(|m| m["relayReady"]["sessionID"].as_str())
+        .collect();
+    assert_eq!(readies, ["s-good", "s-marker"], "answered opens: {seen:#?}");
+    let answered: Vec<Value> = seen
+        .iter()
+        .filter_map(cluster)
+        .filter(|c| c.as_object().is_some_and(|o| !o.contains_key("helloAck")))
+        .collect();
+    assert_eq!(
+        answered.len(),
+        2,
+        "only r-good may be served (one chunk, one complete): {answered:#?}"
+    );
+    assert!(answered
+        .iter()
+        .all(|c| c.as_object().unwrap().values().next().unwrap()["requestID"] == "r-good"));
+    assert!(sent_to(&seen, &other).is_empty());
+    assert_eq!(node.backend_hits(), 1);
+    node.stop().await;
+}

@@ -148,6 +148,13 @@ impl ApmhelpConfig {
 pub struct RelayConfig {
     #[serde(default = "default_relay_url")]
     pub url: String,
+    /// Sign every `relayOpen` with the gateway's identity key: the open
+    /// then also carries `timestamp` (unix seconds) and `signature` (hex
+    /// ed25519 over `teale_protocol::relay_open_signing_string`), which a
+    /// node with `[relay] require_signed_open` checks. Default false: the
+    /// open is exactly as before.
+    #[serde(default)]
+    pub sign_session_open: bool,
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -502,6 +509,7 @@ impl Config {
             display_name: default_display_name(),
             relay: RelayConfig {
                 url: default_relay_url(),
+                sign_session_open: false,
             },
             identity_path: default_identity_path(),
             models_yaml: default_models_yaml(),
