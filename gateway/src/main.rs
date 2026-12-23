@@ -355,6 +355,7 @@ async fn main() -> anyhow::Result<()> {
             "/v1/admin/pending-withdrawals",
             get(handlers::admin::pending_withdrawals),
         )
+        .route("/v1/admin/usage", get(handlers::admin::usage))
         .route(
             "/v1/admin/complete-withdrawal",
             post(handlers::admin::complete_withdrawal),

@@ -40,6 +40,7 @@ use crate::ledger;
 use crate::metrics;
 use crate::relay_client::{PendingSession, SessionEvent, SESSION_CHANNEL_CAPACITY};
 use crate::state::AppState;
+use crate::usage_record;
 
 /// Completion budget assumed when the client omits `max_tokens`, for the
 /// context estimate (`required_ctx`, teale/auto resolution) and the auto
@@ -1014,7 +1015,15 @@ pub(crate) async fn pick_and_dispatch(
         consumer_id,
     )
     .await
+    .map(|(rx, target_node, session_id, heavy, _relay_request_id)| {
+        (rx, target_node, session_id, heavy)
+    })
 }
+
+/// An open dispatch: the session's event stream, the serving node, the
+/// relay session id, whether the request is heavy, and the relay request id
+/// of this attempt (the `requestID` the node logs).
+pub(crate) type DispatchedSession = (mpsc::Receiver<SessionEvent>, String, String, bool, String);
 
 /// Times the pick+admit+session-open phase and records it as
 /// `gateway_dispatch_seconds` on success, so Auto-vs-local latency work can
@@ -1031,7 +1040,7 @@ pub(crate) async fn pick_and_dispatch_classified(
     prompt_tokens: u32,
     requested_max_tokens: Option<u32>,
     consumer_id: Option<&str>,
-) -> Result<(mpsc::Receiver<SessionEvent>, String, String, bool), GatewayError> {
+) -> Result<DispatchedSession, GatewayError> {
     let dispatch_started = Instant::now();
     let out = pick_and_dispatch_inner(
         state,
@@ -1104,7 +1113,7 @@ async fn pick_and_dispatch_inner(
     prompt_tokens: u32,
     requested_max_tokens: Option<u32>,
     consumer_id: Option<&str>,
-) -> Result<(mpsc::Receiver<SessionEvent>, String, String, bool), GatewayError> {
+) -> Result<DispatchedSession, GatewayError> {
     // Rewrite the `model` field in the outbound payload to the canonical
     // OpenRouter id we advertise, in case the client used an alias.
     let mut outbound: ChatCompletionRequest = serde_json::from_value(req_body.clone())
@@ -1485,7 +1494,7 @@ async fn pick_and_dispatch_inner(
                 .inc();
             state.registry.note_convo(key, &target_node);
         }
-        return Ok((rx, target_node, session_id, request_heavy));
+        return Ok((rx, target_node, session_id, request_heavy, request_id));
     }
 }
 
@@ -1713,17 +1722,48 @@ pub(crate) fn chunk_carries_output(chunk: &Value) -> bool {
         || has_tool_calls
 }
 
-/// Debit the consumer for a completed request (Teale Credits).
+/// Bytes of generated output in a streamed chunk: content, reasoning,
+/// reasoning_content and tool-call argument text (the fields
+/// `chunk_carries_output` looks at, without tool-call names).
+pub(crate) fn chunk_output_bytes(chunk: &Value) -> u64 {
+    let Some(delta) = chunk.pointer("/choices/0/delta") else {
+        return 0;
+    };
+    let text_len = |v: Option<&Value>| v.and_then(Value::as_str).map_or(0, str::len) as u64;
+    let tool_args: u64 = delta
+        .get("tool_calls")
+        .and_then(Value::as_array)
+        .map_or(0, |calls| {
+            calls
+                .iter()
+                .map(|call| text_len(call.pointer("/function/arguments")))
+                .sum()
+        });
+    text_len(delta.get("content"))
+        + text_len(delta.get("reasoning"))
+        + text_len(delta.get("reasoning_content"))
+        + tool_args
+}
+
+/// A request the ledger settled: its `ref_request_id` and the credits
+/// priced for the billed tokens.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Settlement {
+    pub id: String,
+    pub cost: i64,
+}
+
+/// Debit the consumer for a completed request (Teale Credits). Returns the
+/// settlement when the ledger took it.
 pub(crate) fn settle_completed(
     state: &AppState,
     consumer: &ledger::ConsumerPrincipal,
     provider: &str,
     catalog_model: &CatalogModel,
     billed: BillableUsage,
-) {
-    let Some(pool) = state.db.as_ref() else {
-        return;
-    };
+    relay_request_id: &str,
+) -> Option<Settlement> {
+    let pool = state.db.as_ref()?;
     let cost = ledger::cost_credits(
         billed.prompt_tokens,
         billed.completion_tokens,
@@ -1746,16 +1786,91 @@ pub(crate) fn settle_completed(
         &request_id,
         &catalog_model.id,
     ) {
-        Ok(()) => info!(
-            consumer = %consumer.ledger_actor_id(),
-            provider = %provider,
-            tokens_in = billed.prompt_tokens,
-            tokens_out = billed.completion_tokens,
-            cost = cost,
-            "settled chat (Teale Credits)"
-        ),
-        Err(e) => warn!("settle_request failed: {}", e),
+        Ok(()) => {
+            info!(
+                consumer = %consumer.ledger_actor_id(),
+                provider = %provider,
+                settlement_id = %request_id,
+                relay_request_id = %relay_request_id,
+                tokens_in = billed.prompt_tokens,
+                tokens_out = billed.completion_tokens,
+                cost = cost,
+                "settled chat (Teale Credits)"
+            );
+            Some(Settlement {
+                id: request_id,
+                cost,
+            })
+        }
+        Err(e) => {
+            warn!("settle_request failed: {}", e);
+            None
+        }
     }
+}
+
+/// One chat request a relay device served to its end: what the gateway saw
+/// of it, as the usage record keeps it.
+pub(crate) struct ServedRequest<'a> {
+    /// The relay request id of the attempt that completed.
+    pub relay_request_id: &'a str,
+    pub device_id: &'a str,
+    pub upstream_usage: Option<&'a Value>,
+    pub reported_completion_tokens: Option<u32>,
+    pub output_chunks: u64,
+    pub output_bytes: u64,
+    pub prompt_tokens_estimate: u64,
+}
+
+/// Settle a served request when it has a paying consumer (static tokens
+/// don't settle), then write its usage record off the request's path:
+/// every relay-served request gets one row, settled or not.
+pub(crate) fn settle_and_record(
+    state: &AppState,
+    consumer: Option<&ledger::ConsumerPrincipal>,
+    catalog_model: &CatalogModel,
+    served: &ServedRequest<'_>,
+    billed: BillableUsage,
+) {
+    let settlement = consumer.and_then(|consumer| {
+        settle_completed(
+            state,
+            consumer,
+            served.device_id,
+            catalog_model,
+            billed,
+            served.relay_request_id,
+        )
+    });
+    let Some(pool) = state.db.as_ref() else {
+        return;
+    };
+    let usage_field = |key: &str| {
+        served
+            .upstream_usage
+            .and_then(|usage| usage.get(key))
+            .and_then(Value::as_u64)
+            .map(usage_record::to_i64)
+    };
+    let record = usage_record::UsageRecord {
+        id: 0,
+        ts: crate::db::unix_now(),
+        settlement_id: settlement.as_ref().map(|s| s.id.clone()),
+        relay_request_id: served.relay_request_id.to_string(),
+        device_id: served.device_id.to_string(),
+        model_id: catalog_model.id.clone(),
+        backend_prompt_tokens: usage_field("prompt_tokens"),
+        backend_completion_tokens: usage_field("completion_tokens"),
+        output_chunks: usage_record::to_i64(served.output_chunks),
+        node_reported_tokens: served.reported_completion_tokens.map(i64::from),
+        output_bytes: usage_record::to_i64(served.output_bytes),
+        prompt_estimate: usage_record::to_i64(served.prompt_tokens_estimate),
+        billed_prompt_tokens: usage_record::to_i64(billed.prompt_tokens),
+        billed_completion_tokens: usage_record::to_i64(billed.completion_tokens),
+        cost_credits: settlement.as_ref().map(|s| s.cost),
+        settled: settlement.is_some(),
+    };
+    usage_record::spawn_insert(pool.clone(), record);
 }
 
 /// Whether a retriable pre-first-token failure quarantines the device
@@ -1818,6 +1933,7 @@ struct DispatchedAttempt {
     rx: mpsc::Receiver<SessionEvent>,
     target_node: String,
     request_heavy: bool,
+    relay_request_id: String,
     cleanup: SessionCleanup,
     cold_start_grace: bool,
     ttft_deadline: Duration,
@@ -1865,7 +1981,7 @@ async fn run_streaming(
         consumer.as_ref().map(|c| c.ledger_actor_id()),
     )
     .await;
-    let (rx, target_node, session_id, request_heavy) = match first {
+    let (rx, target_node, session_id, request_heavy, relay_request_id) = match first {
         Ok(dispatched) => dispatched,
         Err(e) => {
             outcome.record(error_to_status_label(&e));
@@ -1880,6 +1996,7 @@ async fn run_streaming(
         rx,
         target_node,
         request_heavy,
+        relay_request_id,
         cleanup: first_cleanup,
         cold_start_grace: first_cold_start_grace,
         ttft_deadline: first_ttft_deadline,
@@ -1893,6 +2010,7 @@ async fn run_streaming(
         // Every chunk (TPS samples) vs output-carrying chunks (billing).
         let mut tokens_out: u64 = 0;
         let mut output_chunks: u64 = 0;
+        let mut output_bytes: u64 = 0;
         // If upstream includes a `usage` object in any chunk (stream_options
         // .include_usage=true was set on the outbound request), keep the
         // most recent one so its extra fields reach our final usage event.
@@ -1901,6 +2019,7 @@ async fn run_streaming(
         let mut final_status = "error";
         let mut tried = 0u32;
         let mut served_by: Option<String> = None;
+        let mut served_relay_id: Option<String> = None;
         let mut reported_tokens: Option<u32> = None;
 
         loop {
@@ -1926,7 +2045,7 @@ async fn run_streaming(
                     )
                     .await;
                     match dispatch {
-                        Ok((rx, target_node, session_id, request_heavy)) => {
+                        Ok((rx, target_node, session_id, request_heavy, relay_request_id)) => {
                             // #276: armed for every exit path, including
                             // stream-drop on client disconnect mid-prefill.
                             let cleanup = SessionCleanup::new(
@@ -1940,6 +2059,7 @@ async fn run_streaming(
                                 rx,
                                 target_node,
                                 request_heavy,
+                                relay_request_id,
                                 cleanup,
                                 cold_start_grace,
                                 ttft_deadline,
@@ -1960,6 +2080,7 @@ async fn run_streaming(
                 mut rx,
                 target_node,
                 request_heavy,
+                relay_request_id,
                 cleanup,
                 cold_start_grace,
                 ttft_deadline,
@@ -2048,6 +2169,7 @@ async fn run_streaming(
                         if chunk_carries_output(&chunk) {
                             output_chunks += 1;
                         }
+                        output_bytes += chunk_output_bytes(&chunk);
                         let data = serde_json::to_string(&chunk).unwrap_or_default();
                         yield Ok(Event::default().data(data));
                     }
@@ -2153,6 +2275,7 @@ async fn run_streaming(
 
             if completed {
                 served_by = Some(target_node);
+                served_relay_id = Some(relay_request_id);
                 break;
             }
             if !retriable_failure {
@@ -2198,8 +2321,19 @@ async fn run_streaming(
             metrics::TOKENS_OUT_TOTAL
                 .with_label_values(&[&model_id])
                 .inc_by(billed.completion_tokens as f64);
-            if let (Some(provider), Some(consumer_p)) = (served_by.as_ref(), consumer.as_ref()) {
-                settle_completed(&state, consumer_p, provider, &catalog_model, billed);
+            if let (Some(device_id), Some(relay_request_id)) =
+                (served_by.as_deref(), served_relay_id.as_deref())
+            {
+                let served = ServedRequest {
+                    relay_request_id,
+                    device_id,
+                    upstream_usage: captured_usage.as_ref(),
+                    reported_completion_tokens: reported_tokens,
+                    output_chunks,
+                    output_bytes,
+                    prompt_tokens_estimate,
+                };
+                settle_and_record(&state, consumer.as_ref(), &catalog_model, &served, billed);
             }
             // Stranger-supply shadow (config-gated, no-op unless probation
             // supply exists): replay this prompt to probation + fresh trusted
@@ -2296,6 +2430,7 @@ async fn run_buffered(
     let mut reported_tokens: Option<u32> = None;
     let mut tokens_out: u64 = 0;
     let mut output_chunks: u64 = 0;
+    let mut output_bytes: u64 = 0;
     let mut first_token_at: Option<Instant> = None;
 
     loop {
@@ -2315,7 +2450,7 @@ async fn run_buffered(
             consumer.as_ref().map(|c| c.ledger_actor_id()),
         )
         .await;
-        let (mut rx, target_node, session_id, request_heavy) = match dispatch {
+        let (mut rx, target_node, session_id, request_heavy, relay_request_id) = match dispatch {
             Ok(dispatched) => dispatched,
             Err(e) => {
                 outcome.record(error_to_status_label(&e));
@@ -2379,6 +2514,7 @@ async fn run_buffered(
                     if chunk_carries_output(&chunk) {
                         output_chunks += 1;
                     }
+                    output_bytes += chunk_output_bytes(&chunk);
                     if let Some(text) = extract_delta_content(&chunk) {
                         accumulated_text.push_str(&text);
                     }
@@ -2497,9 +2633,16 @@ async fn run_buffered(
                     .record(&model_id, ttft_ms, Some(tokens_out.max(1)), total_ms);
             }
 
-            if let Some(consumer_p) = consumer.as_ref() {
-                settle_completed(&state, consumer_p, &target_node, &catalog_model, billed);
-            }
+            let served = ServedRequest {
+                relay_request_id: &relay_request_id,
+                device_id: &target_node,
+                upstream_usage: captured_usage.as_ref(),
+                reported_completion_tokens: reported_tokens,
+                output_chunks,
+                output_bytes,
+                prompt_tokens_estimate,
+            };
+            settle_and_record(&state, consumer.as_ref(), &catalog_model, &served, billed);
 
             // Stranger-supply shadow (config-gated, no-op unless probation
             // supply exists): replay this prompt to probation + fresh trusted
@@ -4865,5 +5008,456 @@ pricing_completion: "0.00000050"
         assert_ne!(k1, convo_stickiness_key(&model.id, &other).unwrap());
         let no_user = serde_json::json!({"messages": [{"role": "assistant", "content": "hi"}]});
         assert_eq!(convo_stickiness_key(&model.id, &no_user), None);
+    }
+
+    /// Usage record: one row per relay-served request, written by the real
+    /// handlers against a scripted node.
+    mod usage_records {
+        use super::*;
+        use crate::db::DbPool;
+        use crate::relay_client::RelayHandle;
+        use crate::usage_record::UsageRecord;
+
+        /// One relay open played by the scripted node: the relay request id
+        /// it saw and the node it was sent to.
+        #[derive(Debug, Clone)]
+        pub(crate) struct Attempt {
+            pub relay_request_id: String,
+            pub node: String,
+        }
+
+        /// Plays the node's side of the relay: for the n-th relay open it
+        /// signals ready, waits for the session to be registered, then sends
+        /// `scripts[n]`.
+        pub(crate) fn scripted_node(
+            relay: RelayHandle,
+            scripts: Vec<Vec<SessionEvent>>,
+        ) -> tokio::task::JoinHandle<Vec<Attempt>> {
+            tokio::spawn(async move {
+                let deadline = Instant::now() + Duration::from_secs(10);
+                let mut seen = std::collections::HashSet::new();
+                let mut attempts = Vec::new();
+                for script in scripts {
+                    let session_id = loop {
+                        let fresh = relay
+                            .test_ready_waiter_ids()
+                            .into_iter()
+                            .find(|id| !seen.contains(id));
+                        if let Some(id) = fresh {
+                            break id;
+                        }
+                        assert!(Instant::now() < deadline, "no relay open arrived");
+                        sleep(Duration::from_millis(5)).await;
+                    };
+                    seen.insert(session_id.clone());
+                    assert!(relay.test_signal_ready(&session_id));
+                    let (relay_request_id, node, tx) = loop {
+                        if let Some(session) = relay.test_pending_session(&session_id) {
+                            break session;
+                        }
+                        assert!(Instant::now() < deadline, "session never registered");
+                        sleep(Duration::from_millis(5)).await;
+                    };
+                    attempts.push(Attempt {
+                        relay_request_id,
+                        node,
+                    });
+                    for event in script {
+                        tx.send(event).await.expect("handler is listening");
+                    }
+                }
+                attempts
+            })
+        }
+
+        pub(crate) fn chunk(v: Value) -> SessionEvent {
+            SessionEvent::Chunk(v)
+        }
+
+        /// A served answer: a role preamble, content, reasoning and a
+        /// tool-call delta (3 output chunks, 9 + 2 + 7 = 18 output bytes), a
+        /// usage chunk (backend 7 in / 9 out) and the node's count of 5.
+        pub(crate) fn served_script() -> Vec<SessionEvent> {
+            vec![
+                chunk(serde_json::json!({
+                    "id": "chatcmpl-upstream",
+                    "choices": [{ "delta": { "role": "assistant" } }]
+                })),
+                chunk(serde_json::json!({
+                    "choices": [{ "delta": { "content": "Hello wor" } }]
+                })),
+                chunk(serde_json::json!({
+                    "choices": [{ "delta": { "reasoning_content": "hm" } }]
+                })),
+                chunk(serde_json::json!({
+                    "choices": [{ "delta": { "tool_calls": [{
+                        "index": 0,
+                        "function": { "name": "f", "arguments": "{\"a\":1}" }
+                    }] } }]
+                })),
+                chunk(serde_json::json!({
+                    "choices": [],
+                    "usage": { "prompt_tokens": 7, "completion_tokens": 9 }
+                })),
+                SessionEvent::Complete {
+                    tokens_out: Some(5),
+                },
+            ]
+        }
+
+        pub(crate) fn failed_before_first_token() -> Vec<SessionEvent> {
+            vec![SessionEvent::Error {
+                message: "backend crashed".into(),
+                code: None,
+            }]
+        }
+
+        /// Priced so the supplier's 70% share of a tiny answer is not 0
+        /// (a DIRECT_EARN row is written only when it is above 0).
+        pub(crate) fn priced_model() -> CatalogModel {
+            serde_yaml::from_str(
+                r#"
+id: test/priced
+display_name: test/priced
+owned_by: test
+context_length: 32768
+max_output_tokens: 8192
+params_b: 8.0
+pricing_prompt: "0.00001"
+pricing_completion: "0.00002"
+"#,
+            )
+            .unwrap()
+        }
+
+        pub(crate) fn row_count(pool: &DbPool) -> i64 {
+            pool.lock()
+                .query_row("SELECT COUNT(*) FROM usage_records", [], |r| r.get(0))
+                .unwrap()
+        }
+
+        /// Every row once the off-path insert has landed, plus a grace
+        /// period in which a second (wrong) row would show.
+        pub(crate) async fn rows_after_request(pool: &DbPool) -> Vec<UsageRecord> {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while row_count(pool) == 0 && Instant::now() < deadline {
+                sleep(Duration::from_millis(10)).await;
+            }
+            sleep(Duration::from_millis(200)).await;
+            let mut rows = Vec::new();
+            for device in ["node-a", "node-b"] {
+                rows.extend(crate::usage_record::list(pool, device, 0, None, 100).unwrap());
+            }
+            assert_eq!(
+                rows.len() as i64,
+                row_count(pool),
+                "rows of an unknown device"
+            );
+            rows
+        }
+
+        pub(crate) fn direct_earn_ids(pool: &DbPool, device: &str) -> Vec<String> {
+            let conn = pool.lock();
+            let mut stmt = conn
+                .prepare(
+                    "SELECT ref_request_id FROM ledger
+                      WHERE device_id = ? AND type = 'DIRECT_EARN'",
+                )
+                .unwrap();
+            let ids = stmt
+                .query_map([device], |r| r.get::<_, String>(0))
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
+            ids
+        }
+
+        /// The row of `served_script()` served by `attempt`, settled.
+        pub(crate) fn assert_settled_row(
+            pool: &DbPool,
+            row: &UsageRecord,
+            attempt: &Attempt,
+            model: &CatalogModel,
+            prompt_estimate: i64,
+        ) {
+            assert_eq!(row.relay_request_id, attempt.relay_request_id);
+            assert_eq!(row.device_id, attempt.node);
+            assert_eq!(row.model_id, model.id);
+            assert_eq!(row.backend_prompt_tokens, Some(7));
+            assert_eq!(row.backend_completion_tokens, Some(9));
+            assert_eq!(row.output_chunks, 3);
+            assert_eq!(row.node_reported_tokens, Some(5));
+            assert_eq!(row.output_bytes, 18);
+            assert_eq!(row.prompt_estimate, prompt_estimate);
+            assert_eq!(row.billed_prompt_tokens, 7.min(prompt_estimate));
+            assert_eq!(row.billed_completion_tokens, 3);
+            assert!(row.settled);
+            let settlement_id = row.settlement_id.clone().expect("settled row has an id");
+            assert_eq!(direct_earn_ids(pool, &attempt.node), vec![settlement_id]);
+            let cost = ledger::cost_credits(
+                row.billed_prompt_tokens as u64,
+                row.billed_completion_tokens as u64,
+                model.prompt_price_usd(),
+                model.completion_price_usd(),
+            );
+            assert_eq!(row.cost_credits, Some(cost));
+            assert!(row.ts > 0);
+        }
+
+        fn chat_body(model: &CatalogModel, stream: bool) -> Value {
+            serde_json::json!({
+                "model": model.id,
+                "stream": stream,
+                "max_tokens": 16,
+                "messages": [{ "role": "user", "content": "hi" }],
+            })
+        }
+
+        /// "hi": 2 bytes -> div_ceil(4) + 16.
+        const HI_PROMPT_ESTIMATE: i64 = 17;
+
+        /// The `usage` of the gateway's own last chunk of an SSE answer
+        /// (the billed numbers), as opposed to a backend usage chunk it
+        /// forwarded.
+        pub(crate) fn final_usage(sse: &str) -> Value {
+            let last = sse
+                .lines()
+                .filter_map(|line| line.strip_prefix("data: "))
+                .rfind(|data| *data != "[DONE]")
+                .expect("a data line");
+            let chunk: Value = serde_json::from_str(last).unwrap();
+            assert_eq!(chunk["choices"], serde_json::json!([]), "{last}");
+            chunk["usage"].clone()
+        }
+
+        pub(crate) async fn body_text(response: Response) -> String {
+            let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+                .await
+                .unwrap();
+            String::from_utf8(bytes.to_vec()).unwrap()
+        }
+
+        async fn chat(state: &AppState, principal: AuthPrincipal, body: Value) -> String {
+            let response = chat_completions(
+                State(state.clone()),
+                HeaderMap::new(),
+                Extension(principal),
+                Json(body),
+            )
+            .await
+            .expect("served");
+            body_text(response).await
+        }
+
+        #[tokio::test]
+        async fn streaming_chat_writes_one_settled_row_with_both_ids_and_all_counts() {
+            let model = priced_model();
+            let state = funded_state(&model, "buyer", 1_000_000);
+            let pool = state.db.clone().unwrap();
+            let node = scripted_node(state.relay.clone(), vec![served_script()]);
+
+            let text = chat(&state, device_principal("buyer"), chat_body(&model, true)).await;
+            let attempts = node.await.unwrap();
+
+            assert_eq!(final_usage(&text)["completion_tokens"], 3, "{text}");
+            let rows = rows_after_request(&pool).await;
+            assert_eq!(rows.len(), 1, "{rows:?}");
+            assert_settled_row(&pool, &rows[0], &attempts[0], &model, HI_PROMPT_ESTIMATE);
+        }
+
+        #[tokio::test]
+        async fn buffered_chat_writes_one_settled_row_with_both_ids_and_all_counts() {
+            let model = priced_model();
+            let state = funded_state(&model, "buyer", 1_000_000);
+            let pool = state.db.clone().unwrap();
+            let node = scripted_node(state.relay.clone(), vec![served_script()]);
+
+            let text = chat(&state, device_principal("buyer"), chat_body(&model, false)).await;
+            let attempts = node.await.unwrap();
+
+            let reply: Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(reply["usage"]["completion_tokens"], 3);
+            let rows = rows_after_request(&pool).await;
+            assert_eq!(rows.len(), 1, "{rows:?}");
+            assert_settled_row(&pool, &rows[0], &attempts[0], &model, HI_PROMPT_ESTIMATE);
+        }
+
+        async fn messages_request(state: &AppState, stream: bool) -> String {
+            let model = priced_model();
+            let body = serde_json::json!({
+                "model": model.id,
+                "max_tokens": 16,
+                "stream": stream,
+                "messages": [{ "role": "user", "content": "hi" }],
+            });
+            let response = crate::handlers::messages::messages(
+                State(state.clone()),
+                HeaderMap::new(),
+                Extension(device_principal("buyer")),
+                Json(body),
+            )
+            .await
+            .expect("served");
+            body_text(response).await
+        }
+
+        #[tokio::test]
+        async fn buffered_messages_writes_one_settled_row_with_both_ids_and_all_counts() {
+            let model = priced_model();
+            let state = funded_state(&model, "buyer", 1_000_000);
+            let pool = state.db.clone().unwrap();
+            let node = scripted_node(state.relay.clone(), vec![served_script()]);
+
+            let text = messages_request(&state, false).await;
+            let attempts = node.await.unwrap();
+
+            let reply: Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(reply["usage"]["output_tokens"], 3);
+            let rows = rows_after_request(&pool).await;
+            assert_eq!(rows.len(), 1, "{rows:?}");
+            assert_settled_row(&pool, &rows[0], &attempts[0], &model, HI_PROMPT_ESTIMATE);
+        }
+
+        #[tokio::test]
+        async fn streaming_messages_writes_one_settled_row_with_both_ids_and_all_counts() {
+            let model = priced_model();
+            let state = funded_state(&model, "buyer", 1_000_000);
+            let pool = state.db.clone().unwrap();
+            let node = scripted_node(state.relay.clone(), vec![served_script()]);
+
+            let text = messages_request(&state, true).await;
+            let attempts = node.await.unwrap();
+
+            assert!(text.contains("message_stop"), "{text}");
+            let rows = rows_after_request(&pool).await;
+            assert_eq!(rows.len(), 1, "{rows:?}");
+            assert_settled_row(&pool, &rows[0], &attempts[0], &model, HI_PROMPT_ESTIMATE);
+        }
+
+        /// Static tokens don't settle, but the served request still gets
+        /// its row: not settled, no settlement id, no credits.
+        #[tokio::test]
+        async fn static_token_request_writes_one_unsettled_row() {
+            let model = priced_model();
+            let state = funded_state(&model, "buyer", 1_000_000);
+            let pool = state.db.clone().unwrap();
+            let node = scripted_node(state.relay.clone(), vec![served_script()]);
+
+            chat(&state, static_principal(), chat_body(&model, true)).await;
+            let attempts = node.await.unwrap();
+
+            let rows = rows_after_request(&pool).await;
+            assert_eq!(rows.len(), 1, "{rows:?}");
+            let row = &rows[0];
+            assert!(!row.settled);
+            assert_eq!(row.settlement_id, None);
+            assert_eq!(row.cost_credits, None);
+            assert_eq!(row.relay_request_id, attempts[0].relay_request_id);
+            assert_eq!(row.device_id, attempts[0].node);
+            assert_eq!(row.billed_completion_tokens, 3);
+            assert_eq!(row.output_bytes, 18);
+            assert!(direct_earn_ids(&pool, &attempts[0].node).is_empty());
+        }
+
+        async fn retried_request_writes_one_row_with_the_second_attempt_id(stream: bool) {
+            let model = priced_model();
+            let state = funded_state(&model, "buyer", 1_000_000);
+            state.registry.upsert_device(
+                "node-b".into(),
+                "Node B".into(),
+                dispatch_caps(&[&model.id], &[]),
+            );
+            let pool = state.db.clone().unwrap();
+            let node = scripted_node(
+                state.relay.clone(),
+                vec![failed_before_first_token(), served_script()],
+            );
+
+            chat(&state, device_principal("buyer"), chat_body(&model, stream)).await;
+            let attempts = node.await.unwrap();
+
+            assert_eq!(attempts.len(), 2);
+            assert_ne!(attempts[0].relay_request_id, attempts[1].relay_request_id);
+            assert_ne!(attempts[0].node, attempts[1].node);
+            let rows = rows_after_request(&pool).await;
+            assert_eq!(rows.len(), 1, "{rows:?}");
+            assert_settled_row(&pool, &rows[0], &attempts[1], &model, HI_PROMPT_ESTIMATE);
+            assert!(direct_earn_ids(&pool, &attempts[0].node).is_empty());
+        }
+
+        #[tokio::test]
+        async fn retried_streaming_request_writes_one_row_with_the_second_attempt_id() {
+            retried_request_writes_one_row_with_the_second_attempt_id(true).await;
+        }
+
+        #[tokio::test]
+        async fn retried_buffered_request_writes_one_row_with_the_second_attempt_id() {
+            retried_request_writes_one_row_with_the_second_attempt_id(false).await;
+        }
+
+        /// A failed usage insert (here: the table is gone) never reaches
+        /// the request: it is served, billed and settled as before.
+        #[tokio::test]
+        async fn failed_usage_insert_does_not_fail_the_request() {
+            let model = priced_model();
+            let state = funded_state(&model, "buyer", 1_000_000);
+            let pool = state.db.clone().unwrap();
+            pool.lock()
+                .execute_batch("DROP TABLE usage_records")
+                .unwrap();
+            let node = scripted_node(state.relay.clone(), vec![served_script()]);
+
+            let text = chat(&state, device_principal("buyer"), chat_body(&model, true)).await;
+            let attempts = node.await.unwrap();
+
+            assert_eq!(final_usage(&text)["completion_tokens"], 3, "{text}");
+            assert!(text.contains("[DONE]"), "{text}");
+            sleep(Duration::from_millis(200)).await;
+            assert_eq!(direct_earn_ids(&pool, &attempts[0].node).len(), 1);
+        }
+
+        /// A request that never completed is not a served request: no row.
+        #[tokio::test]
+        async fn failed_request_writes_no_row() {
+            let model = priced_model();
+            let state = funded_state(&model, "buyer", 1_000_000);
+            let pool = state.db.clone().unwrap();
+            let node = scripted_node(state.relay.clone(), vec![failed_before_first_token()]);
+
+            let text = chat(&state, device_principal("buyer"), chat_body(&model, true)).await;
+            assert!(text.contains("error"), "{text}");
+            node.await.unwrap();
+
+            sleep(Duration::from_millis(300)).await;
+            assert_eq!(row_count(&pool), 0);
+        }
+
+        #[test]
+        fn output_bytes_count_text_reasoning_and_tool_arguments() {
+            let delta = |d: Value| serde_json::json!({ "choices": [{ "delta": d }] });
+            assert_eq!(
+                chunk_output_bytes(&delta(serde_json::json!({ "role": "assistant" }))),
+                0
+            );
+            assert_eq!(
+                chunk_output_bytes(&delta(serde_json::json!({ "content": "héllo" }))),
+                6
+            );
+            assert_eq!(
+                chunk_output_bytes(&delta(serde_json::json!({
+                    "reasoning": "ab",
+                    "reasoning_content": "cde",
+                    "tool_calls": [
+                        { "function": { "name": "lookup", "arguments": "{}" } },
+                        { "function": { "arguments": "xyz" } }
+                    ]
+                }))),
+                2 + 3 + 2 + 3
+            );
+            assert_eq!(
+                chunk_output_bytes(&serde_json::json!({ "choices": [], "usage": {} })),
+                0
+            );
+        }
     }
 }
