@@ -6,6 +6,14 @@
 
 [relay]
 url = "wss://relay.teale.com/ws"
+# Take work over the relay only from these node ids (64 hex characters
+# each, any case), for example the node id of the gateway you supply. A
+# session open or a message from any other sender is dropped without a
+# reply, and a WARN names the sender's short id at most once a minute.
+# Leave it out to serve every sender, as before. Requests from your PIN
+# networks do not come over the relay (they use the PIN data plane), so
+# PIN members need not be listed.
+# allowed_senders = ["<node id>"]
 
 [llama]
 # Path to llama-server binary

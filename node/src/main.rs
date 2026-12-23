@@ -23,6 +23,7 @@ mod pin;
 mod power_win;
 mod privacy_filter;
 mod relay;
+mod relay_gate;
 mod secure_file;
 mod status_server;
 mod supervisor;
@@ -650,7 +651,9 @@ async fn run_relay_session(
     tray_status: Arc<status_server::StatusState>,
     shutdown_signal: Arc<Notify>,
 ) -> anyhow::Result<()> {
-    let (relay, mut incoming) = RelayClient::connect(&config.relay.url, identity).await?;
+    let gate = relay_gate::RelayGate::from_config(&config.relay, &state.relay_gate_memory)?;
+    let (relay, mut incoming) =
+        RelayClient::connect(&config.relay.url, identity, gate.clone()).await?;
     let relay = Arc::new(relay);
     let relay_backoff = Arc::new(Mutex::new(RelayBackoffState::new()));
 
@@ -755,7 +758,7 @@ async fn run_relay_session(
                 };
                 tray_status.mark_relay_connected(true);
                 tray_status.clear_last_error().await;
-                dispatch(&relay, msg, swap, state, device_info, &relay_backoff).await;
+                dispatch(&relay, msg, swap, state, device_info, &relay_backoff, gate.as_ref()).await;
             }
         }
     };
@@ -772,6 +775,7 @@ async fn dispatch(
     state: &Arc<NodeRuntimeState>,
     device_info: &Value,
     relay_backoff: &Arc<Mutex<RelayBackoffState>>,
+    gate: Option<&relay_gate::RelayGate>,
 ) {
     match msg {
         IncomingRelayMessage::RegisterAck { node_id } => {
@@ -811,10 +815,13 @@ async fn dispatch(
         }
 
         IncomingRelayMessage::RelayData(data) => {
-            cluster::handle_relay_data(relay, &data, swap, state, device_info).await;
+            cluster::handle_relay_data(relay, &data, swap, state, device_info, gate).await;
         }
 
         IncomingRelayMessage::RelayClose(session) => {
+            if gate.is_some_and(|gate| !gate.admit_close(&session)) {
+                return;
+            }
             info!(
                 "Relay session closed: {}...",
                 &session.session_id[..8.min(session.session_id.len())]
@@ -1156,3 +1163,6 @@ mod tests {
         assert!(backend.is_ready());
     }
 }
+
+#[cfg(test)]
+mod relay_senders_tests;

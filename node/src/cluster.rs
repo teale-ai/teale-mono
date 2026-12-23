@@ -57,6 +57,8 @@ pub struct NodeRuntimeState {
     /// naming the target (#237) - aborts the worker so a dead client
     /// stops consuming GPU.
     pub inference_tasks: InferenceTaskMap,
+    /// `[relay] allowed_senders` state that outlives one relay connection.
+    pub relay_gate_memory: Arc<crate::relay_gate::GateMemory>,
 }
 
 /// In-flight inference worker entry: target peer id, request id, task
@@ -88,6 +90,7 @@ impl NodeRuntimeState {
             din_queue_depth: AtomicU32::new(2),
             din_queue_timeout_secs: AtomicU64::new(600),
             inference_tasks: std::sync::Mutex::new(std::collections::HashMap::new()),
+            relay_gate_memory: Default::default(),
         }
     }
 
@@ -182,7 +185,13 @@ pub async fn handle_relay_data(
     swap: &Arc<SwapManager>,
     state: &Arc<NodeRuntimeState>,
     device_info_json: &Value,
+    gate: Option<&crate::relay_gate::RelayGate>,
 ) {
+    // `[relay] allowed_senders`: a message from an unlisted sender is
+    // dropped before it is decoded, with no reply.
+    if gate.is_some_and(|gate| !gate.admit_data(payload)) {
+        return;
+    }
     let data_bytes = match decode_relay_data(&payload.data) {
         Some(b) => b,
         None => {

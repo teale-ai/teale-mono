@@ -55,6 +55,12 @@ pub struct PinConfig {
 pub struct RelayConfig {
     #[serde(default = "default_relay_url")]
     pub url: String,
+    /// Node ids (64 hex characters each, any case) whose relay traffic
+    /// this node takes. When set, a session open or a cluster message from
+    /// any other sender is dropped unanswered. Unset: every sender is
+    /// served, as before.
+    #[serde(default)]
+    pub allowed_senders: Option<Vec<String>>,
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -351,6 +357,7 @@ impl Config {
                 );
             }
         }
+        crate::relay_gate::SenderPolicy::from_config(&config.relay)?;
 
         Ok(config)
     }
