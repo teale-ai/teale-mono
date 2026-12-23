@@ -26,6 +26,18 @@ context_size = 8192
 port = 11436
 # Extra arguments to pass to llama-server
 # extra_args = ["--flash-attn", "--threads", "8"]
+# Busy check for a server that other clients share (an already running
+# vLLM, with --no-backend). When set, the node reads this Prometheus page
+# just before it passes each request on, and answers "queue full" at once
+# while the server already has requests waiting, so the gateway tries
+# another device instead of leaving the request in that server's queue.
+# A page that does not answer within 500 ms, is not 200 or lacks the gauge
+# does not stop a request (one warning a minute says why). Unset: no check,
+# and the page is never read.
+# busy_metrics_url = "http://127.0.0.1:8000/metrics"
+# The gauge on that page that counts waiting requests, summed over all of
+# its label sets. Unset: vLLM's own.
+# busy_waiting_metric = "vllm:num_requests_waiting"
 
 # ── DS4 Backend (DeepSeek V4 Flash on Mac Studio Ultra) ───────────────
 # DS4 is a DeepSeek V4 Flash-specific Metal/CUDA engine. Use this on large
