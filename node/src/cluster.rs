@@ -474,10 +474,21 @@ async fn handle_inference_request(
         state.queue_depth.load(Ordering::Relaxed)
     );
 
+    let backend_request_id = crate::inference::backend_request_id(&request_id);
+    if backend_request_id.is_none() {
+        warn!(
+            "Inference request {:?}: id not sent to the backend as X-Request-Id (only 1-128 characters of A-Z a-z 0-9 . _ - are)",
+            request_id.chars().take(64).collect::<String>()
+        );
+    }
+
     let started = Instant::now();
     let mut token_count: u64 = 0;
 
-    match swap.stream_completion(&req.request).await {
+    match swap
+        .stream_completion(&req.request, backend_request_id)
+        .await
+    {
         Ok(mut rx) => {
             let mut first_token_logged = false;
             // Every stream ends with a terminal event (#255): Finished on a
@@ -869,12 +880,343 @@ pub fn peer_not_found_id(message: &str) -> Option<&str> {
         .strip_suffix(" is not connected")
 }
 
+/// Test support for driving the real relay request path: a local HTTP
+/// backend that records what it receives, a node wired to it, and readers
+/// for the cluster messages the node sends back.
+#[cfg(test)]
+pub(crate) mod testing {
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use serde_json::Value;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use tokio::sync::mpsc;
+    use tokio_tungstenite::tungstenite::Message;
+
+    use super::NodeRuntimeState;
+    use crate::backend::Backend;
+    use crate::inference::InferenceProxy;
+    use crate::relay::{RelayClient, RelayDataPayload};
+    use crate::swap::SwapManager;
+
+    /// Request heads (request line and headers) in arrival order.
+    pub(crate) type Heads = Arc<Mutex<Vec<String>>>;
+
+    /// A local backend answering every request with `answer(head)`; each
+    /// request head is recorded first.
+    pub(crate) async fn recording_backend(
+        answer: impl Fn(&str) -> String + Send + Sync + 'static,
+    ) -> (u16, Heads) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let heads: Heads = Arc::new(Mutex::new(Vec::new()));
+        let recorded = heads.clone();
+        let answer = Arc::new(answer);
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let recorded = recorded.clone();
+                let answer = answer.clone();
+                tokio::spawn(async move {
+                    let Some(head) = read_request(&mut stream).await else {
+                        return;
+                    };
+                    recorded.lock().unwrap().push(head.clone());
+                    let _ = stream.write_all(answer(&head).as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+        (port, heads)
+    }
+
+    /// Read one request; returns its head after the body (if any) is read.
+    async fn read_request(stream: &mut tokio::net::TcpStream) -> Option<String> {
+        let mut buffer = Vec::new();
+        let mut chunk = [0u8; 4096];
+        loop {
+            if let Some(end) = buffer.windows(4).position(|w| w == b"\r\n\r\n") {
+                let head = String::from_utf8_lossy(&buffer[..end]).to_string();
+                let length = header(&head, "content-length")
+                    .and_then(|v| v.parse::<usize>().ok())
+                    .unwrap_or(0);
+                while buffer.len() < end + 4 + length {
+                    let read = stream.read(&mut chunk).await.ok()?;
+                    if read == 0 {
+                        break;
+                    }
+                    buffer.extend_from_slice(&chunk[..read]);
+                }
+                return Some(head);
+            }
+            let read = stream.read(&mut chunk).await.ok()?;
+            if read == 0 {
+                return None;
+            }
+            buffer.extend_from_slice(&chunk[..read]);
+        }
+    }
+
+    /// The value of header `name` (case-insensitive) in a request head.
+    pub(crate) fn header(head: &str, name: &str) -> Option<String> {
+        head.split("\r\n").skip(1).find_map(|line| {
+            let (key, value) = line.split_once(':')?;
+            key.trim()
+                .eq_ignore_ascii_case(name)
+                .then(|| value.trim().to_string())
+        })
+    }
+
+    pub(crate) fn http_response(status: &str, content_type: &str, body: &str) -> String {
+        format!(
+            "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+    }
+
+    /// vLLM-like answers: `/v1/models` lists `served-name`, a chat
+    /// completion streams one chunk, anything else is 404.
+    pub(crate) fn served_model_answer(head: &str) -> String {
+        if head.starts_with("GET /v1/models ") {
+            http_response(
+                "200 OK",
+                "application/json",
+                r#"{"object":"list","data":[{"id":"served-name"}]}"#,
+            )
+        } else if head.starts_with("POST /v1/chat/completions ") {
+            http_response(
+                "200 OK",
+                "text/event-stream",
+                "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"}}]}\n\ndata: [DONE]\n\n",
+            )
+        } else {
+            http_response(
+                "404 Not Found",
+                "application/json",
+                r#"{"detail":"Not Found"}"#,
+            )
+        }
+    }
+
+    pub(crate) fn completion_requests(heads: &Heads) -> Vec<String> {
+        heads
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|head| head.starts_with("POST /v1/chat/completions "))
+            .cloned()
+            .collect()
+    }
+
+    pub(crate) fn llama_stub() -> crate::config::LlamaConfig {
+        toml::from_str("binary = \"unused\"\nmodel = \"unused\"").unwrap()
+    }
+
+    /// A node serving `org/model` through `backend`, and a relay client
+    /// whose outgoing messages land in the returned receiver.
+    pub(crate) fn node_with(
+        backend: Backend,
+        state: Arc<NodeRuntimeState>,
+    ) -> (
+        RelayClient,
+        mpsc::UnboundedReceiver<Message>,
+        Arc<SwapManager>,
+        Arc<NodeRuntimeState>,
+    ) {
+        let swap = SwapManager::new(
+            backend,
+            None,
+            "org/model".to_string(),
+            None,
+            llama_stub(),
+            vec![],
+            state.clone(),
+        );
+        let (relay, sent) = RelayClient::for_tests("node-under-test");
+        (relay, sent, swap, state)
+    }
+
+    /// A ready HTTP backend at `port` serving `served-name` as `org/model`.
+    pub(crate) fn ready_proxy(port: u16) -> Backend {
+        let proxy = InferenceProxy::new(port, "org/model", "served-name");
+        proxy.mark_ready_for_tests(true);
+        Backend::Http(proxy)
+    }
+
+    /// An `inferenceRequest` from `from` as the relay delivers it.
+    pub(crate) fn inference_request(
+        from: &str,
+        session: &str,
+        request_id: &str,
+    ) -> RelayDataPayload {
+        let message = serde_json::json!({
+            "inferenceRequest": {
+                "requestID": request_id,
+                "request": {
+                    "model": "org/model",
+                    "messages": [{ "role": "user", "content": "hello" }],
+                    "stream": true
+                },
+                "streaming": true
+            }
+        });
+        let data = base64::Engine::encode(
+            &base64::engine::general_purpose::STANDARD,
+            serde_json::to_vec(&message).unwrap(),
+        );
+        RelayDataPayload {
+            from_node_id: from.to_string(),
+            to_node_id: "node-under-test".to_string(),
+            session_id: session.to_string(),
+            data: Value::String(data),
+        }
+    }
+
+    /// The next cluster message the node sent, as `(kind, payload)`.
+    pub(crate) async fn next_message(
+        sent: &mut mpsc::UnboundedReceiver<Message>,
+    ) -> (String, Value) {
+        let message = tokio::time::timeout(Duration::from_secs(20), sent.recv())
+            .await
+            .expect("the node answers within 20s")
+            .expect("relay channel open");
+        let Message::Text(text) = message else {
+            panic!("unexpected relay frame: {message:?}");
+        };
+        let frame: Value = serde_json::from_str(&text).unwrap();
+        let bytes = teale_protocol::decode_relay_data(&frame["relayData"]["data"]).unwrap();
+        let cluster: Value = serde_json::from_slice(&bytes).unwrap();
+        let (kind, payload) = cluster.as_object().unwrap().iter().next().unwrap();
+        let payload = payload.get("_0").unwrap_or(payload).clone();
+        (kind.clone(), payload)
+    }
+
+    /// Skip streamed chunks; the request's final inferenceComplete or
+    /// inferenceError.
+    pub(crate) async fn final_message(
+        sent: &mut mpsc::UnboundedReceiver<Message>,
+    ) -> (String, Value) {
+        loop {
+            let (kind, payload) = next_message(sent).await;
+            if kind != "inferenceChunk" {
+                return (kind, payload);
+            }
+        }
+    }
+
+    /// Log lines written while the returned guard lives (this thread only;
+    /// `#[tokio::test]` runs spawned tasks on the same thread).
+    pub(crate) fn capture_logs() -> (tracing::subscriber::DefaultGuard, Arc<Mutex<Vec<u8>>>) {
+        #[derive(Clone)]
+        struct Sink(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Sink {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let logs = Arc::new(Mutex::new(Vec::new()));
+        let sink = Sink(logs.clone());
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::INFO)
+            .with_writer(move || sink.clone())
+            .finish();
+        (tracing::subscriber::set_default(subscriber), logs)
+    }
+
+    pub(crate) fn log_lines(logs: &Arc<Mutex<Vec<u8>>>) -> Vec<String> {
+        String::from_utf8_lossy(&logs.lock().unwrap())
+            .lines()
+            .map(str::to_string)
+            .collect()
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use super::testing;
     use super::{
-        peer_not_found_id, pre_first_token_queued, SendFailureThrottle, SEND_FAILURE_LOG_INTERVAL,
+        handle_relay_data, peer_not_found_id, pre_first_token_queued, NodeRuntimeState,
+        SendFailureThrottle, SEND_FAILURE_LOG_INTERVAL,
     };
+    use std::sync::Arc;
     use std::time::Instant;
+
+    #[tokio::test]
+    async fn inference_request_id_goes_to_the_backend_as_x_request_id() {
+        let (port, heads) = testing::recording_backend(testing::served_model_answer).await;
+        let (relay, mut sent, swap, state) = testing::node_with(
+            testing::ready_proxy(port),
+            Arc::new(NodeRuntimeState::new(1)),
+        );
+        let longest = "x".repeat(128);
+        for (session, id) in [("s-1", "req-1.a_B-9"), ("s-2", longest.as_str())] {
+            let request = testing::inference_request("peer-1", session, id);
+            handle_relay_data(&relay, &request, &swap, &state, &serde_json::json!({})).await;
+            let (kind, payload) = testing::final_message(&mut sent).await;
+            assert_eq!(kind, "inferenceComplete", "{payload}");
+        }
+
+        let completions = testing::completion_requests(&heads);
+        assert_eq!(completions.len(), 2);
+        let sent_ids: Vec<Option<String>> = completions
+            .iter()
+            .map(|head| testing::header(head, "x-request-id"))
+            .collect();
+        assert_eq!(
+            sent_ids,
+            vec![Some("req-1.a_B-9".to_string()), Some(longest.clone())]
+        );
+    }
+
+    #[tokio::test]
+    async fn refused_request_id_is_served_without_x_request_id() {
+        let (port, heads) = testing::recording_backend(testing::served_model_answer).await;
+        let (relay, mut sent, swap, state) = testing::node_with(
+            testing::ready_proxy(port),
+            Arc::new(NodeRuntimeState::new(1)),
+        );
+        let too_long = "x".repeat(129);
+        let refused = [
+            too_long.as_str(),
+            "",
+            "two words",
+            "id\r\nx-injected: 1",
+            "caf\u{e9}",
+            "a/b",
+        ];
+        let (_log_guard, logs) = testing::capture_logs();
+        for (index, id) in refused.iter().enumerate() {
+            let request = testing::inference_request("peer-1", &format!("s-{index}"), id);
+            handle_relay_data(&relay, &request, &swap, &state, &serde_json::json!({})).await;
+            let (kind, payload) = testing::final_message(&mut sent).await;
+            assert_eq!(kind, "inferenceComplete", "id {id:?}: {payload}");
+        }
+
+        let completions = testing::completion_requests(&heads);
+        assert_eq!(completions.len(), refused.len());
+        for head in &completions {
+            assert_eq!(testing::header(head, "x-request-id"), None, "{head}");
+            assert_eq!(testing::header(head, "x-injected"), None, "{head}");
+        }
+        // One log line per refused id, with the id escaped onto that line.
+        let lines = testing::log_lines(&logs);
+        let refusals = lines
+            .iter()
+            .filter(|line| line.contains("not sent to the backend as X-Request-Id"))
+            .count();
+        assert_eq!(refusals, refused.len(), "{lines:#?}");
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains(r#""id\r\nx-injected: 1""#)),
+            "{lines:#?}"
+        );
+    }
 
     #[test]
     fn din_queue_join_leave_respects_depth() {
