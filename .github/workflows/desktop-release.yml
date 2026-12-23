@@ -36,7 +36,7 @@ jobs:
               --repo "$GITHUB_REPOSITORY" \
               --verify-tag \
               --title "Teale $TAG" \
-              --notes "Desktop release assets for Teale (Windows Teale.exe, Linux Teale-linux-x86_64.tar.gz) with SHA-256 checksum files."
+              --notes "Desktop release assets for Teale (Windows Teale.exe, Linux Teale-linux-x86_64.tar.gz) and the Linux server node (teale-node-linux-x86_64.tar.gz), with SHA-256 checksum files."
           fi
 
   windows:
@@ -49,4 +49,15 @@ jobs:
     name: Linux
     needs: create-release
     uses: ./.github/workflows/linux-desktop.yml
+    secrets: inherit
+
+  linux-node:
+    name: Linux node
+    needs: create-release
+    # The called jobs download this run's artifact (actions: read) and
+    # upload it to the release (contents: write).
+    permissions:
+      contents: write
+      actions: read
+    uses: ./.github/workflows/linux-node.yml
     secrets: inherit
