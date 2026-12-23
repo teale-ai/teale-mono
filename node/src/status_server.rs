@@ -41,7 +41,7 @@ use crate::account_session::{AccountSession, AccountSessionStore, ACCOUNT_SESSIO
 use crate::cluster::NodeRuntimeState;
 use crate::config::LlamaConfig;
 use crate::hardware::HardwareCapability;
-use crate::model_registry::{PersistedRegistry, RegistryStore};
+use crate::model_registry::{PersistedRegistry, RegistryStore, SupplyPauseStore};
 use crate::privacy_filter::{
     PreparedPrivacyRequest, PrivacyFilterMode, PrivacyFilterService, PrivacyFilterSnapshot,
     StreamingPlaceholderRestorer,
@@ -618,6 +618,10 @@ pub struct StatusState {
     hardware: HardwareCapability,
     model_dir: PathBuf,
     registry_store: RegistryStore,
+    /// The user's supply pause, saved beside the registry.
+    supply_pause: SupplyPauseStore,
+    /// Keeps the saved pause in the order of the pause/resume calls.
+    supply_pause_order: Arc<std::sync::Mutex<()>>,
     swap: Arc<SwapManager>,
     llama_template: Option<LlamaConfig>,
     account_sessions: AccountSessionStore,
@@ -651,6 +655,23 @@ impl StatusState {
                 account_sessions.path().display()
             );
         }
+        // A pause the user set before a restart or a crash holds: this runs
+        // before the node first tells the relay it is available.
+        let supply_pause = SupplyPauseStore::beside(&registry_store);
+        match supply_pause.load() {
+            Ok(true) => {
+                node_state.user_paused.store(true, Ordering::SeqCst);
+                info!(
+                    "supply is paused (saved in {}); turn supply on to serve again",
+                    supply_pause.path().display()
+                );
+            }
+            Ok(false) => {}
+            Err(err) => warn!(
+                "cannot read the saved supply pause {}: {err:#}; starting with supply on",
+                supply_pause.path().display()
+            ),
+        }
         Self {
             requests_today: Arc::new(AtomicU64::new(0)),
             credits_today: Arc::new(std::sync::atomic::AtomicI64::new(0)),
@@ -659,6 +680,8 @@ impl StatusState {
             hardware,
             model_dir,
             registry_store,
+            supply_pause,
+            supply_pause_order: Arc::new(std::sync::Mutex::new(())),
             swap,
             llama_template,
             account_sessions,
@@ -775,11 +798,28 @@ impl StatusState {
     }
 
     pub async fn pause_supply(&self) {
-        self.node_state.user_paused.store(true, Ordering::SeqCst);
+        self.set_supply_paused(true);
     }
 
     pub async fn resume_supply(&self) {
-        self.node_state.user_paused.store(false, Ordering::SeqCst);
+        self.set_supply_paused(false);
+    }
+
+    /// The pause applies at once and is saved so that it survives a
+    /// restart; a save that fails is a WARN and the pause still applies.
+    fn set_supply_paused(&self, paused: bool) {
+        let _order = self
+            .supply_pause_order
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.node_state.user_paused.store(paused, Ordering::SeqCst);
+        if let Err(err) = self.supply_pause.save(paused) {
+            let after_restart = if paused { "serving" } else { "paused" };
+            warn!(
+                "cannot save the supply pause in {}: {err:#}; a restart would start the node {after_restart}",
+                self.supply_pause.path().display()
+            );
+        }
     }
 
     pub fn set_pin_runtime(&self, runtime: Arc<crate::pin::runtime::PinRuntime>) {
@@ -2283,9 +2323,13 @@ async fn proxy_chat_completion(
                 .as_ref()
                 .map(|config| config.port)
                 .unwrap_or(11436);
+            let api_key = state
+                .llama_template
+                .as_ref()
+                .and_then(|config| config.api_key.clone());
             (
                 format!("http://127.0.0.1:{port}/v1/chat/completions"),
-                None,
+                api_key,
                 PreparedPrivacyRequest {
                     request,
                     placeholder_map: HashMap::new(),
@@ -3153,6 +3197,9 @@ mod tests {
             context_size: 8192,
             port: 11436,
             extra_args: vec![],
+            api_key: None,
+            busy_metrics_url: None,
+            busy_waiting_metric: None,
         }
     }
 
@@ -3581,6 +3628,79 @@ mod tests {
 
         let result = route("POST", "/v1/desktop/app/auth/session", b"{}", state).await;
         assert!(matches!(result, Err(("410 Gone", _))));
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// A relay inferenceRequest to the node behind `state`; its answer.
+    async fn relay_request_answer(state: &StatusState) -> (String, serde_json::Value) {
+        let (relay, mut sent, swap, node_state) =
+            crate::cluster::testing::node_with(Backend::Unavailable, state.node_state_handle());
+        let request = crate::cluster::testing::inference_request("peer-1", "s-1", "req-1");
+        crate::cluster::handle_relay_data(
+            &relay,
+            &request,
+            &swap,
+            &node_state,
+            &serde_json::json!({}),
+        )
+        .await;
+        crate::cluster::testing::next_message(&mut sent).await
+    }
+
+    #[tokio::test]
+    async fn supply_pause_survives_a_restart() {
+        let tmp = temp_dir();
+        let relay_url = || "wss://relay.teale.com/ws".to_string();
+        let state = build_state(&tmp, relay_url(), Some(dummy_llama()));
+        route(
+            "POST",
+            "/v1/desktop/app/supply",
+            br#"{"enabled":false}"#,
+            state.clone(),
+        )
+        .await
+        .expect("supply off");
+        let (kind, paused_answer) = relay_request_answer(&state).await;
+        assert_eq!(kind, "inferenceError");
+        drop(state);
+
+        // A restart: the runtime state is built again from the same folder.
+        let restarted = build_state(&tmp, relay_url(), Some(dummy_llama()));
+        assert!(!restarted.snapshot().await.supply_enabled);
+        let (kind, answer) = relay_request_answer(&restarted).await;
+        assert_eq!(kind, "inferenceError");
+        assert_eq!(answer, paused_answer);
+        assert_eq!(answer["errorMessage"], "node is paused");
+        assert_eq!(answer["code"], "unavailable");
+
+        // Supply on clears it: the next start serves.
+        route(
+            "POST",
+            "/v1/desktop/app/supply",
+            br#"{"enabled":true}"#,
+            restarted.clone(),
+        )
+        .await
+        .expect("supply on");
+        drop(restarted);
+        let again = build_state(&tmp, relay_url(), Some(dummy_llama()));
+        assert!(again.snapshot().await.supply_enabled);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn unreadable_saved_supply_pause_starts_serving_with_one_warn() {
+        let tmp = temp_dir();
+        std::fs::write(tmp.join("supply-state.json"), b"{not json").unwrap();
+        let (log_guard, logs) = crate::cluster::testing::capture_logs();
+        let state = build_state(&tmp, "wss://relay.teale.com/ws".into(), Some(dummy_llama()));
+        drop(log_guard);
+        assert!(state.snapshot().await.supply_enabled);
+        let warns: Vec<String> = crate::cluster::testing::log_lines(&logs)
+            .into_iter()
+            .filter(|line| line.contains("WARN") && line.contains("supply-state.json"))
+            .collect();
+        assert_eq!(warns.len(), 1, "{warns:#?}");
         let _ = std::fs::remove_dir_all(&tmp);
     }
 

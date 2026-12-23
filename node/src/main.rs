@@ -10,6 +10,7 @@
 
 mod account_session;
 mod backend;
+mod busy_check;
 mod cluster;
 mod config;
 mod gateway_wallet;
@@ -511,6 +512,9 @@ fn default_llama_stub() -> config::LlamaConfig {
         context_size: 4096,
         port: 11436,
         extra_args: vec![],
+        api_key: None,
+        busy_metrics_url: None,
+        busy_waiting_metric: None,
     }
 }
 
@@ -531,7 +535,7 @@ async fn start_backend(
         }
 
         backend_name => {
-            let (port, model_id, backend_model_id) = match backend_name {
+            let (port, model_id, backend_model_id, api_key, busy_check) = match backend_name {
                 "mnn" => {
                     let mnn = config.mnn.as_ref().unwrap();
                     let mid = mnn.model_id.clone().unwrap_or_else(|| {
@@ -540,7 +544,7 @@ async fn start_backend(
                             .map(|f| f.to_string_lossy().to_string())
                             .unwrap_or_else(|| mnn.model_dir.clone())
                     });
-                    (mnn.port, mid.clone(), mid)
+                    (mnn.port, mid.clone(), mid, None, (None, None))
                 }
                 "ds4" => {
                     let ds4 = config.ds4.as_ref().unwrap();
@@ -551,6 +555,8 @@ async fn start_backend(
                         ds4.port,
                         ds4.resolved_model_id(),
                         ds4.resolved_backend_model_id(),
+                        None,
+                        (None, None),
                     )
                 }
                 _ => {
@@ -562,11 +568,19 @@ async fn start_backend(
                         llama.port,
                         llama.resolved_model_id(),
                         llama.resolved_backend_model_id(),
+                        llama.api_key.as_deref(),
+                        (
+                            llama.busy_metrics_url.as_deref(),
+                            llama.busy_waiting_metric.as_deref(),
+                        ),
                     )
                 }
             };
 
-            let inference = InferenceProxy::new(port, &model_id, &backend_model_id);
+            let (busy_metrics_url, busy_waiting_metric) = busy_check;
+            let inference = InferenceProxy::new(port, &model_id, &backend_model_id)
+                .with_api_key(api_key)?
+                .with_busy_check(busy_metrics_url, busy_waiting_metric)?;
 
             let supervisor_opt = if args.no_backend {
                 info!(
@@ -1059,8 +1073,10 @@ async fn drain_in_flight(state: &Arc<NodeRuntimeState>, timeout_seconds: u64) {
 
 #[cfg(test)]
 mod tests {
-    use super::ReconnectBackoff;
+    use super::{start_backend, Args, Config, ReconnectBackoff};
+    use clap::Parser;
     use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     #[test]
     fn reconnect_backoff_grows_caps_and_resets() {
@@ -1085,5 +1101,353 @@ mod tests {
         assert_eq!(backoff.next_delay(Some(wait), 0.5), wait);
         let short = Duration::from_millis(10);
         assert!(backoff.next_delay(Some(short), 0.0) >= Duration::from_secs(2));
+    }
+
+    /// A backend like vLLM with `--api-key`: `/v1` paths answer 401 unless
+    /// the request carries the key, everything else is unguarded.
+    async fn keyed_backend(key: &'static str) -> u16 {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut buffer = vec![0u8; 8192];
+                let read = stream.read(&mut buffer).await.unwrap_or(0);
+                let request = String::from_utf8_lossy(&buffer[..read]).to_ascii_lowercase();
+                let authorized = request.contains(&format!("authorization: bearer {key}\r\n"));
+                let (status, body) = if request.starts_with("get /v1/") && !authorized {
+                    ("401 Unauthorized", r#"{"error":"Unauthorized"}"#)
+                } else if request.starts_with("get /v1/models ") {
+                    (
+                        "200 OK",
+                        r#"{"object":"list","data":[{"id":"served-name"}]}"#,
+                    )
+                } else {
+                    ("404 Not Found", r#"{"detail":"Not Found"}"#)
+                };
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+            }
+        });
+        port
+    }
+
+    #[tokio::test]
+    async fn no_backend_start_sends_the_configured_api_key() {
+        let port = keyed_backend("sk-test-key").await;
+        let config: Config = toml::from_str(&format!(
+            r#"
+            [relay]
+            url = "ws://127.0.0.1:9/ws"
+
+            [llama]
+            binary = "unused"
+            model = "unused"
+            model_id = "org/model"
+            backend_model_id = "served-name"
+            port = {port}
+            api_key = "sk-test-key"
+
+            [node]
+            display_name = "key"
+            "#
+        ))
+        .unwrap();
+        let args = Args::parse_from(["teale-node", "--no-backend"]);
+
+        let (backend, model_id, supervisor) = start_backend(&config, &args)
+            .await
+            .expect("a backend that requires the configured key comes up healthy");
+
+        assert_eq!(model_id, "org/model");
+        assert!(supervisor.is_none());
+        assert!(backend.is_ready());
+    }
+
+    /// A `--no-backend` config for a backend at `port`, serving
+    /// `served-name`; `api_key` is an extra `[llama]` line or empty.
+    fn no_backend_config(port: u16, api_key: &str) -> Config {
+        toml::from_str(&format!(
+            r#"
+            [relay]
+            url = "ws://127.0.0.1:9/ws"
+
+            [llama]
+            binary = "unused"
+            model = "unused"
+            model_id = "org/model"
+            backend_model_id = "served-name"
+            port = {port}
+            {api_key}
+
+            [node]
+            display_name = "start"
+            "#
+        ))
+        .unwrap()
+    }
+
+    /// The error a `--no-backend` start ends with (it must fail).
+    async fn no_backend_start_error(config: &Config) -> String {
+        let args = Args::parse_from(["teale-node", "--no-backend"]);
+        match start_backend(config, &args).await {
+            Ok(_) => panic!("the start must fail"),
+            Err(err) => {
+                let error = format!("{err:#}");
+                println!("start error: {error}");
+                error
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn no_backend_start_error_names_an_address_where_nothing_answers() {
+        // A port that was free a moment ago: nothing listens there.
+        let port = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.local_addr().unwrap().port()
+        };
+        let error = no_backend_start_error(&no_backend_config(port, "")).await;
+        assert!(
+            error.starts_with("backend health check timed out after 10s"),
+            "{error}"
+        );
+        assert!(
+            error.contains(&format!("nothing answered at http://127.0.0.1:{port}")),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn no_backend_start_error_says_the_server_asks_for_an_api_key() {
+        let port = keyed_backend("sk-test-key").await;
+        let error = no_backend_start_error(&no_backend_config(port, "")).await;
+        assert!(
+            error.starts_with("backend health check timed out after 10s"),
+            "{error}"
+        );
+        assert!(error.contains("HTTP 401"), "{error}");
+        assert!(
+            error.contains("the server asks for an API key: set [llama] api_key"),
+            "{error}"
+        );
+
+        // A wrong key is named as refused, and never printed.
+        let error =
+            no_backend_start_error(&no_backend_config(port, r#"api_key = "sk-wrong-secret""#))
+                .await;
+        assert!(error.contains("HTTP 401"), "{error}");
+        assert!(
+            error.contains("refused the configured [llama] api_key"),
+            "{error}"
+        );
+        assert!(!error.contains("sk-wrong-secret"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn no_backend_start_error_names_another_http_status() {
+        let (port, _) = crate::cluster::testing::recording_backend(|head| {
+            if head.starts_with("GET /v1/models ") {
+                crate::cluster::testing::http_response(
+                    "500 Internal Server Error",
+                    "application/json",
+                    "{}",
+                )
+            } else {
+                crate::cluster::testing::http_response("404 Not Found", "application/json", "{}")
+            }
+        })
+        .await;
+        let error = no_backend_start_error(&no_backend_config(port, "")).await;
+        assert!(
+            error.starts_with("backend health check timed out after 10s"),
+            "{error}"
+        );
+        assert!(
+            error.contains("HTTP 500 Internal Server Error from /v1/models"),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn no_backend_start_error_lists_the_model_ids_the_server_has() {
+        let (port, _) = crate::cluster::testing::recording_backend(|head| {
+            if head.starts_with("GET /v1/models ") {
+                let data: Vec<_> = (1..=6)
+                    .map(|n| serde_json::json!({ "id": format!("other-model-{n}") }))
+                    .collect();
+                let body = serde_json::json!({ "object": "list", "data": data }).to_string();
+                crate::cluster::testing::http_response("200 OK", "application/json", &body)
+            } else {
+                crate::cluster::testing::http_response("404 Not Found", "application/json", "{}")
+            }
+        })
+        .await;
+        let error = no_backend_start_error(&no_backend_config(port, "")).await;
+        assert!(
+            error.starts_with("backend health check timed out after 10s"),
+            "{error}"
+        );
+        assert!(error.contains("\"served-name\""), "{error}");
+        for n in 1..=5 {
+            assert!(error.contains(&format!("\"other-model-{n}\"")), "{error}");
+        }
+        assert!(!error.contains("other-model-6"), "{error}");
+    }
+
+    /// A vLLM-like stand-in: the served model, streamed completions, and a
+    /// Prometheus page in vLLM's shape whose waiting gauge reads
+    /// `waiting_0` and `waiting_1` on two engines. `None` for the page:
+    /// `/metrics` is 404.
+    async fn shared_backend(
+        page: Option<(&'static str, &'static str)>,
+    ) -> (u16, crate::cluster::testing::Heads) {
+        use crate::cluster::testing::{http_response, served_model_answer};
+        crate::cluster::testing::recording_backend(move |head| {
+            if !head.starts_with("GET /metrics ") {
+                return served_model_answer(head);
+            }
+            let Some((waiting_0, waiting_1)) = page else {
+                return http_response("404 Not Found", "application/json", r#"{"detail":"Not Found"}"#);
+            };
+            let body = format!(
+                concat!(
+                    "# HELP vllm:num_requests_running Number of requests in model execution batches.\n",
+                    "# TYPE vllm:num_requests_running gauge\n",
+                    "vllm:num_requests_running{{engine=\"0\",model_name=\"served-name\"}} 2.0\n",
+                    "# HELP vllm:num_requests_waiting Number of requests waiting to be processed.\n",
+                    "# TYPE vllm:num_requests_waiting gauge\n",
+                    "vllm:num_requests_waiting{{engine=\"0\",model_name=\"served-name\"}} {}\n",
+                    "vllm:num_requests_waiting{{engine=\"1\",model_name=\"a \\\"b\\\" }}, c\"}} {} 1766500000000\n",
+                    "# HELP vllm:num_requests_waiting_by_reason Number of waiting requests by reason.\n",
+                    "# TYPE vllm:num_requests_waiting_by_reason gauge\n",
+                    "vllm:num_requests_waiting_by_reason{{engine=\"0\",model_name=\"served-name\",reason=\"capacity\"}} 7.0\n",
+                ),
+                waiting_0, waiting_1
+            );
+            http_response("200 OK", "text/plain; version=0.0.4; charset=utf-8", &body)
+        })
+        .await
+    }
+
+    /// Start a `--no-backend` node on `config`, send it one relay
+    /// inferenceRequest; the answer and how long it took.
+    async fn one_relay_request(
+        config: &Config,
+        request_id: &str,
+    ) -> (String, serde_json::Value, std::time::Duration) {
+        let args = Args::parse_from(["teale-node", "--no-backend"]);
+        let (backend, _, _) = start_backend(config, &args).await.expect("start");
+        let (relay, mut sent, swap, state) = crate::cluster::testing::node_with(
+            backend,
+            std::sync::Arc::new(crate::cluster::NodeRuntimeState::new(1)),
+        );
+        let request = crate::cluster::testing::inference_request("peer-1", "s-1", request_id);
+        let started = std::time::Instant::now();
+        crate::cluster::handle_relay_data(&relay, &request, &swap, &state, &serde_json::json!({}))
+            .await;
+        let (kind, payload) = crate::cluster::testing::final_message(&mut sent).await;
+        (kind, payload, started.elapsed())
+    }
+
+    fn busy_config(port: u16, metrics_url: &str) -> Config {
+        no_backend_config(port, &format!("busy_metrics_url = \"{metrics_url}\""))
+    }
+
+    fn requests_to(heads: &crate::cluster::testing::Heads, prefix: &str) -> usize {
+        heads
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|head| head.starts_with(prefix))
+            .count()
+    }
+
+    #[tokio::test]
+    async fn busy_check_answers_queue_full_at_once_while_the_backend_has_requests_waiting() {
+        let (port, heads) = shared_backend(Some(("0.0", "1.0"))).await;
+        let config = busy_config(port, &format!("http://127.0.0.1:{port}/metrics"));
+        let (kind, answer, took) = one_relay_request(&config, "req-busy").await;
+        assert_eq!(kind, "inferenceError", "{answer}");
+        assert_eq!(answer["code"], "queue_full");
+        assert_eq!(answer["errorMessage"], "queue full");
+        assert!(took < std::time::Duration::from_secs(1), "{took:?}");
+        assert_eq!(requests_to(&heads, "GET /metrics "), 1);
+        assert_eq!(requests_to(&heads, "POST /v1/chat/completions "), 0);
+    }
+
+    #[tokio::test]
+    async fn busy_check_serves_while_nothing_waits() {
+        let (port, heads) = shared_backend(Some(("0.0", "0"))).await;
+        let config = busy_config(port, &format!("http://127.0.0.1:{port}/metrics"));
+        let (kind, answer, _) = one_relay_request(&config, "req-free").await;
+        assert_eq!(kind, "inferenceComplete", "{answer}");
+        assert_eq!(requests_to(&heads, "GET /metrics "), 1);
+        assert_eq!(requests_to(&heads, "POST /v1/chat/completions "), 1);
+    }
+
+    #[tokio::test]
+    async fn busy_check_fails_open_on_a_404_page_with_one_warn() {
+        let (port, heads) = shared_backend(None).await;
+        let config = busy_config(port, &format!("http://127.0.0.1:{port}/metrics"));
+        let (log_guard, logs) = crate::cluster::testing::capture_logs();
+        let args = Args::parse_from(["teale-node", "--no-backend"]);
+        let (backend, _, _) = start_backend(&config, &args).await.expect("start");
+        let (relay, mut sent, swap, state) = crate::cluster::testing::node_with(
+            backend,
+            std::sync::Arc::new(crate::cluster::NodeRuntimeState::new(1)),
+        );
+        for session in ["s-1", "s-2"] {
+            let request = crate::cluster::testing::inference_request("peer-1", session, "req-404");
+            crate::cluster::handle_relay_data(
+                &relay,
+                &request,
+                &swap,
+                &state,
+                &serde_json::json!({}),
+            )
+            .await;
+            let (kind, answer) = crate::cluster::testing::final_message(&mut sent).await;
+            assert_eq!(kind, "inferenceComplete", "{answer}");
+        }
+        drop(log_guard);
+        assert_eq!(requests_to(&heads, "GET /metrics "), 2);
+        assert_eq!(requests_to(&heads, "POST /v1/chat/completions "), 2);
+        let warns: Vec<String> = crate::cluster::testing::log_lines(&logs)
+            .into_iter()
+            .filter(|line| line.contains("WARN") && line.contains("busy check"))
+            .collect();
+        assert_eq!(warns.len(), 1, "{warns:#?}");
+        assert!(warns[0].contains("HTTP 404"), "{warns:#?}");
+    }
+
+    #[tokio::test]
+    async fn busy_check_fails_open_when_the_page_does_not_answer_in_time() {
+        let (port, heads) = shared_backend(Some(("1.0", "1.0"))).await;
+        // A listener that takes the connection and never answers.
+        let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let silent_port = silent.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((stream, _)) = silent.accept().await {
+                held.push(stream);
+            }
+        });
+        let config = busy_config(port, &format!("http://127.0.0.1:{silent_port}/metrics"));
+        let (kind, answer, took) = one_relay_request(&config, "req-slow").await;
+        assert_eq!(kind, "inferenceComplete", "{answer}");
+        assert!(took < std::time::Duration::from_secs(5), "{took:?}");
+        assert_eq!(requests_to(&heads, "POST /v1/chat/completions "), 1);
+    }
+
+    #[tokio::test]
+    async fn without_busy_metrics_url_no_page_is_read() {
+        let (port, heads) = shared_backend(Some(("1.0", "1.0"))).await;
+        let (kind, answer, _) = one_relay_request(&no_backend_config(port, ""), "req-unset").await;
+        assert_eq!(kind, "inferenceComplete", "{answer}");
+        assert_eq!(requests_to(&heads, "GET /metrics "), 0);
+        assert_eq!(requests_to(&heads, "POST /v1/chat/completions "), 1);
     }
 }

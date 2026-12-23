@@ -94,6 +94,19 @@ pub struct InferenceProxy {
     backend_model_id: String,
     client: reqwest::Client,
     ready: Arc<AtomicBool>,
+    /// An API key rides on every request (only to word a start failure).
+    sends_api_key: bool,
+    /// `[llama] busy_metrics_url`: None = no busy check.
+    busy_check: Option<Arc<crate::busy_check::BusyCheck>>,
+}
+
+/// One start probe's answer about the configured model.
+enum ProbeAnswer {
+    /// The path is not served (404/405): ask the next one.
+    NotServed,
+    Ready,
+    /// The backend answered and the model is not ready: what was seen.
+    NotReady(String),
 }
 
 impl InferenceProxy {
@@ -102,14 +115,46 @@ impl InferenceProxy {
             base_url: format!("http://127.0.0.1:{}", port),
             advertised_model_id: advertised_model_id.to_string(),
             backend_model_id: backend_model_id.to_string(),
-            client: reqwest::Client::builder()
-                // Total request budget, prefill + generation (see
-                // STREAM_BUDGET_SECONDS for the current value and why).
-                .timeout(std::time::Duration::from_secs(STREAM_BUDGET_SECONDS))
-                .build()
-                .expect("reqwest client build failed"),
+            client: backend_client(reqwest::header::HeaderMap::new()),
             ready: Arc::new(AtomicBool::new(false)),
+            sends_api_key: false,
+            busy_check: None,
         }
+    }
+
+    /// Send `Authorization: Bearer <api_key>` on every request to the
+    /// backend (probes, /slots, completions): a backend started with an API
+    /// key, such as vLLM with `--api-key`, refuses `/v1` requests without it.
+    pub fn with_api_key(mut self, api_key: Option<&str>) -> anyhow::Result<Self> {
+        let Some(key) = api_key.map(str::trim).filter(|key| !key.is_empty()) else {
+            return Ok(self);
+        };
+        let mut value = reqwest::header::HeaderValue::from_str(&format!("Bearer {key}"))
+            .map_err(|_| anyhow::anyhow!("api_key is not a valid HTTP header value"))?;
+        value.set_sensitive(true);
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(reqwest::header::AUTHORIZATION, value);
+        self.client = backend_client(headers);
+        self.sends_api_key = true;
+        Ok(self)
+    }
+
+    /// Read a shared backend's Prometheus page before each request is
+    /// passed on (`[llama] busy_metrics_url`, `busy_waiting_metric`).
+    /// Unset URL: no check.
+    pub fn with_busy_check(
+        mut self,
+        metrics_url: Option<&str>,
+        waiting_metric: Option<&str>,
+    ) -> anyhow::Result<Self> {
+        self.busy_check =
+            crate::busy_check::BusyCheck::new(metrics_url, waiting_metric)?.map(Arc::new);
+        Ok(self)
+    }
+
+    /// The busy check, when one is configured.
+    pub fn busy_check(&self) -> Option<Arc<crate::busy_check::BusyCheck>> {
+        self.busy_check.clone()
     }
 
     pub fn loaded_models(&self) -> Vec<String> {
@@ -133,17 +178,23 @@ impl InferenceProxy {
         self.set_ready(ready);
     }
 
-    /// Wait for backend to become healthy (up to timeout_secs).
+    /// Wait for backend to become healthy (up to timeout_secs). On timeout
+    /// the error says what the last probe saw.
     pub async fn wait_for_health(&self, timeout_secs: u64) -> anyhow::Result<()> {
         let deadline = tokio::time::Instant::now() + tokio::time::Duration::from_secs(timeout_secs);
+        let mut last_seen = "no probe finished".to_string();
 
         loop {
             if tokio::time::Instant::now() > deadline {
                 self.set_ready(false);
-                anyhow::bail!("backend health check timed out after {}s", timeout_secs);
+                anyhow::bail!(
+                    "backend health check timed out after {}s: {}",
+                    timeout_secs,
+                    last_seen
+                );
             }
-            match self.backend_model_is_ready().await {
-                Ok(true) => {
+            match self.probe_backend_model().await {
+                Ok(ProbeAnswer::Ready) => {
                     self.set_ready(true);
                     info!(
                         "backend is healthy at {} with model {}",
@@ -151,8 +202,27 @@ impl InferenceProxy {
                     );
                     return Ok(());
                 }
-                Ok(false) => {}
-                Err(err) => debug!("backend health probe failed: {}", err),
+                Ok(ProbeAnswer::NotReady(seen)) => last_seen = seen,
+                Ok(ProbeAnswer::NotServed) => {
+                    let paths = "/ollama/api/ps, /v1/models and /health";
+                    last_seen =
+                        format!("{} serves none of {paths} (HTTP 404 or 405)", self.base_url);
+                }
+                Err(err) => {
+                    debug!("backend health probe failed: {}", err);
+                    let unreadable = err
+                        .downcast_ref::<reqwest::Error>()
+                        .is_some_and(|e| e.is_decode() || e.is_body());
+                    last_seen = if unreadable {
+                        format!("unreadable answer from {}: {:#}", self.base_url, err)
+                    } else {
+                        format!(
+                            "nothing answered at {} ({})",
+                            self.base_url,
+                            err.root_cause()
+                        )
+                    };
+                }
             }
             tokio::time::sleep(tokio::time::Duration::from_secs(2)).await;
         }
@@ -208,9 +278,12 @@ impl InferenceProxy {
 
     /// Stream a chat completion. Returns a **bounded** receiver — back-pressure
     /// propagates to the SSE reader task when the consumer is slow.
+    /// `request_id` goes to the backend as `X-Request-Id` (pass only an id
+    /// that `backend_request_id` accepted).
     pub async fn stream_completion(
         &self,
         request: &ChatCompletionRequest,
+        request_id: Option<&str>,
     ) -> anyhow::Result<mpsc::Receiver<StreamEvent>> {
         let url = format!("{}/v1/chat/completions", self.base_url);
 
@@ -227,16 +300,14 @@ impl InferenceProxy {
             object.remove("stream_options");
         }
 
-        let response = self
-            .client
-            .post(&url)
-            .json(&body)
-            .send()
-            .await
-            .map_err(|e| {
-                self.set_ready(false);
-                anyhow::anyhow!("backend request failed: {}", e)
-            })?;
+        let mut post = self.client.post(&url).json(&body);
+        if let Some(request_id) = request_id {
+            post = post.header("X-Request-Id", request_id);
+        }
+        let response = post.send().await.map_err(|e| {
+            self.set_ready(false);
+            anyhow::anyhow!("backend request failed: {}", e)
+        })?;
 
         if !response.status().is_success() {
             let status = response.status();
@@ -375,16 +446,40 @@ impl InferenceProxy {
     }
 
     async fn backend_model_is_ready(&self) -> anyhow::Result<bool> {
-        if let Some(loaded) = self.backend_model_ready_via_ollama_ps().await? {
-            return Ok(loaded);
+        Ok(matches!(
+            self.probe_backend_model().await?,
+            ProbeAnswer::Ready
+        ))
+    }
+
+    /// The probes in order (/ollama/api/ps, /v1/models, /health): the first
+    /// path the backend serves decides.
+    async fn probe_backend_model(&self) -> anyhow::Result<ProbeAnswer> {
+        let answer = self.backend_model_ready_via_ollama_ps().await?;
+        if !matches!(answer, ProbeAnswer::NotServed) {
+            return Ok(answer);
         }
-        if let Some(loaded) = self.backend_model_ready_via_openai_models().await? {
-            return Ok(loaded);
+        let answer = self.backend_model_ready_via_openai_models().await?;
+        if !matches!(answer, ProbeAnswer::NotServed) {
+            return Ok(answer);
         }
-        if let Some(healthy) = self.backend_healthy_via_health().await? {
-            return Ok(healthy);
-        }
-        Ok(false)
+        self.backend_healthy_via_health().await
+    }
+
+    /// A probe path answered with an error status. Never names the key.
+    fn status_seen(&self, path: &str, status: reqwest::StatusCode) -> ProbeAnswer {
+        let why = match status {
+            reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN
+                if self.sends_api_key =>
+            {
+                ": the server refused the configured [llama] api_key"
+            }
+            reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN => {
+                ": the server asks for an API key: set [llama] api_key"
+            }
+            _ => "",
+        };
+        ProbeAnswer::NotReady(format!("HTTP {status} from {path}{why}"))
     }
 
     /// Live llama.cpp /slots occupancy: (busy, total), or None when the
@@ -418,52 +513,116 @@ impl InferenceProxy {
             .flatten()
     }
 
-    async fn backend_model_ready_via_ollama_ps(&self) -> anyhow::Result<Option<bool>> {
-        let url = format!("{}/ollama/api/ps", self.base_url);
-        let response = self.client.get(&url).send().await?;
+    async fn backend_model_ready_via_ollama_ps(&self) -> anyhow::Result<ProbeAnswer> {
+        let path = "/ollama/api/ps";
+        let response = self
+            .client
+            .get(format!("{}{}", self.base_url, path))
+            .send()
+            .await?;
         match response.status() {
-            reqwest::StatusCode::NOT_FOUND | reqwest::StatusCode::METHOD_NOT_ALLOWED => Ok(None),
-            status if !status.is_success() => Ok(Some(false)),
+            reqwest::StatusCode::NOT_FOUND | reqwest::StatusCode::METHOD_NOT_ALLOWED => {
+                Ok(ProbeAnswer::NotServed)
+            }
+            status if !status.is_success() => Ok(self.status_seen(path, status)),
             _ => {
                 let payload = response.json::<Value>().await?;
-                Ok(Some(model_id_in_ollama_ps(
-                    &payload,
-                    &self.backend_model_id,
+                if model_id_in_ollama_ps(&payload, &self.backend_model_id) {
+                    return Ok(ProbeAnswer::Ready);
+                }
+                Ok(ProbeAnswer::NotReady(format!(
+                    "{path} answered, but no model in it is {:?}: {}",
+                    self.backend_model_id,
+                    ids_listed(&ollama_ps_model_ids(&payload))
                 )))
             }
         }
     }
 
-    async fn backend_model_ready_via_openai_models(&self) -> anyhow::Result<Option<bool>> {
-        let url = format!("{}/v1/models", self.base_url);
-        let response = self.client.get(&url).send().await?;
+    async fn backend_model_ready_via_openai_models(&self) -> anyhow::Result<ProbeAnswer> {
+        let path = "/v1/models";
+        let response = self
+            .client
+            .get(format!("{}{}", self.base_url, path))
+            .send()
+            .await?;
         match response.status() {
-            reqwest::StatusCode::NOT_FOUND | reqwest::StatusCode::METHOD_NOT_ALLOWED => Ok(None),
-            status if !status.is_success() => Ok(Some(false)),
+            reqwest::StatusCode::NOT_FOUND | reqwest::StatusCode::METHOD_NOT_ALLOWED => {
+                Ok(ProbeAnswer::NotServed)
+            }
+            status if !status.is_success() => Ok(self.status_seen(path, status)),
             _ => {
                 let payload = response.json::<Value>().await?;
-                Ok(Some(model_id_in_openai_models(
-                    &payload,
-                    &[
-                        self.backend_model_id.as_str(),
-                        self.advertised_model_id.as_str(),
-                    ],
+                let wanted = [
+                    self.backend_model_id.as_str(),
+                    self.advertised_model_id.as_str(),
+                ];
+                if model_id_in_openai_models(&payload, &wanted) {
+                    return Ok(ProbeAnswer::Ready);
+                }
+                let wanted = if wanted[0] == wanted[1] {
+                    format!("{:?}", wanted[0])
+                } else {
+                    format!("{:?} or {:?}", wanted[0], wanted[1])
+                };
+                Ok(ProbeAnswer::NotReady(format!(
+                    "{path} answered, but none of its ids is {wanted}: {}",
+                    ids_listed(&openai_model_ids(&payload))
                 )))
             }
         }
     }
 
-    async fn backend_healthy_via_health(&self) -> anyhow::Result<Option<bool>> {
-        let url = format!("{}/health", self.base_url);
-        let response = self.client.get(&url).send().await?;
+    async fn backend_healthy_via_health(&self) -> anyhow::Result<ProbeAnswer> {
+        let path = "/health";
+        let response = self
+            .client
+            .get(format!("{}{}", self.base_url, path))
+            .send()
+            .await?;
         match response.status() {
-            reqwest::StatusCode::NOT_FOUND | reqwest::StatusCode::METHOD_NOT_ALLOWED => Ok(None),
-            status => Ok(Some(status.is_success())),
+            reqwest::StatusCode::NOT_FOUND | reqwest::StatusCode::METHOD_NOT_ALLOWED => {
+                Ok(ProbeAnswer::NotServed)
+            }
+            status if status.is_success() => Ok(ProbeAnswer::Ready),
+            status => Ok(self.status_seen(path, status)),
         }
     }
 }
 
-fn model_id_in_ollama_ps(payload: &Value, expected_model_id: &str) -> bool {
+/// Up to five of the model ids a backend listed, for a start failure.
+fn ids_listed(ids: &[&str]) -> String {
+    if ids.is_empty() {
+        return "it lists none".to_string();
+    }
+    let shown: Vec<String> = ids.iter().take(5).map(|id| format!("{id:?}")).collect();
+    match ids.len().saturating_sub(5) {
+        0 => format!("it lists {}", shown.join(", ")),
+        more => format!("it lists {} and {more} more", shown.join(", ")),
+    }
+}
+
+/// The relay request id as the backend's `X-Request-Id`, so a supplier can
+/// find a Teale request in the backend's own log (vLLM names the completion
+/// `chatcmpl-<id>`). The id comes from a relay peer: only 1 to 128
+/// characters of `A-Z a-z 0-9 . _ -` are passed on; anything else is None.
+pub fn backend_request_id(request_id: &str) -> Option<&str> {
+    let plain = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-');
+    (!request_id.is_empty() && request_id.len() <= 128 && request_id.chars().all(plain))
+        .then_some(request_id)
+}
+
+fn backend_client(headers: reqwest::header::HeaderMap) -> reqwest::Client {
+    reqwest::Client::builder()
+        // Total request budget, prefill + generation (see
+        // STREAM_BUDGET_SECONDS for the current value and why).
+        .timeout(std::time::Duration::from_secs(STREAM_BUDGET_SECONDS))
+        .default_headers(headers)
+        .build()
+        .expect("reqwest client build failed")
+}
+
+fn ollama_ps_model_ids(payload: &Value) -> Vec<&str> {
     payload
         .get("models")
         .and_then(Value::as_array)
@@ -477,10 +636,14 @@ fn model_id_in_ollama_ps(payload: &Value, expected_model_id: &str) -> bool {
                 .or_else(|| model.get("name"))
                 .and_then(Value::as_str)
         })
-        .any(|model_id| model_id == expected_model_id)
+        .collect()
 }
 
-fn model_id_in_openai_models(payload: &Value, expected_model_ids: &[&str]) -> bool {
+fn model_id_in_ollama_ps(payload: &Value, expected_model_id: &str) -> bool {
+    ollama_ps_model_ids(payload).contains(&expected_model_id)
+}
+
+fn openai_model_ids(payload: &Value) -> Vec<&str> {
     payload
         .get("data")
         .and_then(Value::as_array)
@@ -489,7 +652,13 @@ fn model_id_in_openai_models(payload: &Value, expected_model_ids: &[&str]) -> bo
         .flatten()
         .filter_map(Value::as_object)
         .filter_map(|model| model.get("id").and_then(Value::as_str))
-        .any(|model_id| expected_model_ids.contains(&model_id))
+        .collect()
+}
+
+fn model_id_in_openai_models(payload: &Value, expected_model_ids: &[&str]) -> bool {
+    openai_model_ids(payload)
+        .iter()
+        .any(|model_id| expected_model_ids.contains(model_id))
 }
 
 /// Give backend children their own process group on Windows. NSSM stops the

@@ -172,6 +172,19 @@ impl SwapManager {
         }
     }
 
+    /// True when the configured busy check says the shared backend has
+    /// requests waiting; false without a check or when it cannot tell.
+    pub async fn backend_has_waiting_requests(&self) -> bool {
+        let check = match &self.inner.read().await.backend {
+            Backend::Http(proxy) => proxy.busy_check(),
+            _ => None,
+        };
+        match check {
+            Some(check) => check.backend_has_waiting().await,
+            None => false,
+        }
+    }
+
     /// Forward an inference request to whatever backend is loaded now.
     /// The read guard is dropped before the returned `Receiver` is used,
     /// so streams survive concurrent swaps (the spawned reader tasks hold
@@ -179,9 +192,10 @@ impl SwapManager {
     pub async fn stream_completion(
         &self,
         request: &ChatCompletionRequest,
+        request_id: Option<&str>,
     ) -> anyhow::Result<mpsc::Receiver<crate::backend::StreamEvent>> {
         let guard = self.inner.read().await;
-        guard.backend.stream_completion(request).await
+        guard.backend.stream_completion(request, request_id).await
     }
 
     /// Is `model_id` either the loaded one or in the swap whitelist?
