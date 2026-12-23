@@ -474,7 +474,7 @@ mod tests {
     async fn disabled_pin_starts_no_runtime() {
         let dir = temp_dir();
         let pin_dir = dir.join("pin-data");
-        let config: crate::config::Config = toml::from_str(&format!(
+        let mut config: crate::config::Config = toml::from_str(
             r#"
             [relay]
             url = "ws://127.0.0.1:9/ws"
@@ -488,11 +488,12 @@ mod tests {
 
             [pin]
             enabled = false
-            data_dir = "{}"
             "#,
-            pin_dir.display()
-        ))
+        )
         .unwrap();
+        // Set after parsing: in a TOML basic string the backslashes of a
+        // Windows path are escapes.
+        config.pin.data_dir = Some(pin_dir.to_string_lossy().into_owned());
         let identity = Arc::new(NodeIdentity::load_or_create_in(dir.join("id.key")).unwrap());
         let node_state = Arc::new(crate::cluster::NodeRuntimeState::new(1));
         let llama = config.llama.clone().unwrap();
