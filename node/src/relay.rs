@@ -139,7 +139,10 @@ impl RelayClient {
                             // bookkeeping/logging is unchanged and channel
                             // order (open before its data) is preserved.
                             if let IncomingRelayMessage::RelayOpen(ref session) = msg {
-                                if gate.as_ref().is_some_and(|gate| !gate.admit_open(session)) {
+                                if gate
+                                    .as_ref()
+                                    .is_some_and(|gate| !gate.admit_open(session, &text))
+                                {
                                     continue;
                                 }
                                 let ready = serde_json::json!({
@@ -162,7 +165,10 @@ impl RelayClient {
                         if let Ok(text) = String::from_utf8(data.to_vec()) {
                             if let Some(msg) = IncomingRelayMessage::parse(&text) {
                                 if let IncomingRelayMessage::RelayOpen(ref session) = msg {
-                                    if gate.as_ref().is_some_and(|gate| !gate.admit_open(session)) {
+                                    if gate
+                                        .as_ref()
+                                        .is_some_and(|gate| !gate.admit_open(session, &text))
+                                    {
                                         continue;
                                     }
                                 }

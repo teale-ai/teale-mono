@@ -29,8 +29,9 @@ pub use pin::{
     NETMAP_MAX_AGE_SECONDS,
 };
 pub use relay::{
-    DiscoverPayload, IncomingRelayMessage, OutgoingRelayMessage, PeerNotificationPayload,
-    RegisterPayload, RelayDataPayload, RelayErrorPayload, RelaySessionPayload,
+    relay_open_signing_string, verify_relay_open, DiscoverPayload, IncomingRelayMessage,
+    OutgoingRelayMessage, PeerNotificationPayload, RegisterPayload, RelayDataPayload,
+    RelayErrorPayload, RelayOpenProof, RelaySessionPayload,
 };
 
 /// Total per-request budget (prefill + generation) a supply node allows a

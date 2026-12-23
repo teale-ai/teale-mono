@@ -2946,6 +2946,7 @@ quantization: null
             display_name: "test-gateway".into(),
             relay: RelayConfig {
                 url: "ws://127.0.0.1:0/ws".into(),
+                sign_session_open: false,
             },
             identity_path: "/tmp/test-gateway-identity.key".into(),
             models_yaml: "models.yaml".into(),
