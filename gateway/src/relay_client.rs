@@ -76,6 +76,8 @@ pub struct RelayHandle {
     /// Waiters registered before `relayReady` arrives (by session_id).
     ready_waiters: Arc<Mutex<HashMap<String, ReadyWaiter>>>,
     outbox: mpsc::UnboundedSender<Message>,
+    /// `[relay] sign_session_open`: the key that signs every `relayOpen`.
+    open_signer: Option<Arc<GatewayIdentity>>,
 }
 
 struct ReadyWaiter {
@@ -94,6 +96,7 @@ impl RelayHandle {
             sessions: Default::default(),
             ready_waiters: Default::default(),
             outbox: tx,
+            open_signer: None,
         }
     }
 
@@ -136,13 +139,26 @@ impl RelayHandle {
             },
         );
 
-        let payload = serde_json::json!({
-            "relayOpen": {
-                "fromNodeID": self.node_id,
-                "toNodeID": target_node_id,
-                "sessionID": session_id,
-            }
+        let mut open = serde_json::json!({
+            "fromNodeID": self.node_id,
+            "toNodeID": target_node_id,
+            "sessionID": session_id,
         });
+        if let Some(signer) = &self.open_signer {
+            let timestamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
+            let text = teale_protocol::relay_open_signing_string(
+                &self.node_id,
+                target_node_id,
+                session_id,
+                timestamp,
+            );
+            open["timestamp"] = timestamp.into();
+            open["signature"] = signer.sign_hex(text.as_bytes()).into();
+        }
+        let payload = serde_json::json!({ "relayOpen": open });
         if let Err(err) = self.send_json(&payload) {
             self.ready_waiters.lock().remove(session_id);
             return Err(err);
@@ -228,6 +244,7 @@ impl RelayHandle {
             sessions: Arc::new(DashMap::new()),
             ready_waiters: Arc::new(Mutex::new(HashMap::new())),
             outbox,
+            open_signer: None,
         }
     }
 
@@ -269,6 +286,7 @@ pub async fn spawn(
         sessions: sessions.clone(),
         ready_waiters: ready_waiters.clone(),
         outbox: outbox_tx.clone(),
+        open_signer: config.relay.sign_session_open.then(|| identity.clone()),
     };
 
     // The outbox receiver must live for the whole process, so it is drained
@@ -1003,6 +1021,7 @@ mod tests {
             sessions: sessions.clone(),
             ready_waiters: Default::default(),
             outbox,
+            open_signer: None,
         };
         let ghost_chunk = || {
             ClusterMessage::InferenceChunk(teale_protocol::InferenceChunkPayload {
@@ -1077,6 +1096,7 @@ mod tests {
             sessions: sessions.clone(),
             ready_waiters: Default::default(),
             outbox,
+            open_signer: None,
         };
         (relay, rx)
     }
@@ -1341,3 +1361,7 @@ mod tests {
         assert!(dev.is_quarantined());
     }
 }
+
+#[cfg(test)]
+#[path = "relay_open_tests.rs"]
+mod relay_open_tests;

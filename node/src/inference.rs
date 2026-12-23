@@ -102,14 +102,25 @@ impl InferenceProxy {
             base_url: format!("http://127.0.0.1:{}", port),
             advertised_model_id: advertised_model_id.to_string(),
             backend_model_id: backend_model_id.to_string(),
-            client: reqwest::Client::builder()
-                // Total request budget, prefill + generation (see
-                // STREAM_BUDGET_SECONDS for the current value and why).
-                .timeout(std::time::Duration::from_secs(STREAM_BUDGET_SECONDS))
-                .build()
-                .expect("reqwest client build failed"),
+            client: backend_client(reqwest::header::HeaderMap::new()),
             ready: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    /// Send `Authorization: Bearer <api_key>` on every request to the
+    /// backend (probes, /slots, completions): a backend started with an API
+    /// key, such as vLLM with `--api-key`, refuses `/v1` requests without it.
+    pub fn with_api_key(mut self, api_key: Option<&str>) -> anyhow::Result<Self> {
+        let Some(key) = api_key.map(str::trim).filter(|key| !key.is_empty()) else {
+            return Ok(self);
+        };
+        let mut value = reqwest::header::HeaderValue::from_str(&format!("Bearer {key}"))
+            .map_err(|_| anyhow::anyhow!("api_key is not a valid HTTP header value"))?;
+        value.set_sensitive(true);
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(reqwest::header::AUTHORIZATION, value);
+        self.client = backend_client(headers);
+        Ok(self)
     }
 
     pub fn loaded_models(&self) -> Vec<String> {
@@ -461,6 +472,16 @@ impl InferenceProxy {
             status => Ok(Some(status.is_success())),
         }
     }
+}
+
+fn backend_client(headers: reqwest::header::HeaderMap) -> reqwest::Client {
+    reqwest::Client::builder()
+        // Total request budget, prefill + generation (see
+        // STREAM_BUDGET_SECONDS for the current value and why).
+        .timeout(std::time::Duration::from_secs(STREAM_BUDGET_SECONDS))
+        .default_headers(headers)
+        .build()
+        .expect("reqwest client build failed")
 }
 
 fn model_id_in_ollama_ps(payload: &Value, expected_model_id: &str) -> bool {

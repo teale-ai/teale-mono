@@ -23,6 +23,11 @@ pub struct Config {
 
 #[derive(Debug, Deserialize, Clone, Default)]
 pub struct PinConfig {
+    /// `false` starts no PIN runtime at all: no UDP data-plane listener, no
+    /// STUN endpoint discovery, no PIN control-plane sync. Unset (or `true`)
+    /// starts it as before.
+    #[serde(default)]
+    pub enabled: Option<bool>,
     /// Preseeded join code for mass IT deployment: on startup, if this
     /// device is not yet a member of any network, it auto-submits a join
     /// request with this code and waits for admin approval.
@@ -50,6 +55,19 @@ pub struct PinConfig {
 pub struct RelayConfig {
     #[serde(default = "default_relay_url")]
     pub url: String,
+    /// Node ids (64 hex characters each, any case) whose relay traffic
+    /// this node takes. When set, a session open or a cluster message from
+    /// any other sender is dropped unanswered. Unset: every sender is
+    /// served, as before.
+    #[serde(default)]
+    pub allowed_senders: Option<Vec<String>>,
+    /// Take a session open only when it is signed by its sender (a node
+    /// id is the sender's ed25519 public key): a fresh timestamp, a valid
+    /// signature, a session id not seen before. Relay data then counts only
+    /// on such a session, from the sender that opened it. Needs
+    /// `allowed_senders`. Default false.
+    #[serde(default)]
+    pub require_signed_open: bool,
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -78,6 +96,11 @@ pub struct LlamaConfig {
     pub port: u16,
     #[serde(default)]
     pub extra_args: Vec<String>,
+    /// API key of a backend that requires one (an already running vLLM
+    /// started with `--api-key`): sent as `Authorization: Bearer <key>` on
+    /// every request to it. Unset: no header.
+    #[serde(default)]
+    pub api_key: Option<String>,
 }
 
 impl LlamaConfig {
@@ -341,6 +364,7 @@ impl Config {
                 );
             }
         }
+        crate::relay_gate::SenderPolicy::from_config(&config.relay)?;
 
         Ok(config)
     }

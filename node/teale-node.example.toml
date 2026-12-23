@@ -6,6 +6,23 @@
 
 [relay]
 url = "wss://relay.teale.com/ws"
+# Take work over the relay only from these node ids (64 hex characters
+# each, any case), for example the node id of the gateway you supply. A
+# session open or a message from any other sender is dropped without a
+# reply, and a WARN names the sender's short id at most once a minute.
+# Leave it out to serve every sender, as before. Requests from your PIN
+# networks do not come over the relay (they use the PIN data plane), so
+# PIN members need not be listed.
+# allowed_senders = ["<node id>"]
+# Also require every session open to be signed by its sender (a node id is
+# the sender's public key): the open must carry a timestamp within 300
+# seconds of this machine's clock and a valid signature, and use a session
+# id not seen before; relay data then counts only on such a session, from
+# the sender that opened it. The gateway sends signed opens when its
+# `sign_session_open` is on. Needs allowed_senders. A refused open is
+# logged with its reason (for example how far the clocks differ) at most
+# once a minute per sender.
+# require_signed_open = true
 
 [llama]
 # Path to llama-server binary
@@ -64,6 +81,7 @@ registry_path = "config/model-registry.json"
 
 # ── Private Inference Network (optional) ──────────────────────────────
 # [pin]
+# enabled = false              # start no PIN runtime (no UDP listener, STUN or PIN sync)
 # join_code = "XXXX-XXXX-XX"   # auto-submit a join request on first start
 # gateway_pubkey = ""          # pinned gateway Ed25519 key (hex); TOFU if unset
 # data_dir = ""                # netmap cache / usage queue location override

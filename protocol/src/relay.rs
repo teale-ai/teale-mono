@@ -87,6 +87,79 @@ pub struct RelaySessionPayload {
     pub session_id: String,
 }
 
+// ── Signed session open ─────────────────────────────────────────────
+//
+// A node id is the hex ed25519 public key of its sender, so a sender can
+// prove a `relayOpen` is its own with no key exchange: it adds `timestamp`
+// (unix seconds, a JSON number) and `signature` (hex ed25519 over the bytes
+// of `relay_open_signing_string`) to the open. Receivers that do not check
+// them ignore the two extra fields.
+
+/// The exact bytes a signed `relayOpen` signs.
+pub fn relay_open_signing_string(
+    from_node_id: &str,
+    to_node_id: &str,
+    session_id: &str,
+    timestamp: i64,
+) -> String {
+    format!("teale-relay-open-v1:{from_node_id}:{to_node_id}:{session_id}:{timestamp}")
+}
+
+/// True when `signature_hex` is a valid ed25519 signature (strict
+/// verification) by the key whose hex is `from_node_id` over
+/// `relay_open_signing_string(from_node_id, to_node_id, session_id, timestamp)`.
+pub fn verify_relay_open(
+    from_node_id: &str,
+    to_node_id: &str,
+    session_id: &str,
+    timestamp: i64,
+    signature_hex: &str,
+) -> bool {
+    let Ok(key_bytes) = hex::decode(from_node_id) else {
+        return false;
+    };
+    let Ok(key_arr): Result<[u8; 32], _> = key_bytes.try_into() else {
+        return false;
+    };
+    let Ok(verifying_key) = ed25519_dalek::VerifyingKey::from_bytes(&key_arr) else {
+        return false;
+    };
+    let Ok(sig_bytes) = hex::decode(signature_hex) else {
+        return false;
+    };
+    let Ok(sig_arr): Result<[u8; 64], _> = sig_bytes.as_slice().try_into() else {
+        return false;
+    };
+    let signature = ed25519_dalek::Signature::from_bytes(&sig_arr);
+    let message = relay_open_signing_string(from_node_id, to_node_id, session_id, timestamp);
+    verifying_key
+        .verify_strict(message.as_bytes(), &signature)
+        .is_ok()
+}
+
+/// The proof fields of a received `relayOpen`, read from the raw relay
+/// message (`IncomingRelayMessage::RelayOpen` carries only the addresses).
+/// A field that is missing or of the wrong type reads as `None`; a
+/// timestamp must be a JSON integer.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RelayOpenProof {
+    pub timestamp: Option<i64>,
+    pub signature: Option<String>,
+}
+
+impl RelayOpenProof {
+    pub fn from_message(raw: &str) -> Self {
+        let Ok(v) = serde_json::from_str::<Value>(raw) else {
+            return Self::default();
+        };
+        let open = &v["relayOpen"];
+        Self {
+            timestamp: open["timestamp"].as_i64(),
+            signature: open["signature"].as_str().map(str::to_string),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RelayDataPayload {
     #[serde(rename = "fromNodeID")]
@@ -175,5 +248,125 @@ impl IncomingRelayMessage {
 
         let kind = obj.keys().next()?.to_string();
         Some(Self::Unknown(kind))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{relay_open_signing_string, verify_relay_open, RelayOpenProof};
+    use ed25519_dalek::{Signer, SigningKey};
+
+    // Fixed vector: the key from seed [7; 32]. The public key and the
+    // signature were computed independently with OpenSSL 3.0.13
+    // (`openssl pkeyutl -sign -rawin`) over the signing string below.
+    const FROM: &str = "ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c";
+    const SESSION: &str = "00000000-0000-4000-8000-000000000001";
+    const TIMESTAMP: i64 = 1_766_500_000;
+    const SIGNATURE: &str = "650680c931a2a5421973f7944c25adcc40526ca3626c83d4b8b651596662a92fec3abf2bb7350ff3fa54b5967408ad0a016bf5e341abcc13880652b0de7f1002";
+
+    fn to() -> String {
+        "ab".repeat(32)
+    }
+
+    #[test]
+    fn signed_open_fixed_vector() {
+        let key = SigningKey::from_bytes(&[7u8; 32]);
+        assert_eq!(hex::encode(key.verifying_key().as_bytes()), FROM);
+        let text = relay_open_signing_string(FROM, &to(), SESSION, TIMESTAMP);
+        assert_eq!(
+            text,
+            format!("teale-relay-open-v1:{FROM}:{}:{SESSION}:1766500000", to())
+        );
+        assert_eq!(hex::encode(key.sign(text.as_bytes()).to_bytes()), SIGNATURE);
+        assert!(verify_relay_open(
+            FROM,
+            &to(),
+            SESSION,
+            TIMESTAMP,
+            SIGNATURE
+        ));
+    }
+
+    #[test]
+    fn signed_open_refuses_any_change() {
+        let other = hex::encode(
+            SigningKey::from_bytes(&[8u8; 32])
+                .verifying_key()
+                .as_bytes(),
+        );
+        let mut flipped = hex::decode(SIGNATURE).unwrap();
+        flipped[10] ^= 1;
+        let flipped = hex::encode(flipped);
+        let cases: [(&str, String, &str, i64, &str); 8] = [
+            (&other, to(), SESSION, TIMESTAMP, SIGNATURE),
+            (FROM, "cd".repeat(32), SESSION, TIMESTAMP, SIGNATURE),
+            (
+                FROM,
+                to(),
+                "00000000-0000-4000-8000-000000000002",
+                TIMESTAMP,
+                SIGNATURE,
+            ),
+            (FROM, to(), SESSION, TIMESTAMP + 1, SIGNATURE),
+            (FROM, to(), SESSION, TIMESTAMP, &flipped),
+            (FROM, to(), SESSION, TIMESTAMP, &SIGNATURE[..126]),
+            (FROM, to(), SESSION, TIMESTAMP, "not hex"),
+            (&FROM[..62], to(), SESSION, TIMESTAMP, SIGNATURE),
+        ];
+        for (from, to, session, timestamp, signature) in cases {
+            assert!(
+                !verify_relay_open(from, &to, session, timestamp, signature),
+                "accepted {from} {to} {session} {timestamp} {signature}"
+            );
+        }
+    }
+
+    #[test]
+    fn signed_open_verification_is_strict() {
+        // The identity point as a public key, with R = identity and s = 0:
+        // plain (cofactorless) verification accepts this for ANY message;
+        // strict verification refuses the small-order key.
+        let mut identity = [0u8; 32];
+        identity[0] = 1;
+        let mut signature = [0u8; 64];
+        signature[0] = 1;
+        let from = hex::encode(identity);
+        let message = relay_open_signing_string(&from, &to(), SESSION, TIMESTAMP);
+        let key = ed25519_dalek::VerifyingKey::from_bytes(&identity).unwrap();
+        use ed25519_dalek::Verifier;
+        assert!(key
+            .verify(
+                message.as_bytes(),
+                &ed25519_dalek::Signature::from_bytes(&signature)
+            )
+            .is_ok());
+        assert!(!verify_relay_open(
+            &from,
+            &to(),
+            SESSION,
+            TIMESTAMP,
+            &hex::encode(signature)
+        ));
+    }
+
+    #[test]
+    fn open_proof_fields_are_read_from_the_raw_message() {
+        let proof = RelayOpenProof::from_message(
+            r#"{"relayOpen":{"fromNodeID":"a","toNodeID":"b","sessionID":"s","timestamp":1766500000,"signature":"00ff"}}"#,
+        );
+        assert_eq!(proof.timestamp, Some(1_766_500_000));
+        assert_eq!(proof.signature.as_deref(), Some("00ff"));
+        for raw in [
+            r#"{"relayOpen":{"fromNodeID":"a","toNodeID":"b","sessionID":"s"}}"#,
+            r#"{"relayOpen":{"timestamp":1766500000.5,"signature":7}}"#,
+            r#"{"relayOpen":{"timestamp":"1766500000","signature":null}}"#,
+            "not json",
+        ] {
+            assert_eq!(
+                RelayOpenProof::from_message(raw),
+                RelayOpenProof::default(),
+                "{raw}"
+            );
+        }
     }
 }

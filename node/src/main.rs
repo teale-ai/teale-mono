@@ -23,6 +23,7 @@ mod pin;
 mod power_win;
 mod privacy_filter;
 mod relay;
+mod relay_gate;
 mod secure_file;
 mod status_server;
 mod supervisor;
@@ -511,6 +512,7 @@ fn default_llama_stub() -> config::LlamaConfig {
         context_size: 4096,
         port: 11436,
         extra_args: vec![],
+        api_key: None,
     }
 }
 
@@ -531,7 +533,7 @@ async fn start_backend(
         }
 
         backend_name => {
-            let (port, model_id, backend_model_id) = match backend_name {
+            let (port, model_id, backend_model_id, api_key) = match backend_name {
                 "mnn" => {
                     let mnn = config.mnn.as_ref().unwrap();
                     let mid = mnn.model_id.clone().unwrap_or_else(|| {
@@ -540,7 +542,7 @@ async fn start_backend(
                             .map(|f| f.to_string_lossy().to_string())
                             .unwrap_or_else(|| mnn.model_dir.clone())
                     });
-                    (mnn.port, mid.clone(), mid)
+                    (mnn.port, mid.clone(), mid, None)
                 }
                 "ds4" => {
                     let ds4 = config.ds4.as_ref().unwrap();
@@ -551,6 +553,7 @@ async fn start_backend(
                         ds4.port,
                         ds4.resolved_model_id(),
                         ds4.resolved_backend_model_id(),
+                        None,
                     )
                 }
                 _ => {
@@ -562,11 +565,13 @@ async fn start_backend(
                         llama.port,
                         llama.resolved_model_id(),
                         llama.resolved_backend_model_id(),
+                        llama.api_key.as_deref(),
                     )
                 }
             };
 
-            let inference = InferenceProxy::new(port, &model_id, &backend_model_id);
+            let inference =
+                InferenceProxy::new(port, &model_id, &backend_model_id).with_api_key(api_key)?;
 
             let supervisor_opt = if args.no_backend {
                 info!(
@@ -646,7 +651,13 @@ async fn run_relay_session(
     tray_status: Arc<status_server::StatusState>,
     shutdown_signal: Arc<Notify>,
 ) -> anyhow::Result<()> {
-    let (relay, mut incoming) = RelayClient::connect(&config.relay.url, identity).await?;
+    let gate = relay_gate::RelayGate::from_config(
+        &config.relay,
+        &state.relay_gate_memory,
+        &identity.node_id(),
+    )?;
+    let (relay, mut incoming) =
+        RelayClient::connect(&config.relay.url, identity, gate.clone()).await?;
     let relay = Arc::new(relay);
     let relay_backoff = Arc::new(Mutex::new(RelayBackoffState::new()));
 
@@ -751,7 +762,7 @@ async fn run_relay_session(
                 };
                 tray_status.mark_relay_connected(true);
                 tray_status.clear_last_error().await;
-                dispatch(&relay, msg, swap, state, device_info, &relay_backoff).await;
+                dispatch(&relay, msg, swap, state, device_info, &relay_backoff, gate.as_ref()).await;
             }
         }
     };
@@ -768,6 +779,7 @@ async fn dispatch(
     state: &Arc<NodeRuntimeState>,
     device_info: &Value,
     relay_backoff: &Arc<Mutex<RelayBackoffState>>,
+    gate: Option<&relay_gate::RelayGate>,
 ) {
     match msg {
         IncomingRelayMessage::RegisterAck { node_id } => {
@@ -807,10 +819,13 @@ async fn dispatch(
         }
 
         IncomingRelayMessage::RelayData(data) => {
-            cluster::handle_relay_data(relay, &data, swap, state, device_info).await;
+            cluster::handle_relay_data(relay, &data, swap, state, device_info, gate).await;
         }
 
         IncomingRelayMessage::RelayClose(session) => {
+            if gate.is_some_and(|gate| !gate.admit_close(&session)) {
+                return;
+            }
             info!(
                 "Relay session closed: {}...",
                 &session.session_id[..8.min(session.session_id.len())]
@@ -1059,8 +1074,10 @@ async fn drain_in_flight(state: &Arc<NodeRuntimeState>, timeout_seconds: u64) {
 
 #[cfg(test)]
 mod tests {
-    use super::ReconnectBackoff;
+    use super::{start_backend, Args, Config, ReconnectBackoff};
+    use clap::Parser;
     use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     #[test]
     fn reconnect_backoff_grows_caps_and_resets() {
@@ -1086,4 +1103,70 @@ mod tests {
         let short = Duration::from_millis(10);
         assert!(backoff.next_delay(Some(short), 0.0) >= Duration::from_secs(2));
     }
+
+    /// A backend like vLLM with `--api-key`: `/v1` paths answer 401 unless
+    /// the request carries the key, everything else is unguarded.
+    async fn keyed_backend(key: &'static str) -> u16 {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut buffer = vec![0u8; 8192];
+                let read = stream.read(&mut buffer).await.unwrap_or(0);
+                let request = String::from_utf8_lossy(&buffer[..read]).to_ascii_lowercase();
+                let authorized = request.contains(&format!("authorization: bearer {key}\r\n"));
+                let (status, body) = if request.starts_with("get /v1/") && !authorized {
+                    ("401 Unauthorized", r#"{"error":"Unauthorized"}"#)
+                } else if request.starts_with("get /v1/models ") {
+                    (
+                        "200 OK",
+                        r#"{"object":"list","data":[{"id":"served-name"}]}"#,
+                    )
+                } else {
+                    ("404 Not Found", r#"{"detail":"Not Found"}"#)
+                };
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+            }
+        });
+        port
+    }
+
+    #[tokio::test]
+    async fn no_backend_start_sends_the_configured_api_key() {
+        let port = keyed_backend("sk-test-key").await;
+        let config: Config = toml::from_str(&format!(
+            r#"
+            [relay]
+            url = "ws://127.0.0.1:9/ws"
+
+            [llama]
+            binary = "unused"
+            model = "unused"
+            model_id = "org/model"
+            backend_model_id = "served-name"
+            port = {port}
+            api_key = "sk-test-key"
+
+            [node]
+            display_name = "key"
+            "#
+        ))
+        .unwrap();
+        let args = Args::parse_from(["teale-node", "--no-backend"]);
+
+        let (backend, model_id, supervisor) = start_backend(&config, &args)
+            .await
+            .expect("a backend that requires the configured key comes up healthy");
+
+        assert_eq!(model_id, "org/model");
+        assert!(supervisor.is_none());
+        assert!(backend.is_ready());
+    }
 }
+
+#[cfg(test)]
+mod relay_senders_tests;

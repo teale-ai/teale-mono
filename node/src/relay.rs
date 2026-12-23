@@ -16,6 +16,7 @@ use teale_protocol::{IncomingRelayMessage, NodeCapabilities};
 pub use teale_protocol::RelayDataPayload;
 
 use crate::identity::NodeIdentity;
+use crate::relay_gate::RelayGate;
 
 /// The relay WebSocket handshake failed. Carries the server's `Retry-After`
 /// (HTTP 429/503 during the upgrade) so the reconnect loop can honour it.
@@ -65,9 +66,12 @@ pub struct RelayClient {
 
 impl RelayClient {
     /// Connect to relay. Returns (client, receiver for incoming messages).
+    /// With a `gate` (`[relay] allowed_senders`), a session open from an
+    /// unlisted sender gets no `relayReady` and never reaches the main loop.
     pub async fn connect(
         relay_url: &str,
         identity: &NodeIdentity,
+        gate: Option<RelayGate>,
     ) -> anyhow::Result<(Self, mpsc::UnboundedReceiver<IncomingRelayMessage>)> {
         let node_id = identity.node_id();
         let url_with_node = format!("{}?node={}", relay_url, node_id);
@@ -135,6 +139,12 @@ impl RelayClient {
                             // bookkeeping/logging is unchanged and channel
                             // order (open before its data) is preserved.
                             if let IncomingRelayMessage::RelayOpen(ref session) = msg {
+                                if gate
+                                    .as_ref()
+                                    .is_some_and(|gate| !gate.admit_open(session, &text))
+                                {
+                                    continue;
+                                }
                                 let ready = serde_json::json!({
                                     "relayReady": {
                                         "fromNodeID": ready_node_id,
@@ -154,6 +164,14 @@ impl RelayClient {
                     Ok(Message::Binary(data)) => {
                         if let Ok(text) = String::from_utf8(data.to_vec()) {
                             if let Some(msg) = IncomingRelayMessage::parse(&text) {
+                                if let IncomingRelayMessage::RelayOpen(ref session) = msg {
+                                    if gate
+                                        .as_ref()
+                                        .is_some_and(|gate| !gate.admit_open(session, &text))
+                                    {
+                                        continue;
+                                    }
+                                }
                                 if incoming_tx.send(msg).is_err() {
                                     break;
                                 }
