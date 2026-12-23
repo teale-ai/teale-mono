@@ -4827,11 +4827,31 @@ pricing_completion: "0.00000050"
     /// Q7: an unresolvable client model string never becomes a metric label.
     #[tokio::test]
     async fn unresolved_model_uses_fixed_metric_label() {
+        // The fixed-label series is process-global and other tests raise it
+        // on parallel threads, so its growth is only bounded below. The
+        // client's string is unique to this test: no series may carry it.
+        let client_model = "attacker/unique-model-string-123";
         let state = dispatch_test_state_with_catalog(dispatch_test_config(15), vec![]);
         let before = requests_total("unknown", "model_not_found");
-        let err = unresolved_model_error(&state, "attacker/unique-model-string-123");
+        let err = unresolved_model_error(&state, client_model);
         assert!(matches!(err, GatewayError::ModelNotFound(_)));
-        assert_eq!(requests_total("unknown", "model_not_found"), before + 1);
+        assert!(requests_total("unknown", "model_not_found") > before);
+        let leaked: Vec<String> = prometheus::gather()
+            .iter()
+            .filter(|family| {
+                family.get_metric().iter().any(|metric| {
+                    metric
+                        .get_label()
+                        .iter()
+                        .any(|label| label.get_value() == client_model)
+                })
+            })
+            .map(|family| family.get_name().to_string())
+            .collect();
+        assert!(
+            leaked.is_empty(),
+            "client model became a label of {leaked:?}"
+        );
     }
 
     #[test]

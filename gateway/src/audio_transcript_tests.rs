@@ -1,6 +1,6 @@
 use super::{
-    advertise, caps, relay_with_outbox, synthetic_pin_with_limit, Peer, Registry,
-    ReliabilityConfig, Warnings, PRIMARY,
+    advertise, caps, pin_with_routes, relay_with_outbox, Peer, Registry, ReliabilityConfig,
+    Warnings, PRIMARY,
 };
 use crate::handlers::audio_http::{post_short_note, Failure, TEST_TOKEN};
 use axum::http::StatusCode;
@@ -80,7 +80,9 @@ async fn check_cases<S: AsRef<str>>(cases: impl IntoIterator<Item = (&'static st
     }));
     let (relay, out) = relay_with_outbox(&Default::default());
     let verifier = Sha256::digest(TEST_TOKEN).into();
-    let (grants, _db) = synthetic_pin_with_limit(&registry, &relay, verifier, Some(0)).unwrap();
+    // No backup: with none to follow, the primary's setup is not cut to
+    // 5 seconds, which a stand-in on a starved test thread can outlast.
+    let (grants, _db) = pin_with_routes(&registry, &relay, verifier, Some(0), &[], &[]).unwrap();
     let grant = grants.0.iter().find(|g| g.verifier == verifier).unwrap();
     let mut wire = Peer::new(&registry, &relay, out);
     let warnings = Warnings::default();
