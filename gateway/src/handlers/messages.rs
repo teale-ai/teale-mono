@@ -20,9 +20,10 @@ use uuid::Uuid;
 
 use crate::auth::AuthPrincipal;
 use crate::catalog::{is_large, CatalogModel};
+use crate::config::OutputCount;
 use crate::error::GatewayError;
 use crate::handlers::chat::{
-    billable_usage, chunk_carries_output, chunk_output_bytes, co_resident_ttft_adjust,
+    billable_usage_for, chunk_carries_output, chunk_output_bytes, co_resident_ttft_adjust,
     error_to_status_label, pick_and_dispatch_classified, retry_should_quarantine,
     settle_and_record, BillableUsage, DispatchedSession, PreparedChatRequest, ServedRequest,
     SessionCleanup,
@@ -443,7 +444,7 @@ async fn run_anthropic_buffered(
     let request_timeout = Duration::from_secs(state.config.reliability.request_timeout_seconds);
     let mut excluded = Vec::new();
     let mut tried = 0u32;
-    let mut acc = OpenAiAccumulator::default();
+    let mut acc = OpenAiAccumulator::new(state.config.billing.output_count);
     let mut first_token_at: Option<Instant> = None;
 
     loop {
@@ -657,7 +658,7 @@ async fn run_anthropic_streaming(
         let mut pending_attempt = Some(first_attempt);
         let mut excluded = Vec::new();
         let mut tried = 0u32;
-        let mut acc = OpenAiAccumulator::default();
+        let mut acc = OpenAiAccumulator::new(state.config.billing.output_count);
         let mut first_token_at: Option<Instant> = None;
         let mut final_status = "error";
         let message_id = format!("msg_{}", Uuid::new_v4().simple());
@@ -878,9 +879,18 @@ struct OpenAiAccumulator {
     /// Output text bytes seen by the gateway (`chunk_output_bytes`).
     output_bytes: u64,
     reported_tokens: Option<u32>,
+    /// `[billing] output_count` this request bills under.
+    output_count: OutputCount,
 }
 
 impl OpenAiAccumulator {
+    fn new(output_count: OutputCount) -> Self {
+        Self {
+            output_count,
+            ..Self::default()
+        }
+    }
+
     fn observe_chunk(&mut self, chunk: &Value) {
         if let Some(usage) = chunk.get("usage").filter(|u| !u.is_null()).cloned() {
             self.usage = Some(usage);
@@ -935,12 +945,14 @@ impl OpenAiAccumulator {
         }
     }
 
-    /// What this request bills (and reports): see `chat::billable_usage`.
+    /// What this request bills (and reports): see `chat::billable_usage_for`.
     fn billed(&self, prompt_tokens_estimate: u64) -> BillableUsage {
-        billable_usage(
+        billable_usage_for(
+            self.output_count,
             self.usage.as_ref(),
             self.reported_tokens,
             self.output_chunks,
+            self.output_bytes,
             prompt_tokens_estimate,
         )
     }
@@ -1253,7 +1265,7 @@ fn anthropic_stop_reason(acc: &OpenAiAccumulator) -> &'static str {
 }
 
 /// Bill a completed Anthropic request exactly like the chat paths
-/// (`chat::billable_usage`): gateway-observed output, supplier prompt
+/// (`chat::billable_usage_for`): gateway-observed output, supplier prompt
 /// counts capped at the gateway estimate. Writes its usage record too.
 fn settle_success(
     state: &AppState,

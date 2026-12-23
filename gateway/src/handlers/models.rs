@@ -230,6 +230,7 @@ mod tests {
             stranger_supply: Default::default(),
             fleet: Default::default(),
             apmhelp: Default::default(),
+            billing: Default::default(),
         }
     }
 

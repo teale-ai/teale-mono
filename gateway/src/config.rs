@@ -32,6 +32,30 @@ pub struct Config {
     pub stranger_supply: StrangerSupplyConfig,
     #[serde(default)]
     pub apmhelp: ApmhelpConfig,
+    #[serde(default)]
+    pub billing: BillingConfig,
+}
+
+/// `[billing]`: how a served request's output tokens are billed.
+#[derive(Debug, Deserialize, Clone, Default)]
+pub struct BillingConfig {
+    #[serde(default)]
+    pub output_count: OutputCount,
+}
+
+/// `[billing] output_count`. See `handlers::chat::billable_usage_for`.
+#[derive(Debug, Deserialize, Clone, Copy, Default, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum OutputCount {
+    /// The lowest of the gateway's output-chunk count, the backend's
+    /// `usage.completion_tokens` and the node's count (packed chunks bill
+    /// as one token each).
+    #[default]
+    Chunks,
+    /// When the backend reported `usage.completion_tokens`: the lower of
+    /// that and the higher of the `Chunks` count and the output's size
+    /// estimate (bytes/4 + 16). Otherwise `Chunks`.
+    SizeFloor,
 }
 
 /// Fleet membership policy (#263). The relay is a global namespace any
@@ -512,6 +536,7 @@ impl Config {
             stranger_supply: StrangerSupplyConfig::default(),
             fleet: FleetConfig::default(),
             apmhelp: ApmhelpConfig::default(),
+            billing: BillingConfig::default(),
         }
     }
 }

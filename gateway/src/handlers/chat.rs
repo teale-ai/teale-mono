@@ -35,6 +35,7 @@ use crate::catalog::{
     is_hidden_model_id, is_large, resolve_auto, synthesize_live_model, AutoRouteProfile,
     CatalogModel, HIDDEN_MODEL_IDS,
 };
+use crate::config::OutputCount;
 use crate::error::GatewayError;
 use crate::ledger;
 use crate::metrics;
@@ -705,7 +706,14 @@ fn prompt_tokens_estimate(req: &ChatCompletionRequest) -> u64 {
             other => other.to_string().len(),
         })
         .sum();
-    (prompt_bytes as u64).div_ceil(4) + 16
+    size_tokens_estimate(prompt_bytes as u64)
+}
+
+/// Token estimate from a text size: `bytes/4` rounded up, `+ 16`. The
+/// ceiling for billed input (`prompt_tokens_estimate`) and, under
+/// `[billing] output_count = "size_floor"`, the floor for billed output.
+pub(crate) fn size_tokens_estimate(bytes: u64) -> u64 {
+    bytes.div_ceil(4) + 16
 }
 
 /// Given a remaining credit budget after the prompt has been accounted for,
@@ -1700,6 +1708,47 @@ pub(crate) fn billable_usage(
     }
 }
 
+/// [`billable_usage`] under the configured `[billing] output_count`.
+///
+/// `Chunks` (the default) is exactly `billable_usage`. `SizeFloor`, when the
+/// backend reported `usage.completion_tokens`: the lower of that number and
+/// the higher of the chunk-based count and the output's size estimate
+/// ([`size_tokens_estimate`] of `output_bytes`). A backend that packs several
+/// tokens into one chunk is then no longer cut down to its chunk count, and
+/// one that over-reports is still held to what the size of its answer can
+/// explain. With no backend count it is the `Chunks` rule. Never 0.
+pub(crate) fn billable_usage_for(
+    output_count: OutputCount,
+    upstream_usage: Option<&Value>,
+    reported_completion_tokens: Option<u32>,
+    observed_completion_tokens: u64,
+    output_bytes: u64,
+    prompt_tokens_estimate: u64,
+) -> BillableUsage {
+    let chunks = billable_usage(
+        upstream_usage,
+        reported_completion_tokens,
+        observed_completion_tokens,
+        prompt_tokens_estimate,
+    );
+    let backend_completion_tokens = upstream_usage
+        .and_then(|usage| usage.get("completion_tokens"))
+        .and_then(Value::as_u64);
+    match (output_count, backend_completion_tokens) {
+        (OutputCount::SizeFloor, Some(backend)) => BillableUsage {
+            completion_tokens: backend
+                .min(
+                    chunks
+                        .completion_tokens
+                        .max(size_tokens_estimate(output_bytes)),
+                )
+                .max(1),
+            ..chunks
+        },
+        _ => chunks,
+    }
+}
+
 /// Whether a streamed chunk carries generated output (content, reasoning
 /// or a tool-call delta), as opposed to a role preamble, a bare
 /// finish_reason or a usage-only chunk. This is the gateway's own
@@ -2311,10 +2360,12 @@ async fn run_streaming(
         // Settle and record BEFORE the final usage chunk and [DONE] are
         // yielded (Q6): a client that closes on [DONE] drops this generator
         // at that yield, and nothing after it would run.
-        let billed = billable_usage(
+        let billed = billable_usage_for(
+            state.config.billing.output_count,
             captured_usage.as_ref(),
             reported_tokens,
             output_chunks,
+            output_bytes,
             prompt_tokens_estimate,
         );
         if final_status == "ok" {
@@ -2615,10 +2666,12 @@ async fn run_buffered(
         }
 
         if completed {
-            let billed = billable_usage(
+            let billed = billable_usage_for(
+                state.config.billing.output_count,
                 captured_usage.as_ref(),
                 reported_tokens,
                 output_chunks,
+                output_bytes,
                 prompt_tokens_estimate,
             );
             outcome.record("ok");
@@ -3122,6 +3175,7 @@ quantization: null
             stranger_supply: Default::default(),
             fleet: Default::default(),
             apmhelp: Default::default(),
+            billing: Default::default(),
         }
     }
 
@@ -5458,6 +5512,229 @@ pricing_completion: "0.00002"
                 chunk_output_bytes(&serde_json::json!({ "choices": [], "usage": {} })),
                 0
             );
+        }
+    }
+
+    /// `[billing] output_count`: "chunks" (default, today's rule) and the
+    /// opt-in "size_floor".
+    mod output_count {
+        use super::usage_records::*;
+        use super::*;
+
+        fn usage(completion_tokens: u64) -> Value {
+            serde_json::json!({ "prompt_tokens": 7, "completion_tokens": completion_tokens })
+        }
+
+        /// The trial: a backend sent 12 tokens as 4 chunks and reported
+        /// usage 12; the node counted its 4 chunks.
+        #[test]
+        fn packed_chunks_bill_chunk_count_by_default_and_backend_count_with_size_floor() {
+            let usage = usage(12);
+            let output_bytes = 44; // "The cat sat on the mat and then it ran away."
+            let bill = |mode| {
+                billable_usage_for(mode, Some(&usage), Some(4), 4, output_bytes, 40)
+                    .completion_tokens
+            };
+            assert_eq!(bill(OutputCount::Chunks), 4);
+            assert_eq!(bill(OutputCount::SizeFloor), 12);
+        }
+
+        /// An over-reporting backend (usage 5,000 for 40 bytes) is held to
+        /// the size estimate, 40/4 + 16 = 26.
+        #[test]
+        fn size_floor_holds_an_over_reporting_backend_to_the_size_estimate() {
+            let usage = usage(5_000);
+            let billed =
+                billable_usage_for(OutputCount::SizeFloor, Some(&usage), Some(10), 10, 40, 40);
+            assert_eq!(billed.completion_tokens, 26);
+            let chunks =
+                billable_usage_for(OutputCount::Chunks, Some(&usage), Some(10), 10, 40, 40);
+            assert_eq!(chunks.completion_tokens, 10);
+        }
+
+        /// With no backend usage, both modes bill alike (the chunk rule),
+        /// whatever the size; and size_floor never bills 0.
+        #[test]
+        fn without_backend_usage_both_modes_bill_alike_and_never_zero() {
+            for (reported, observed, bytes) in [
+                (None, 0, 0),
+                (None, 4, 400),
+                (Some(3), 9, 4_000),
+                (Some(0), 0, 12),
+            ] {
+                let chunks =
+                    billable_usage_for(OutputCount::Chunks, None, reported, observed, bytes, 30);
+                let floor =
+                    billable_usage_for(OutputCount::SizeFloor, None, reported, observed, bytes, 30);
+                assert_eq!(chunks, floor, "{reported:?} {observed} {bytes}");
+                assert!(floor.completion_tokens >= 1);
+            }
+            let prompt_only = serde_json::json!({ "prompt_tokens": 7 });
+            assert_eq!(
+                billable_usage_for(
+                    OutputCount::SizeFloor,
+                    Some(&prompt_only),
+                    Some(2),
+                    2,
+                    400,
+                    30
+                ),
+                billable_usage_for(OutputCount::Chunks, Some(&prompt_only), Some(2), 2, 400, 30),
+            );
+            let zero = usage(0);
+            assert_eq!(
+                billable_usage_for(OutputCount::SizeFloor, Some(&zero), None, 5, 100, 30)
+                    .completion_tokens,
+                1
+            );
+        }
+
+        /// "chunks" is today's rule exactly: equal to `billable_usage` for
+        /// every input, whatever the output size.
+        #[test]
+        fn chunks_mode_is_billable_usage_exactly() {
+            let usages = [
+                None,
+                Some(serde_json::json!({})),
+                Some(serde_json::json!({ "prompt_tokens": 3 })),
+                Some(serde_json::json!({ "completion_tokens": 0 })),
+                Some(usage(2)),
+                Some(usage(12)),
+                Some(usage(5_000)),
+                Some(serde_json::json!({ "prompt_tokens": 900, "completion_tokens": 40 })),
+            ];
+            for upstream in &usages {
+                for reported in [None, Some(0), Some(3), Some(50)] {
+                    for observed in [0, 1, 4, 37] {
+                        for bytes in [0, 40, 4_000] {
+                            for estimate in [17, 500] {
+                                assert_eq!(
+                                    billable_usage_for(
+                                        OutputCount::Chunks,
+                                        upstream.as_ref(),
+                                        reported,
+                                        observed,
+                                        bytes,
+                                        estimate
+                                    ),
+                                    billable_usage(upstream.as_ref(), reported, observed, estimate),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        /// The output floor is the input ceiling's estimate.
+        #[test]
+        fn size_estimate_is_the_input_ceiling_estimate() {
+            let req = req_with("The cat sat on the mat and then it ran away.", None);
+            assert_eq!(prompt_tokens_estimate(&req), size_tokens_estimate(44));
+            assert_eq!(size_tokens_estimate(44), 27);
+            assert_eq!(size_tokens_estimate(41), 27);
+            assert_eq!(size_tokens_estimate(0), 16);
+        }
+
+        #[test]
+        fn output_count_defaults_to_chunks_and_parses_size_floor() {
+            assert_eq!(Config::defaults().billing.output_count, OutputCount::Chunks);
+            let base = "[relay]\nurl = \"ws://127.0.0.1:0/ws\"\n";
+            let unset: Config = toml::from_str(base).unwrap();
+            assert_eq!(unset.billing.output_count, OutputCount::Chunks);
+            let parse = |value: &str| {
+                toml::from_str::<Config>(&format!("{base}[billing]\noutput_count = \"{value}\"\n"))
+            };
+            assert_eq!(
+                parse("chunks").unwrap().billing.output_count,
+                OutputCount::Chunks
+            );
+            assert_eq!(
+                parse("size_floor").unwrap().billing.output_count,
+                OutputCount::SizeFloor
+            );
+            assert!(parse("tokens").is_err());
+        }
+
+        /// A backend that packs three tokens a chunk: 4 content chunks, 44
+        /// bytes, usage 12; the node counts every chunk it forwarded (6).
+        fn packed_script() -> Vec<SessionEvent> {
+            let content = |text: &str| {
+                chunk(serde_json::json!({ "choices": [{ "delta": { "content": text } }] }))
+            };
+            vec![
+                chunk(serde_json::json!({ "choices": [{ "delta": { "role": "assistant" } }] })),
+                content("The cat sat"),
+                content(" on the mat"),
+                content(" and then it"),
+                content(" ran away."),
+                chunk(serde_json::json!({ "choices": [], "usage": usage(12) })),
+                SessionEvent::Complete {
+                    tokens_out: Some(6),
+                },
+            ]
+        }
+
+        async fn packed_streaming_request(mode: OutputCount) -> (UsageRecordRow, String) {
+            let model = priced_model();
+            let mut state = funded_state(&model, "buyer", 1_000_000);
+            state.config.billing.output_count = mode;
+            let pool = state.db.clone().unwrap();
+            let node = scripted_node(state.relay.clone(), vec![packed_script()]);
+
+            let response = chat_completions(
+                State(state.clone()),
+                HeaderMap::new(),
+                Extension(device_principal("buyer")),
+                Json(serde_json::json!({
+                    "model": model.id,
+                    "stream": true,
+                    "max_tokens": 16,
+                    "messages": [{ "role": "user", "content": "hi" }],
+                })),
+            )
+            .await
+            .expect("served");
+            let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+                .await
+                .unwrap();
+            node.await.unwrap();
+            let rows = rows_after_request(&pool).await;
+            assert_eq!(rows.len(), 1, "{rows:?}");
+            let row = rows[0].clone();
+            assert_eq!(row.output_chunks, 4);
+            assert_eq!(row.output_bytes, 44);
+            assert_eq!(row.backend_completion_tokens, Some(12));
+            assert_eq!(row.node_reported_tokens, Some(6));
+            let cost = ledger::cost_credits(
+                row.billed_prompt_tokens as u64,
+                row.billed_completion_tokens as u64,
+                model.prompt_price_usd(),
+                model.completion_price_usd(),
+            );
+            assert_eq!(row.cost_credits, Some(cost));
+            (row, String::from_utf8(bytes.to_vec()).unwrap())
+        }
+
+        type UsageRecordRow = crate::usage_record::UsageRecord;
+
+        #[tokio::test]
+        async fn streaming_packed_backend_bills_chunks_by_default() {
+            let (row, text) = packed_streaming_request(OutputCount::Chunks).await;
+            // Today's number for these inputs.
+            let today = billable_usage(Some(&usage(12)), Some(6), 4, 17);
+            assert_eq!(today.completion_tokens, 4);
+            assert_eq!(row.billed_completion_tokens, 4);
+            assert_eq!(row.billed_prompt_tokens, today.prompt_tokens as i64);
+            assert_eq!(final_usage(&text)["completion_tokens"], 4, "{text}");
+        }
+
+        #[tokio::test]
+        async fn streaming_packed_backend_bills_backend_count_with_size_floor() {
+            let (row, text) = packed_streaming_request(OutputCount::SizeFloor).await;
+            assert_eq!(row.billed_completion_tokens, 12);
+            assert_eq!(row.billed_prompt_tokens, 7);
+            assert_eq!(final_usage(&text)["completion_tokens"], 12, "{text}");
         }
     }
 }
