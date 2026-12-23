@@ -5,6 +5,7 @@
 use super::*;
 use std::net::{SocketAddr, TcpListener};
 use std::os::unix::fs::{symlink, PermissionsExt};
+use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::thread;
@@ -150,17 +151,67 @@ fn serve(
     let handle = thread::spawn(move || {
         let (tcp, _) = listener.accept().ok()?;
         tcp.set_read_timeout(Some(Duration::from_secs(10))).ok();
-        let conn = rustls::ServerConnection::new(config).ok()?;
-        let mut tls = rustls::StreamOwned::new(conn, tcp);
-        let seen = read_request(&mut tls, usize::MAX)?;
-        thread::sleep(hold);
-        let _ = tls.write_all(&reply);
-        let _ = tls.flush();
-        tls.conn.send_close_notify();
-        let _ = tls.flush();
-        Some(seen)
+        answer(tcp, config, &reply, hold)
     });
     (port, handle)
+}
+
+/// As `serve`, on a Unix socket at `socket`. Its thread does not hold the
+/// paused clock, so it suits only an exchange with no timer pending.
+fn serve_at(
+    socket: &Path,
+    leaf: &'static [u8],
+    key: &'static [u8],
+    reply: Vec<u8>,
+) -> thread::JoinHandle<Option<Seen>> {
+    let listener = UnixListener::bind(socket).unwrap();
+    let config = server_config(leaf, key);
+    thread::spawn(move || {
+        let (stream, _) = listener.accept().ok()?;
+        stream.set_read_timeout(Some(Duration::from_secs(10))).ok();
+        answer(stream, config, &reply, Duration::ZERO)
+    })
+}
+
+/// TLS on one accepted connection: read one request, wait `hold`, write
+/// `reply` raw, close.
+fn answer(
+    stream: impl Read + Write,
+    config: Arc<rustls::ServerConfig>,
+    reply: &[u8],
+    hold: Duration,
+) -> Option<Seen> {
+    let conn = rustls::ServerConnection::new(config).ok()?;
+    let mut tls = rustls::StreamOwned::new(conn, stream);
+    let seen = read_request(&mut tls, usize::MAX)?;
+    thread::sleep(hold);
+    let _ = tls.write_all(reply);
+    let _ = tls.flush();
+    tls.conn.send_close_notify();
+    let _ = tls.flush();
+    Some(seen)
+}
+
+/// The client for a mock gateway on a Unix socket, for tests on the paused
+/// clock. When no task can run, the paused clock jumps to the next timer.
+/// Over loopback TCP, macOS and some sandboxes hand a new connection (and
+/// may hand a reply) to the other end a moment after it is sent, so in that
+/// moment the clock could jump past timeouts and the deadline with the
+/// answer still on its way. A Unix socket hands both over within the call
+/// that sends them, so the clock moves only while every side waits on a
+/// timer.
+fn local_endpoint(socket: &Path) -> Endpoint {
+    let ca = reqwest::Certificate::from_pem(CA).unwrap();
+    let client = client_builder()
+        .tls_built_in_root_certs(false)
+        .add_root_certificate(ca)
+        .unix_socket(socket)
+        .build()
+        .unwrap();
+    Endpoint {
+        url: "https://localhost/v1/chat/completions".parse().unwrap(),
+        client,
+    }
 }
 
 fn endpoint(port: u16) -> Endpoint {
@@ -256,7 +307,8 @@ enum Reply {
     Late(Vec<u8>, Duration, Vec<u8>),
 }
 
-/// Use real HTTPS for each attempt, with Tokio's paused clock for backoff.
+/// Use real HTTPS over a Unix socket for each attempt, with Tokio's paused
+/// clock for backoff.
 /// Returning None drops the connection after reading half the tone.
 async fn scripted(
     mut reply: impl FnMut(Duration) -> Option<Vec<u8>>,
@@ -283,8 +335,9 @@ async fn replay_for(
         std::fs::rename(dir.join(CREDENTIAL_NAME), dir.join(QWEN_CREDENTIAL)).unwrap();
     }
     let audio = scene.audio("note.opus", TONE);
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let endpoint = endpoint(listener.local_addr().unwrap().port());
+    let gateway = scene.base.join("gateway.sock");
+    let listener = tokio::net::UnixListener::bind(&gateway).unwrap();
+    let endpoint = local_endpoint(&gateway);
     let config = server_config(LEAF, LEAF_KEY);
     let start = tokio::time::Instant::now();
     let request = within(
@@ -312,15 +365,13 @@ async fn replay_for(
             // The paused clock stands still while a blocking task runs, so
             // a stalled or late reply ends its blocking part early.
             let (seen, open) = tokio::task::spawn_blocking(move || {
-                let tcp = socket.into_std().unwrap();
-                tcp.set_nonblocking(false).unwrap();
-                tcp.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
-                // A reply that stays open is never pushed out by a close:
-                // without this, Nagle can hold its headers while the
-                // paused clock jumps ahead.
-                tcp.set_nodelay(true).unwrap();
+                let stream = socket.into_std().unwrap();
+                stream.set_nonblocking(false).unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(10)))
+                    .unwrap();
                 let conn = rustls::ServerConnection::new(config).unwrap();
-                let mut tls = rustls::StreamOwned::new(conn, tcp);
+                let mut tls = rustls::StreamOwned::new(conn, stream);
                 let limit = if matches!(response, Reply::Dropped) {
                     TONE.len() / 2
                 } else {
@@ -430,13 +481,16 @@ fn outage(seconds: u64) -> impl Fn(Duration) -> Option<Vec<u8>> {
 
 #[tokio::test(start_paused = true)]
 async fn unanswered_handshakes_use_up_the_retry_window() {
-    let (listener, port) = silent();
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("gateway.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
     let gateway = Endpoint {
-        url: format!("https://127.0.0.1:{port}/v1/chat/completions")
-            .parse()
-            .unwrap(),
+        url: "https://localhost/v1/chat/completions".parse().unwrap(),
         client: client_builder()
+            // reqwest's connect timeout also covers the Unix socket's
+            // connect and TLS handshake.
             .connect_timeout(CONNECT_TIMEOUT)
+            .unix_socket(socket.as_path())
             .build()
             .unwrap(),
     };
@@ -824,17 +878,13 @@ async fn wrong_host_certificate_is_refused() {
     let start = tokio::time::Instant::now();
     let scene = Scene::new();
     let audio = scene.audio("note.opus", TONE);
-    let (port, server) = serve(
-        WRONG,
-        WRONG_KEY,
-        json_reply("200 OK", OK_REPLY),
-        Duration::ZERO,
-    );
+    let gateway = scene.base.join("gateway.sock");
+    let server = serve_at(&gateway, WRONG, WRONG_KEY, json_reply("200 OK", OK_REPLY));
     let result = exchange(
         audio.as_os_str().as_bytes(),
         Selection::Auto,
         scene.policy(),
-        &endpoint(port),
+        &local_endpoint(&gateway),
         same_file,
     )
     .await;

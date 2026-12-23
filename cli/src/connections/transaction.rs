@@ -171,8 +171,8 @@ pub fn recover(root: &Path) -> Result<()> {
 mod tests {
     use super::*;
     /// A temp dir under its real path. On macOS the system's temp dir lies
-    /// under /var, a link to /private/var, and every function here refuses
-    /// a path that crosses a link.
+    /// under /var, a link to /private/var, and `lock`, `read` and
+    /// `write_atomic` refuse a path that crosses a link.
     pub(super) fn real_tempdir() -> (tempfile::TempDir, PathBuf) {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().canonicalize().unwrap();
