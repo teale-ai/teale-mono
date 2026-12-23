@@ -1,0 +1,58 @@
+# teale-node beside a model server that already runs on this machine and
+# speaks the OpenAI HTTP API (for example vLLM). Start the node with
+#
+#     teale-node --config <this file> --no-backend
+#
+# --no-backend: the node starts and stops no model server; it only sends
+# requests to the one listening on 127.0.0.1:<[llama] port>.
+# Lines marked CHANGE hold a value you must set. Keep this file mode 0600 if
+# it holds a key.
+
+# Use the llama section: the node talks to the server over the OpenAI HTTP API.
+backend = "llama"
+
+[relay]
+# The Teale relay the node connects out to (the gateway address is derived from it).
+url = "wss://relay.teale.com/ws"
+
+[llama]
+# Required by the file format; not used with --no-backend.
+binary = "unused-with-no-backend"
+# Must not be empty or name a real file; not used with --no-backend.
+model = "unused-with-no-backend"
+# CHANGE: the Teale catalog id this node offers (an entry of gateway/models.yaml).
+model_id = "CHANGE_ME/catalog-model-id"
+# CHANGE: the model name your server serves, exactly as the "id" in curl -s http://127.0.0.1:8000/v1/models.
+backend_model_id = "CHANGE_ME_SERVED_MODEL_NAME"
+# CHANGE: your server's port; the node always connects to 127.0.0.1 on it.
+port = 8000
+# CHANGE: the context length your server accepts (vLLM: --max-model-len); reported to Teale.
+context_size = 8192
+# CHANGE if your server needs a key (vLLM: --api-key): sent as "Authorization: Bearer <key>".
+# api_key = "CHANGE_ME_SERVER_API_KEY"
+
+[control]
+# The node's local control API port, on 127.0.0.1 only (used by the teale CLI).
+port = 11437
+# The model list file the node rewrites at each start, relative to its working directory.
+registry_path = "config/model-registry.json"
+
+[node]
+# CHANGE: the name shown for this machine.
+display_name = "CHANGE_ME_HOST_NAME"
+# The GPU kind reported to Teale (the node does not detect NVIDIA GPUs on Linux); informational.
+# gpu_backend = "cuda"
+# The GPU memory in GB reported to Teale; informational.
+# gpu_vram_gb = 24.0
+# How many Teale requests the node passes to your server at the same time.
+max_concurrent_requests = 1
+# How many more may wait in the node for a free slot; 0 turns the rest away at once.
+din_queue_depth = 0
+# On stop, the seconds the node waits for requests in flight (keep below the unit's TimeoutStopSec).
+shutdown_timeout_seconds = 30
+# The seconds between the node's re-registrations with the relay.
+heartbeat_interval_seconds = 10
+
+[pin]
+# Off: no Private Inference Network runtime (no UDP listener, no STUN, no PIN calls).
+enabled = false
