@@ -24,3 +24,24 @@ jobs:
         run: swift build
       - name: swift test
         run: swift test
+
+  python-test:
+    # NumPy is pinned to the "numpy" entry of qwen/teale-qwen-runtime-v1.json.
+    runs-on: macos-15
+    defaults:
+      run:
+        working-directory: mac-app
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: pip install numpy
+        run: python3 -m pip install numpy==2.5.5
+      - name: test_qwen_asr_worker.py
+        run: python3 -B scripts/test_qwen_asr_worker.py -v
+      - name: test_qwen_bundle.py
+        run: python3 -IBS scripts/test_qwen_bundle.py -v
+      - name: test_qwen_inputs.py
+        working-directory: mac-app/qwen
+        run: python3 -IBS test_qwen_inputs.py -v
