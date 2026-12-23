@@ -219,9 +219,12 @@ impl InferenceProxy {
 
     /// Stream a chat completion. Returns a **bounded** receiver — back-pressure
     /// propagates to the SSE reader task when the consumer is slow.
+    /// `request_id` goes to the backend as `X-Request-Id` (pass only an id
+    /// that `backend_request_id` accepted).
     pub async fn stream_completion(
         &self,
         request: &ChatCompletionRequest,
+        request_id: Option<&str>,
     ) -> anyhow::Result<mpsc::Receiver<StreamEvent>> {
         let url = format!("{}/v1/chat/completions", self.base_url);
 
@@ -238,16 +241,14 @@ impl InferenceProxy {
             object.remove("stream_options");
         }
 
-        let response = self
-            .client
-            .post(&url)
-            .json(&body)
-            .send()
-            .await
-            .map_err(|e| {
-                self.set_ready(false);
-                anyhow::anyhow!("backend request failed: {}", e)
-            })?;
+        let mut post = self.client.post(&url).json(&body);
+        if let Some(request_id) = request_id {
+            post = post.header("X-Request-Id", request_id);
+        }
+        let response = post.send().await.map_err(|e| {
+            self.set_ready(false);
+            anyhow::anyhow!("backend request failed: {}", e)
+        })?;
 
         if !response.status().is_success() {
             let status = response.status();
@@ -472,6 +473,16 @@ impl InferenceProxy {
             status => Ok(Some(status.is_success())),
         }
     }
+}
+
+/// The relay request id as the backend's `X-Request-Id`, so a supplier can
+/// find a Teale request in the backend's own log (vLLM names the completion
+/// `chatcmpl-<id>`). The id comes from a relay peer: only 1 to 128
+/// characters of `A-Z a-z 0-9 . _ -` are passed on; anything else is None.
+pub fn backend_request_id(request_id: &str) -> Option<&str> {
+    let plain = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-');
+    (!request_id.is_empty() && request_id.len() <= 128 && request_id.chars().all(plain))
+        .then_some(request_id)
 }
 
 fn backend_client(headers: reqwest::header::HeaderMap) -> reqwest::Client {
