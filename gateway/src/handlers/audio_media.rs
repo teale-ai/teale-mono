@@ -7,6 +7,51 @@ use tokio::{
 
 const WINDOW: usize = 16 * 16_000 * 2;
 const LOOKAHEAD: usize = WINDOW / 2;
+const SECOND: usize = 16_000 * 2;
+const FRAME: usize = SECOND / 50;
+const PAUSE: usize = 10;
+
+// Where the first window of `pcm` ends: the middle of the quietest 200 ms
+// (ten 20 ms frames by mean level) whose middle lies between 10 and 16 s of
+// a full buffer, or within 4 s of the middle of a last 16 to 24 s, so that
+// both windows are at most 16 s. However loud the quietest place, it is the
+// cut: speech without a pause is cut inside a word, as at a fixed length.
+// Of equally quiet places a full buffer ends at the latest (fewer, longer
+// windows) and a last part at the one nearest its middle, then the later.
+pub(super) fn cut(pcm: &[u8]) -> usize {
+    let (lowest, highest, toward) = if pcm.len() == WINDOW + LOOKAHEAD {
+        (10 * SECOND, WINDOW, WINDOW)
+    } else {
+        let middle = pcm.len() / 4 * 2;
+        let lowest = middle
+            .saturating_sub(4 * SECOND)
+            .max(pcm.len().saturating_sub(WINDOW));
+        (lowest, WINDOW.min(middle + 4 * SECOND), middle)
+    };
+    let levels: Vec<f64> = pcm.as_chunks::<FRAME>().0.iter().map(level).collect();
+    let mut best = (f64::INFINITY, usize::MAX, toward);
+    for (index, frames) in levels.windows(PAUSE).enumerate() {
+        let end = (index + PAUSE / 2) * FRAME;
+        if !(lowest..=highest).contains(&end) {
+            continue;
+        }
+        let quiet = (frames.iter().sum::<f64>(), end.abs_diff(toward));
+        if quiet <= (best.0, best.1) {
+            best = (quiet.0, quiet.1, end);
+        }
+    }
+    best.2
+}
+
+// The root mean square of a frame.
+fn level(frame: &[u8; FRAME]) -> f64 {
+    let (pairs, _) = frame.as_chunks::<2>();
+    let power = pairs
+        .iter()
+        .map(|&sample| (i16::from_le_bytes(sample) as f64).powi(2))
+        .sum::<f64>();
+    (power / pairs.len() as f64).sqrt()
+}
 
 // V11's 20 ms frames, level/crossing modulation and periodicity screen.
 // It only skips plain silence (including under 160 ms above the floor) and
@@ -341,18 +386,19 @@ pub(super) async fn decode(
                 filled += n;
                 seen = true;
                 if filled == window.len() {
-                    note.submit(&window[..WINDOW], grant, lifetime).await?;
-                    window.copy_within(WINDOW.., 0);
-                    filled = LOOKAHEAD;
+                    let end = cut(&window);
+                    note.submit(&window[..end], grant, lifetime).await?;
+                    window.copy_within(end.., 0);
+                    filled -= end;
                 }
             }
             if !validate_only && !seen {
                 return Err(Failure::Invalid);
             }
             if filled > WINDOW {
-                let half = (filled / 4) * 2;
-                note.submit(&window[..half], grant, lifetime).await?;
-                note.submit(&window[half..filled], grant, lifetime).await?;
+                let end = cut(&window[..filled]);
+                note.submit(&window[..end], grant, lifetime).await?;
+                note.submit(&window[end..filled], grant, lifetime).await?;
             } else if filled != 0 {
                 note.submit(&window[..filled], grant, lifetime).await?;
             }

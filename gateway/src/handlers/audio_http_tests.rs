@@ -716,7 +716,7 @@ fn long_note_prefix(samples: u64) -> Bytes {
 
 #[tokio::test]
 async fn a_31_12_s_mandarin_note_is_joined_without_a_space_and_a_v1_note_with_one() {
-    // 31.12 s: windows of 16.00 s and 15.12 s.
+    // 31.12 s: windows of 15.12 s, ending in a pause, and 16.00 s.
     let note = long_note_prefix(1_493_760);
     let (grant, peer, _sender) = qwen_setup();
     let (status, result) = post_qwen_ogg(&AudioGrants(Arc::from([grant])), note.clone()).await;
@@ -725,7 +725,7 @@ async fn a_31_12_s_mandarin_note_is_joined_without_a_space_and_a_v1_note_with_on
         result,
         json!({"status":"ok","text":"第1段。第2段。","language":"zh","cost":0})
     );
-    assert_eq!(*peer.0.lock().unwrap(), [512_000, 483_840]);
+    assert_eq!(*peer.0.lock().unwrap(), [483_840, 512_000]);
     let (grant, peer, _sender) = setup(7);
     let (status, result) = run(request(&grant, note.len(), chunks(note))).await;
     assert_eq!(status, StatusCode::OK);
@@ -1038,6 +1038,374 @@ async fn long_note_aggregates_every_admitted_window_in_order() {
     assert_eq!(peer.samples.load(Ordering::SeqCst), 1_936_000);
     let ordered: Vec<_> = (0..count).map(|i| format!("segment-{i}")).collect();
     assert!(result == json!({"status":"ok","text":ordered.join(" "),"language":"pt","cost":0}));
+    reaped(&grant).await;
+}
+
+// Voiced syllables of two tones, with pauses: each `(first frame, frames,
+// level)` is hiss at that level, or silence at 0.
+fn syllables(frames: usize, pauses: &[(usize, usize, f64)]) -> Vec<u8> {
+    let mut quiet = vec![None; frames];
+    for &(first, length, level) in pauses {
+        quiet[first.min(frames)..(first + length).min(frames)].fill(Some(level));
+    }
+    let noise = hiss(3);
+    window(frames, |f, n| match quiet[f] {
+        Some(level) => level * noise(f, n),
+        None => {
+            let level = 1200.0 + 2400.0 * (std::f64::consts::PI * f as f64 / 10.0).sin().abs();
+            level * tone([200.0, 600.0][f / 10 % 2])(f, n)
+        }
+    })
+}
+
+// A 200 Hz tone whose 20 ms frames are all alike, so every place is as quiet.
+fn steady(frames: usize) -> Vec<u8> {
+    window(frames, |_, n| {
+        3000.0 * (std::f64::consts::TAU * 200.0 * n as f64 / 16_000.0).sin()
+    })
+}
+
+// Byte offset of the boundary before 20 ms frame `f`.
+fn at(f: usize) -> usize {
+    f * 640
+}
+
+#[test]
+fn a_full_buffer_ends_its_window_in_the_quietest_pause_between_10_and_16_s() {
+    // 24 s. Silence at 8.1 s and 16.5 s is out of reach; of the two pauses
+    // within it the quieter wins, though it is the earlier.
+    let pauses = [
+        (400, 10, 0.0),
+        (640, 10, 30.0),
+        (740, 10, 40.0),
+        (820, 10, 0.0),
+    ];
+    assert_eq!(media::cut(&syllables(1200, &pauses)), at(645));
+    // A pause anywhere in reach, 10.00 and 16.00 s included.
+    for middle in [500, 501, 620, 799, 800] {
+        let pcm = syllables(1200, &[(middle - 5, 10, 0.0)]);
+        assert_eq!(media::cut(&pcm), at(middle), "{middle}");
+    }
+    // Without a pause the cut falls in the sound, at its quietest 200 ms.
+    let pcm = syllables(1200, &[]);
+    let end = media::cut(&pcm);
+    assert!((at(500)..=at(800)).contains(&end) && end.is_multiple_of(640));
+}
+
+#[test]
+fn equally_quiet_places_end_a_full_buffer_window_at_the_latest() {
+    let pauses = [(540, 10, 0.0), (700, 10, 0.0)];
+    assert_eq!(media::cut(&syllables(1200, &pauses)), at(705));
+    // A silence of 8 s: its latest 200 ms in reach.
+    assert_eq!(media::cut(&syllables(1200, &[(600, 400, 0.0)])), at(800));
+    // Steady sound and pure silence end at 16.00 s, where the fixed cut was.
+    assert_eq!(media::cut(&steady(1200)), at(800));
+    assert_eq!(media::cut(&window(1200, |_, _| 0.0)), at(800));
+}
+
+#[test]
+fn a_last_part_over_16_s_is_split_in_its_quietest_pause_within_4_s_of_its_middle() {
+    // 20 s (reach 6 to 14 s): silence at 5.1 s is out of reach.
+    let pauses = [(250, 10, 0.0), (350, 10, 20.0), (600, 10, 60.0)];
+    assert_eq!(media::cut(&syllables(1000, &pauses)), at(355));
+    // 23 s (reach 7.5 to 15.5 s): silence at 15.7 s is out of reach, the
+    // faint pause at 15.4 s is in it; both windows are at most 16 s.
+    let pcm = syllables(1150, &[(780, 10, 0.0), (765, 10, 40.0)]);
+    assert_eq!(media::cut(&pcm), at(770));
+    // The first and last places in reach of 16.02 s (4.01 to 12.01 s) and
+    // of 23.98 s (7.99 to 15.99 s).
+    assert_eq!(media::cut(&syllables(801, &[(196, 10, 0.0)])), at(201));
+    assert_eq!(media::cut(&syllables(801, &[(595, 10, 0.0)])), at(600));
+    assert_eq!(media::cut(&syllables(1199, &[(395, 10, 0.0)])), at(400));
+    assert_eq!(media::cut(&syllables(1199, &[(794, 10, 0.0)])), at(799));
+}
+
+#[test]
+fn equally_quiet_places_split_a_last_part_nearest_its_middle_then_at_the_later() {
+    // 20 s, middle 10 s: of silences 2 s either side the later, and a
+    // silence 1 s away before one 2.5 s away.
+    let pauses = [(395, 10, 0.0), (595, 10, 0.0)];
+    assert_eq!(media::cut(&syllables(1000, &pauses)), at(600));
+    let pauses = [(370, 10, 0.0), (545, 10, 0.0)];
+    assert_eq!(media::cut(&syllables(1000, &pauses)), at(550));
+    // Steady sound and pure silence: at the middle.
+    assert_eq!(media::cut(&steady(1000)), at(500));
+    assert_eq!(media::cut(&window(1000, |_, _| 0.0)), at(500));
+    // 20.02 s: its middle 10.01 s lies between two frame boundaries.
+    assert_eq!(media::cut(&steady(1001)), at(501));
+    assert_eq!(media::cut(&window(1001, |_, _| 0.0)), at(501));
+}
+
+// The stdout of ffmpeg run with `before` its input, `input` on stdin, then
+// `after`.
+fn ffmpeg(input: &[u8], before: &[&str], after: &[&str]) -> Vec<u8> {
+    use std::io::Write;
+    let mut child = std::process::Command::new("/usr/bin/ffmpeg")
+        .args(["-nostdin", "-v", "error"])
+        .args(before)
+        .args(["-i", "pipe:0"])
+        .args(after)
+        .arg("pipe:1")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let input = input.to_vec();
+    let writer = std::thread::spawn(move || stdin.write_all(&input));
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+    writer.join().unwrap().unwrap();
+    output.stdout
+}
+
+// Generated 16 kHz audio as a phone sends it (Ogg Opus at 24 kbit/s), and
+// every sample of that note as the gateway decodes it.
+fn encoded(pcm: &[u8]) -> (Bytes, Vec<u8>) {
+    let raw = ["-f", "s16le", "-ar", "16000", "-ac", "1"];
+    let ogg = ffmpeg(pcm, &raw, &["-c:a", "libopus", "-b:a", "24k", "-f", "ogg"]);
+    let decoded = ffmpeg(&ogg, &[], &["-ac", "1", "-ar", "16000", "-f", "s16le"]);
+    (ogg.into(), decoded)
+}
+
+/// A generated note as sent and as decoded, and the windows a recording
+/// peer was asked when it was posted in 251-byte chunks.
+struct Posted {
+    ogg: Bytes,
+    decoded: Vec<u8>,
+    windows: Vec<Vec<u8>>,
+}
+
+// Notes of 15.98 s to 125 s with pauses of every length and level at
+// irregular places, and one of 40 s without a pause, each posted once.
+async fn layouts() -> &'static [Posted] {
+    static LAYOUTS: tokio::sync::OnceCell<Vec<Posted>> = tokio::sync::OnceCell::const_new();
+    let post = || async {
+        let lengths = [799, 800, 801, 1199, 1200, 1201, 1600, 2000, 6250];
+        let mut notes: Vec<_> = (0..lengths.len())
+            .map(|seed| {
+                let draw = hiss(100 + seed as u64);
+                let unit = |i: usize| (draw(i, 0) + 1.0) / 2.0;
+                let mut pauses: Vec<(usize, usize, f64)> = vec![];
+                let mut start = 0;
+                while start < lengths[seed] {
+                    let i = 3 * pauses.len();
+                    start += 100 + (250.0 * unit(i)) as usize;
+                    let level = [0.0, 10.0, 50.0, 200.0][(4.0 * unit(i + 2)) as usize];
+                    pauses.push((start, 5 + (25.0 * unit(i + 1)) as usize, level));
+                }
+                syllables(lengths[seed], &pauses)
+            })
+            .collect();
+        notes.push(syllables(2000, &[]));
+        let mut posted = vec![];
+        for pcm in notes {
+            let (ogg, decoded) = encoded(&pcm);
+            let windows = windows_of(&ogg, chunks).await;
+            posted.push(Posted {
+                ogg,
+                decoded,
+                windows,
+            });
+        }
+        posted
+    };
+    LAYOUTS.get_or_init(post).await
+}
+
+/// Keeps every window it is asked; window n reads "segment-n".
+#[derive(Default)]
+struct Recorder(std::sync::Mutex<Vec<Vec<u8>>>);
+
+#[async_trait]
+impl AudioPeer for Recorder {
+    async fn transcribe(&self, w: AdmittedPcm<'_>) -> Result<Segment, Failure> {
+        let mut windows = self.0.lock().unwrap();
+        windows.push(w.pcm.to_vec());
+        Ok(Segment::Speech {
+            text: format!("segment-{}", windows.len() - 1),
+            language: "pt".into(),
+        })
+    }
+}
+
+/// `setup` for any peer.
+fn grant_for(peer: Arc<dyn AudioPeer>) -> (Arc<AudioGrant>, watch::Sender<()>) {
+    let (sender, lifetime) = watch::channel(());
+    let grant = Arc::new(AudioGrant {
+        verifier: Sha256::digest(TEST_TOKEN).into(),
+        scope: "audio-transcription".into(),
+        task: TASK.into(),
+        model: MODEL.into(),
+        max_cost: 0,
+        access: Access::Pilot(Instant::now() + Duration::from_secs(900)),
+        lifetime,
+        slot: Arc::new(Semaphore::new(1)),
+        pilot_slot: None,
+        peer,
+    });
+    (grant, sender)
+}
+
+// The windows a recording peer is asked when `ogg` is posted as `body`.
+async fn windows_of(ogg: &Bytes, body: fn(Bytes) -> Body) -> Vec<Vec<u8>> {
+    let peer = Arc::new(Recorder::default());
+    let (grant, _sender) = grant_for(peer.clone());
+    let (status, result) = run(request(&grant, ogg.len(), body(ogg.clone()))).await;
+    assert_eq!(status, StatusCode::OK);
+    let windows = std::mem::take(&mut *peer.0.lock().unwrap());
+    let ordered: Vec<_> = (0..windows.len()).map(|i| format!("segment-{i}")).collect();
+    assert_eq!(result["text"], ordered.join(" "));
+    reaped(&grant).await;
+    windows
+}
+
+#[tokio::test]
+async fn every_decoded_sample_is_in_exactly_one_window_in_order() {
+    for note in layouts().await {
+        let bytes = note.decoded.len();
+        assert!(note.windows.concat() == note.decoded, "{bytes} bytes");
+    }
+}
+
+#[tokio::test]
+async fn no_window_is_longer_than_16_s() {
+    for note in layouts().await {
+        let longest = note.windows.iter().map(Vec::len).max().unwrap();
+        assert!(
+            longest <= 512_000,
+            "{longest} of {} bytes",
+            note.decoded.len()
+        );
+    }
+}
+
+#[tokio::test]
+async fn every_cut_is_on_a_whole_sample() {
+    for note in layouts().await {
+        let mut end = 0;
+        for window in &note.windows {
+            end += window.len();
+            assert!(end.is_multiple_of(2), "{} bytes", note.decoded.len());
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_same_audio_is_cut_the_same_way_every_time() {
+    // Posted again, as one body instead of 251-byte chunks.
+    for note in layouts().await {
+        let again = windows_of(&note.ogg, Body::from).await;
+        assert!(again == note.windows, "{} bytes", note.decoded.len());
+    }
+}
+
+#[tokio::test]
+async fn a_note_of_16_s_or_less_is_one_window_of_every_sample() {
+    let notes = layouts().await.iter();
+    let short: Vec<_> = notes.filter(|note| note.decoded.len() <= 512_000).collect();
+    assert_eq!(short.len(), 2);
+    for note in short {
+        assert!(note.windows == [note.decoded.clone()]);
+    }
+    for ogg in PT.map(|pin| fixture(PT_DIR, pin)) {
+        let decoded = ffmpeg(&ogg, &[], &["-ac", "1", "-ar", "16000", "-f", "s16le"]);
+        assert!(decoded.len() <= 512_000);
+        assert!(windows_of(&ogg, chunks).await == [decoded]);
+    }
+}
+
+// The real note of ten read sentences (75.18 s, pt) cut in its pauses: each
+// part's samples and what the Mac answered for that part alone. The
+// sentences are from Google FLEURS (pt_br test split, CC BY 4.0).
+const TEN_SENTENCES: [(usize, &str); 5] = [
+    (
+        240_640,
+        "O gabinete do governador afirmou que 19 dos feridos eram agentes policiais. \
+         Leões são os felinos mais sociais, vivendo em grandes grupos chamados de alcateias.",
+    ),
+    (
+        242_880,
+        "Só podemos imaginar o que o teclado irá se tornar quando algo mais novo surgir. \
+         Dois anos após o fim da guerra, os ex-aliados eram agora inimigos e a Guerra Fria \
+         começou.",
+    ),
+    (
+        222_400,
+        "Após o acidente, Gibson foi movido para um hospital, mas morreu pouco tempo depois. \
+         Desse modo, é provável que uma nota foi simplesmente adicionada como rótulo.",
+    ),
+    (
+        254_400,
+        "Posteriormente, ele foi transferido para o Ardenbrookes Hospital em Cambridge. \
+         Não danificar o lugar manchando ou rachando as construções com pichações.",
+    ),
+    (
+        242_560,
+        "Esta é uma maneira importante de distinguir entre alguns verbos e objetos. \
+         Muitas pessoas não pensam neles como dinossauros porque têm penas e podem voar.",
+    ),
+];
+
+/// A Mac that answers part n as the real Mac answered the real part n, only
+/// for a part of exactly that length.
+#[derive(Default)]
+struct Replayed(AtomicUsize);
+
+#[async_trait]
+impl AudioPeer for Replayed {
+    async fn transcribe(&self, w: AdmittedPcm<'_>) -> Result<Segment, Failure> {
+        let index = self.0.fetch_add(1, Ordering::SeqCst);
+        let samples = w.pcm.len() / 2;
+        let text = match TEN_SENTENCES.get(index) {
+            Some(&(length, text)) if length == samples => text.into(),
+            _ => format!("[part {index}: {samples} samples]"),
+        };
+        Ok(Segment::Speech {
+            text,
+            language: "pt".into(),
+        })
+    }
+}
+
+#[tokio::test]
+async fn a_75_s_note_cut_in_its_pauses_keeps_all_ten_sentences_once_in_order() {
+    // Faint pauses where the real note's parts end: 15.04, 30.22, 44.12, 60.02 s.
+    let pauses = [747, 1506, 2201, 2996].map(|first| (first, 10, 40.0));
+    let (ogg, decoded) = encoded(&syllables(3759, &pauses));
+    assert_eq!(decoded.len(), 2 * 1_202_880);
+    let peer = Arc::new(Replayed::default());
+    let (grant, _sender) = grant_for(peer.clone());
+    let (status, result) = run(request(&grant, ogg.len(), chunks(ogg))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(result["language"], "pt");
+    let text = result["text"].as_str().unwrap();
+    let words = text.to_lowercase().replace([',', '.'], "");
+    // As read, but for the Mac's spelling of one name ("Addenbrooke's").
+    let sentences = [
+        "o gabinete do governador afirmou que 19 dos feridos eram agentes policiais",
+        "leões são os felinos mais sociais vivendo em grandes grupos chamados de alcateias",
+        "só podemos imaginar o que o teclado irá se tornar quando algo mais novo surgir",
+        "dois anos após o fim da guerra os ex-aliados eram agora inimigos e a guerra fria começou",
+        "após o acidente gibson foi movido para um hospital mas morreu pouco tempo depois",
+        "desse modo é provável que uma nota foi simplesmente adicionada como rótulo",
+        "posteriormente ele foi transferido para o ardenbrookes hospital em cambridge",
+        "não danificar o lugar manchando ou rachando as construções com pichações",
+        "esta é uma maneira importante de distinguir entre alguns verbos e objetos",
+        "muitas pessoas não pensam neles como dinossauros porque têm penas e podem voar",
+    ];
+    let mut from = 0;
+    for sentence in sentences {
+        assert_eq!(
+            words.matches(sentence).count(),
+            1,
+            "{sentence:?} in {text:?}"
+        );
+        let found = words.find(sentence).unwrap();
+        assert!(found >= from, "{sentence:?} out of order in {text:?}");
+        from = found + sentence.len();
+    }
+    assert_eq!(peer.0.load(Ordering::SeqCst), 5);
     reaped(&grant).await;
 }
 

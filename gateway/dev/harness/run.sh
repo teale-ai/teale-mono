@@ -176,7 +176,7 @@ if ls "$fixtures"/*.ogg >/dev/null 2>&1; then
         check "$name: HTTP 200 status ok" grep -q '"status":"ok"' "$work/http-$name.json"
         if [ "$name" = synthetic-121 ]; then long_windows=$sent; fi
     done
-    # 121 s in 16 s windows: 8, as the Emperor's long-note test expects.
+    # 121 s cut in its pauses: 8 windows, as the Emperor's long-note test expects.
     check "synthetic-121: 8 windows reached the Mac" test "${long_windows:-0}" = 8
 else
     echo "no fixtures at $fixtures; skipped"
