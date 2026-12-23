@@ -1155,4 +1155,135 @@ mod tests {
         assert!(supervisor.is_none());
         assert!(backend.is_ready());
     }
+
+    /// A `--no-backend` config for a backend at `port`, serving
+    /// `served-name`; `api_key` is an extra `[llama]` line or empty.
+    fn no_backend_config(port: u16, api_key: &str) -> Config {
+        toml::from_str(&format!(
+            r#"
+            [relay]
+            url = "ws://127.0.0.1:9/ws"
+
+            [llama]
+            binary = "unused"
+            model = "unused"
+            model_id = "org/model"
+            backend_model_id = "served-name"
+            port = {port}
+            {api_key}
+
+            [node]
+            display_name = "start"
+            "#
+        ))
+        .unwrap()
+    }
+
+    /// The error a `--no-backend` start ends with (it must fail).
+    async fn no_backend_start_error(config: &Config) -> String {
+        let args = Args::parse_from(["teale-node", "--no-backend"]);
+        match start_backend(config, &args).await {
+            Ok(_) => panic!("the start must fail"),
+            Err(err) => {
+                let error = format!("{err:#}");
+                println!("start error: {error}");
+                error
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn no_backend_start_error_names_an_address_where_nothing_answers() {
+        // A port that was free a moment ago: nothing listens there.
+        let port = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.local_addr().unwrap().port()
+        };
+        let error = no_backend_start_error(&no_backend_config(port, "")).await;
+        assert!(
+            error.starts_with("backend health check timed out after 10s"),
+            "{error}"
+        );
+        assert!(
+            error.contains(&format!("nothing answered at http://127.0.0.1:{port}")),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn no_backend_start_error_says_the_server_asks_for_an_api_key() {
+        let port = keyed_backend("sk-test-key").await;
+        let error = no_backend_start_error(&no_backend_config(port, "")).await;
+        assert!(
+            error.starts_with("backend health check timed out after 10s"),
+            "{error}"
+        );
+        assert!(error.contains("HTTP 401"), "{error}");
+        assert!(
+            error.contains("the server asks for an API key: set [llama] api_key"),
+            "{error}"
+        );
+
+        // A wrong key is named as refused, and never printed.
+        let error =
+            no_backend_start_error(&no_backend_config(port, r#"api_key = "sk-wrong-secret""#))
+                .await;
+        assert!(error.contains("HTTP 401"), "{error}");
+        assert!(
+            error.contains("refused the configured [llama] api_key"),
+            "{error}"
+        );
+        assert!(!error.contains("sk-wrong-secret"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn no_backend_start_error_names_another_http_status() {
+        let (port, _) = crate::cluster::testing::recording_backend(|head| {
+            if head.starts_with("GET /v1/models ") {
+                crate::cluster::testing::http_response(
+                    "500 Internal Server Error",
+                    "application/json",
+                    "{}",
+                )
+            } else {
+                crate::cluster::testing::http_response("404 Not Found", "application/json", "{}")
+            }
+        })
+        .await;
+        let error = no_backend_start_error(&no_backend_config(port, "")).await;
+        assert!(
+            error.starts_with("backend health check timed out after 10s"),
+            "{error}"
+        );
+        assert!(
+            error.contains("HTTP 500 Internal Server Error from /v1/models"),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn no_backend_start_error_lists_the_model_ids_the_server_has() {
+        let (port, _) = crate::cluster::testing::recording_backend(|head| {
+            if head.starts_with("GET /v1/models ") {
+                let data: Vec<_> = (1..=6)
+                    .map(|n| serde_json::json!({ "id": format!("other-model-{n}") }))
+                    .collect();
+                let body = serde_json::json!({ "object": "list", "data": data }).to_string();
+                crate::cluster::testing::http_response("200 OK", "application/json", &body)
+            } else {
+                crate::cluster::testing::http_response("404 Not Found", "application/json", "{}")
+            }
+        })
+        .await;
+        let error = no_backend_start_error(&no_backend_config(port, "")).await;
+        assert!(
+            error.starts_with("backend health check timed out after 10s"),
+            "{error}"
+        );
+        assert!(error.contains("\"served-name\""), "{error}");
+        for n in 1..=5 {
+            assert!(error.contains(&format!("\"other-model-{n}\"")), "{error}");
+        }
+        assert!(!error.contains("other-model-6"), "{error}");
+    }
 }
