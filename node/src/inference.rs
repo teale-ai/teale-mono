@@ -96,6 +96,8 @@ pub struct InferenceProxy {
     ready: Arc<AtomicBool>,
     /// An API key rides on every request (only to word a start failure).
     sends_api_key: bool,
+    /// `[llama] busy_metrics_url`: None = no busy check.
+    busy_check: Option<Arc<crate::busy_check::BusyCheck>>,
 }
 
 /// One start probe's answer about the configured model.
@@ -116,6 +118,7 @@ impl InferenceProxy {
             client: backend_client(reqwest::header::HeaderMap::new()),
             ready: Arc::new(AtomicBool::new(false)),
             sends_api_key: false,
+            busy_check: None,
         }
     }
 
@@ -134,6 +137,24 @@ impl InferenceProxy {
         self.client = backend_client(headers);
         self.sends_api_key = true;
         Ok(self)
+    }
+
+    /// Read a shared backend's Prometheus page before each request is
+    /// passed on (`[llama] busy_metrics_url`, `busy_waiting_metric`).
+    /// Unset URL: no check.
+    pub fn with_busy_check(
+        mut self,
+        metrics_url: Option<&str>,
+        waiting_metric: Option<&str>,
+    ) -> anyhow::Result<Self> {
+        self.busy_check =
+            crate::busy_check::BusyCheck::new(metrics_url, waiting_metric)?.map(Arc::new);
+        Ok(self)
+    }
+
+    /// The busy check, when one is configured.
+    pub fn busy_check(&self) -> Option<Arc<crate::busy_check::BusyCheck>> {
+        self.busy_check.clone()
     }
 
     pub fn loaded_models(&self) -> Vec<String> {

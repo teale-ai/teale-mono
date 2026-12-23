@@ -88,6 +88,16 @@ pub struct LlamaConfig {
     /// every request to it. Unset: no header.
     #[serde(default)]
     pub api_key: Option<String>,
+    /// Prometheus page of a backend other clients share (vLLM:
+    /// `http://127.0.0.1:8000/metrics`). When set, the node reads it just
+    /// before it passes a request on and answers queue-full at once while
+    /// `busy_waiting_metric` is above zero. Unset: no check, no request.
+    #[serde(default)]
+    pub busy_metrics_url: Option<String>,
+    /// Gauge of waiting requests on that page, summed over its label sets.
+    /// Unset: `vllm:num_requests_waiting`.
+    #[serde(default)]
+    pub busy_waiting_metric: Option<String>,
 }
 
 impl LlamaConfig {

@@ -3198,6 +3198,8 @@ mod tests {
             port: 11436,
             extra_args: vec![],
             api_key: None,
+            busy_metrics_url: None,
+            busy_waiting_metric: None,
         }
     }
 
