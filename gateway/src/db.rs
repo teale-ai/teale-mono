@@ -701,6 +701,35 @@ const MIGRATIONS: &[&str] = &[
      WHERE pin_id = '49251acb-e669-4a1b-808f-994c96aacb07'
        AND name = 'teale-internal';
     "#,
+    // 023_usage_records.sql — one row per chat request a relay device served
+    // to its end, settled or not: both request ids and every token count the
+    // bill was made from (see usage_record.rs). No prompt or answer text, no
+    // buyer identity, no API key. Nothing prunes it. An existing database
+    // gains the table on its next start (user_version 23 -> 24: this is the
+    // 24th entry, the file numbers above repeat 014).
+    r#"
+    CREATE TABLE IF NOT EXISTS usage_records (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        ts INTEGER NOT NULL,
+        settlement_id TEXT,
+        relay_request_id TEXT NOT NULL,
+        device_id TEXT NOT NULL,
+        model_id TEXT NOT NULL,
+        backend_prompt_tokens INTEGER,
+        backend_completion_tokens INTEGER,
+        output_chunks INTEGER NOT NULL,
+        node_reported_tokens INTEGER,
+        output_bytes INTEGER NOT NULL,
+        prompt_estimate INTEGER NOT NULL,
+        billed_prompt_tokens INTEGER NOT NULL,
+        billed_completion_tokens INTEGER NOT NULL,
+        cost_credits INTEGER,
+        settled INTEGER NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_usage_records_device_ts
+        ON usage_records(device_id, ts);
+    "#,
 ];
 
 pub fn open<P: AsRef<Path>>(path: P) -> anyhow::Result<DbPool> {
@@ -846,5 +875,37 @@ mod tests {
             snapshot(&pool)
         };
         assert_eq!(second, first);
+    }
+
+    /// A database from before the usage record (user_version 23) gains
+    /// the table on its next open, and keeps its rows.
+    #[test]
+    fn existing_database_gains_usage_records_on_open() {
+        let tmp = TempDb::new("usage");
+        {
+            let pool = open(&tmp.0).unwrap();
+            let conn = pool.lock();
+            conn.execute_batch(
+                "DROP TABLE usage_records;
+                 PRAGMA user_version = 23;
+                 INSERT INTO ledger (device_id, type, amount, timestamp) VALUES ('d', 'BONUS', 5, 1);",
+            )
+            .unwrap();
+        }
+        let pool = open(&tmp.0).unwrap();
+        let conn = pool.lock();
+        let version: i64 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, 24);
+        assert_eq!(version, MIGRATIONS.len() as i64);
+        let rows: i64 = conn
+            .query_row("SELECT COUNT(*) FROM usage_records", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(rows, 0);
+        let ledger_rows: i64 = conn
+            .query_row("SELECT COUNT(*) FROM ledger", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ledger_rows, 1);
     }
 }

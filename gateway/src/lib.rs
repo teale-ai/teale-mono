@@ -27,3 +27,4 @@ pub mod scheduler;
 pub mod shadow;
 pub mod solana;
 pub mod state;
+pub mod usage_record;

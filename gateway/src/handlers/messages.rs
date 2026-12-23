@@ -22,9 +22,10 @@ use crate::auth::AuthPrincipal;
 use crate::catalog::{is_large, CatalogModel};
 use crate::error::GatewayError;
 use crate::handlers::chat::{
-    billable_usage, chunk_carries_output, co_resident_ttft_adjust, error_to_status_label,
-    pick_and_dispatch_classified, retry_should_quarantine, settle_completed, BillableUsage,
-    PreparedChatRequest, SessionCleanup,
+    billable_usage, chunk_carries_output, chunk_output_bytes, co_resident_ttft_adjust,
+    error_to_status_label, pick_and_dispatch_classified, retry_should_quarantine,
+    settle_and_record, BillableUsage, DispatchedSession, PreparedChatRequest, ServedRequest,
+    SessionCleanup,
 };
 use crate::metrics;
 use crate::relay_client::SessionEvent;
@@ -450,7 +451,7 @@ async fn run_anthropic_buffered(
         let cold_start_grace =
             single_supplier_large_cold_start_grace(&state, &prepared.catalog_model);
         let ttft_deadline = pre_first_token_deadline(&state, &prepared.catalog_model);
-        let (mut rx, target_node, session_id, request_heavy) =
+        let (mut rx, target_node, session_id, request_heavy, relay_request_id) =
             dispatch_prepared(&state, &prepared, &excluded).await?;
         // #276: cleanup on every exit path, including future-drop on client
         // disconnect mid-prefill.
@@ -579,7 +580,7 @@ async fn run_anthropic_buffered(
         }
 
         if completed {
-            settle_success(&state, &prepared, Some(target_node.as_str()), &acc);
+            settle_success(&state, &prepared, &target_node, &relay_request_id, &acc);
             record_success_metrics(&state, &model_id, started, first_token_at, &acc);
             return Ok(Json(build_anthropic_message(
                 &model_id,
@@ -681,6 +682,7 @@ async fn run_anthropic_streaming(
                 mut rx,
                 target_node,
                 request_heavy,
+                relay_request_id,
                 cleanup,
                 cold_start_grace,
                 ttft_deadline,
@@ -818,7 +820,7 @@ async fn run_anthropic_streaming(
                 // Settle and record before the closing events are yielded:
                 // a client that disconnects on message_stop drops this
                 // generator at that yield.
-                settle_success(&state, &prepared, Some(target_node.as_str()), &acc);
+                settle_success(&state, &prepared, &target_node, &relay_request_id, &acc);
                 record_success_metrics(&state, &model_id, started, first_token_at, &acc);
                 if !sent_message_start {
                     yield Ok(translator.message_start_event());
@@ -873,6 +875,8 @@ struct OpenAiAccumulator {
     usage: Option<Value>,
     /// Output-carrying chunks seen by the gateway (the billing count).
     output_chunks: u64,
+    /// Output text bytes seen by the gateway (`chunk_output_bytes`).
+    output_bytes: u64,
     reported_tokens: Option<u32>,
 }
 
@@ -884,6 +888,7 @@ impl OpenAiAccumulator {
         if chunk_carries_output(chunk) {
             self.output_chunks += 1;
         }
+        self.output_bytes += chunk_output_bytes(chunk);
         let Some(choice) = chunk.get("choices").and_then(|c| c.get(0)) else {
             return;
         };
@@ -1249,18 +1254,31 @@ fn anthropic_stop_reason(acc: &OpenAiAccumulator) -> &'static str {
 
 /// Bill a completed Anthropic request exactly like the chat paths
 /// (`chat::billable_usage`): gateway-observed output, supplier prompt
-/// counts capped at the gateway estimate.
+/// counts capped at the gateway estimate. Writes its usage record too.
 fn settle_success(
     state: &AppState,
     prepared: &PreparedChatRequest,
-    provider: Option<&str>,
+    provider: &str,
+    relay_request_id: &str,
     acc: &OpenAiAccumulator,
 ) {
-    let (Some(consumer), Some(provider)) = (prepared.consumer.as_ref(), provider) else {
-        return;
-    };
     let billed = acc.billed(prepared.prompt_tokens_estimate);
-    settle_completed(state, consumer, provider, &prepared.catalog_model, billed);
+    let served = ServedRequest {
+        relay_request_id,
+        device_id: provider,
+        upstream_usage: acc.usage.as_ref(),
+        reported_completion_tokens: acc.reported_tokens,
+        output_chunks: acc.output_chunks,
+        output_bytes: acc.output_bytes,
+        prompt_tokens_estimate: prepared.prompt_tokens_estimate,
+    };
+    settle_and_record(
+        state,
+        prepared.consumer.as_ref(),
+        &prepared.catalog_model,
+        &served,
+        billed,
+    );
 }
 
 /// A dispatched Anthropic attempt: the open session, its cleanup guard and
@@ -1269,6 +1287,7 @@ struct AnthropicAttempt {
     rx: mpsc::Receiver<SessionEvent>,
     target_node: String,
     request_heavy: bool,
+    relay_request_id: String,
     cleanup: SessionCleanup,
     cold_start_grace: bool,
     ttft_deadline: Duration,
@@ -1282,13 +1301,14 @@ async fn open_attempt(
     let model = &prepared.catalog_model;
     let cold_start_grace = single_supplier_large_cold_start_grace(state, model);
     let ttft_deadline = pre_first_token_deadline(state, model);
-    let (rx, target_node, session_id, request_heavy) =
+    let (rx, target_node, session_id, request_heavy, relay_request_id) =
         dispatch_prepared(state, prepared, excluded).await?;
     let cleanup = SessionCleanup::new(state, &target_node, &session_id, request_heavy, &model.id);
     Ok(AnthropicAttempt {
         rx,
         target_node,
         request_heavy,
+        relay_request_id,
         cleanup,
         cold_start_grace,
         ttft_deadline,
@@ -1301,7 +1321,7 @@ async fn dispatch_prepared(
     state: &AppState,
     prepared: &PreparedChatRequest,
     excluded: &[String],
-) -> Result<(mpsc::Receiver<SessionEvent>, String, String, bool), GatewayError> {
+) -> Result<DispatchedSession, GatewayError> {
     pick_and_dispatch_classified(
         state,
         &prepared.catalog_model,

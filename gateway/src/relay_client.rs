@@ -244,6 +244,22 @@ impl RelayHandle {
             .map(|waiter| waiter.tx.send(Ok(())).is_ok())
             .unwrap_or(false)
     }
+
+    /// A registered session's relay request id, serving node and event
+    /// sender, so a test can play the node's side of the session.
+    #[cfg(test)]
+    pub fn test_pending_session(
+        &self,
+        session_id: &str,
+    ) -> Option<(String, String, mpsc::Sender<SessionEvent>)> {
+        self.sessions.get(session_id).map(|s| {
+            (
+                s.request_id.clone(),
+                s.device_node_id.clone(),
+                s.chunks_tx.clone(),
+            )
+        })
+    }
 }
 
 /// Spawn the relay client — connects, registers, routes messages into the
