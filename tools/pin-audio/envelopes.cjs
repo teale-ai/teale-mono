@@ -9,7 +9,8 @@ const {spawnSync} = require('node:child_process');
 const {strict: assert} = require('node:assert');
 const sodium = `
 import ctypes, sys
-for name in ('libsodium.so.23', '/opt/homebrew/lib/libsodium.23.dylib', '/usr/local/lib/libsodium.23.dylib'):
+for name in ('libsodium.so.23', '/opt/homebrew/lib/libsodium.23.dylib', '/usr/local/lib/libsodium.23.dylib',
+             '/opt/homebrew/lib/libsodium.26.dylib', '/usr/local/lib/libsodium.26.dylib'):
     try:
         lib=ctypes.CDLL(name)
         break

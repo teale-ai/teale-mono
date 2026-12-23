@@ -170,12 +170,20 @@ pub fn recover(root: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// A temp dir under its real path. On macOS the system's temp dir lies
+    /// under /var, a link to /private/var, and every function here refuses
+    /// a path that crosses a link.
+    pub(super) fn real_tempdir() -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().canonicalize().unwrap();
+        (dir, path)
+    }
     #[test]
     fn apply_and_restore_exact_bytes() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().join("state");
+        let (_tmp, dir) = real_tempdir();
+        let root = dir.join("state");
         let _guard = lock(&root).unwrap();
-        let path = dir.path().join("config");
+        let path = dir.join("config");
         fs::write(&path, "original # comment\n").unwrap();
         let change = Change {
             path: path.clone(),
@@ -196,10 +204,10 @@ mod tests {
     }
     #[test]
     fn interrupted_write_recovery_and_conflict() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().join("state");
+        let (_tmp, dir) = real_tempdir();
+        let root = dir.join("state");
         let _g = lock(&root).unwrap();
-        let path = dir.path().join("config");
+        let path = dir.join("config");
         let c = Change {
             path: path.clone(),
             before: Some("old".into()),
@@ -220,10 +228,10 @@ mod tests {
     }
     #[test]
     fn remove_preserves_user_edits() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().join("state");
+        let (_tmp, dir) = real_tempdir();
+        let root = dir.join("state");
         let _g = lock(&root).unwrap();
-        let path = dir.path().join("config");
+        let path = dir.join("config");
         fs::write(&path, "user changed credential").unwrap();
         assert!(apply(
             &root,
@@ -238,12 +246,12 @@ mod tests {
     }
     #[test]
     fn lock_excludes_second_writer() {
-        let dir = tempfile::tempdir().unwrap();
-        let _g = lock(dir.path()).unwrap();
+        let (_tmp, dir) = real_tempdir();
+        let _g = lock(&dir).unwrap();
         let second = OpenOptions::new()
             .read(true)
             .write(true)
-            .open(dir.path().join("lock"))
+            .open(dir.join("lock"))
             .unwrap();
         assert!(second.try_lock_exclusive().is_err());
     }
@@ -251,15 +259,15 @@ mod tests {
     #[test]
     fn symlinks_refused_and_secrets_private() {
         use std::os::unix::fs::{symlink, PermissionsExt};
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("config");
+        let (_tmp, dir) = real_tempdir();
+        let path = dir.join("config");
         write_atomic(&path, &Some("secret".into())).unwrap();
         assert_eq!(
             fs::metadata(&path).unwrap().permissions().mode() & 0o777,
             0o600
         );
-        symlink(&path, dir.path().join("link")).unwrap();
-        assert!(read(&dir.path().join("link")).is_err());
+        symlink(&path, dir.join("link")).unwrap();
+        assert!(read(&dir.join("link")).is_err());
     }
 }
 
@@ -268,10 +276,10 @@ mod crash_tests {
     use super::*;
     #[test]
     fn partial_multifile_transaction_rolls_back_and_recovery_is_idempotent() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().join("state");
+        let (_tmp, dir) = tests::real_tempdir();
+        let root = dir.join("state");
         let _g = lock(&root).unwrap();
-        let first = dir.path().join("config");
+        let first = dir.join("config");
         let receipt = root.join("receipt.json");
         let changes = vec![
             Change {
