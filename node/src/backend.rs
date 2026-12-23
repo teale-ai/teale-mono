@@ -48,12 +48,14 @@ impl Backend {
         }
     }
 
+    /// `request_id`: sent to an HTTP backend as `X-Request-Id`.
     pub async fn stream_completion(
         &self,
         request: &ChatCompletionRequest,
+        request_id: Option<&str>,
     ) -> anyhow::Result<mpsc::Receiver<StreamEvent>> {
         match self {
-            Backend::Http(proxy) => proxy.stream_completion(request).await,
+            Backend::Http(proxy) => proxy.stream_completion(request, request_id).await,
             Backend::LiteRt(engine) => engine.stream_completion(request).await,
             Backend::Unavailable => anyhow::bail!("no model loaded"),
         }

@@ -294,6 +294,21 @@ impl RelayClient {
         let json_bytes = serde_json::to_vec(message)?;
         self.send_relay_data(to_node_id, session_id, &json_bytes)
     }
+
+    /// A client without a socket: every message the node sends comes out of
+    /// the returned receiver, so tests can drive the real message handlers.
+    #[cfg(test)]
+    pub(crate) fn for_tests(node_id: &str) -> (Self, mpsc::UnboundedReceiver<Message>) {
+        let (write_tx, write_rx) = mpsc::unbounded_channel();
+        (
+            Self {
+                node_id: node_id.to_string(),
+                relay_url: String::new(),
+                write_tx,
+            },
+            write_rx,
+        )
+    }
 }
 
 #[cfg(test)]

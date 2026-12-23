@@ -511,6 +511,7 @@ fn default_llama_stub() -> config::LlamaConfig {
         context_size: 4096,
         port: 11436,
         extra_args: vec![],
+        api_key: None,
     }
 }
 
@@ -531,7 +532,7 @@ async fn start_backend(
         }
 
         backend_name => {
-            let (port, model_id, backend_model_id) = match backend_name {
+            let (port, model_id, backend_model_id, api_key) = match backend_name {
                 "mnn" => {
                     let mnn = config.mnn.as_ref().unwrap();
                     let mid = mnn.model_id.clone().unwrap_or_else(|| {
@@ -540,7 +541,7 @@ async fn start_backend(
                             .map(|f| f.to_string_lossy().to_string())
                             .unwrap_or_else(|| mnn.model_dir.clone())
                     });
-                    (mnn.port, mid.clone(), mid)
+                    (mnn.port, mid.clone(), mid, None)
                 }
                 "ds4" => {
                     let ds4 = config.ds4.as_ref().unwrap();
@@ -551,6 +552,7 @@ async fn start_backend(
                         ds4.port,
                         ds4.resolved_model_id(),
                         ds4.resolved_backend_model_id(),
+                        None,
                     )
                 }
                 _ => {
@@ -562,11 +564,13 @@ async fn start_backend(
                         llama.port,
                         llama.resolved_model_id(),
                         llama.resolved_backend_model_id(),
+                        llama.api_key.as_deref(),
                     )
                 }
             };
 
-            let inference = InferenceProxy::new(port, &model_id, &backend_model_id);
+            let inference =
+                InferenceProxy::new(port, &model_id, &backend_model_id).with_api_key(api_key)?;
 
             let supervisor_opt = if args.no_backend {
                 info!(
@@ -1059,8 +1063,10 @@ async fn drain_in_flight(state: &Arc<NodeRuntimeState>, timeout_seconds: u64) {
 
 #[cfg(test)]
 mod tests {
-    use super::ReconnectBackoff;
+    use super::{start_backend, Args, Config, ReconnectBackoff};
+    use clap::Parser;
     use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     #[test]
     fn reconnect_backoff_grows_caps_and_resets() {
@@ -1085,5 +1091,199 @@ mod tests {
         assert_eq!(backoff.next_delay(Some(wait), 0.5), wait);
         let short = Duration::from_millis(10);
         assert!(backoff.next_delay(Some(short), 0.0) >= Duration::from_secs(2));
+    }
+
+    /// A backend like vLLM with `--api-key`: `/v1` paths answer 401 unless
+    /// the request carries the key, everything else is unguarded.
+    async fn keyed_backend(key: &'static str) -> u16 {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut buffer = vec![0u8; 8192];
+                let read = stream.read(&mut buffer).await.unwrap_or(0);
+                let request = String::from_utf8_lossy(&buffer[..read]).to_ascii_lowercase();
+                let authorized = request.contains(&format!("authorization: bearer {key}\r\n"));
+                let (status, body) = if request.starts_with("get /v1/") && !authorized {
+                    ("401 Unauthorized", r#"{"error":"Unauthorized"}"#)
+                } else if request.starts_with("get /v1/models ") {
+                    (
+                        "200 OK",
+                        r#"{"object":"list","data":[{"id":"served-name"}]}"#,
+                    )
+                } else {
+                    ("404 Not Found", r#"{"detail":"Not Found"}"#)
+                };
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+            }
+        });
+        port
+    }
+
+    #[tokio::test]
+    async fn no_backend_start_sends_the_configured_api_key() {
+        let port = keyed_backend("sk-test-key").await;
+        let config: Config = toml::from_str(&format!(
+            r#"
+            [relay]
+            url = "ws://127.0.0.1:9/ws"
+
+            [llama]
+            binary = "unused"
+            model = "unused"
+            model_id = "org/model"
+            backend_model_id = "served-name"
+            port = {port}
+            api_key = "sk-test-key"
+
+            [node]
+            display_name = "key"
+            "#
+        ))
+        .unwrap();
+        let args = Args::parse_from(["teale-node", "--no-backend"]);
+
+        let (backend, model_id, supervisor) = start_backend(&config, &args)
+            .await
+            .expect("a backend that requires the configured key comes up healthy");
+
+        assert_eq!(model_id, "org/model");
+        assert!(supervisor.is_none());
+        assert!(backend.is_ready());
+    }
+
+    /// A `--no-backend` config for a backend at `port`, serving
+    /// `served-name`; `api_key` is an extra `[llama]` line or empty.
+    fn no_backend_config(port: u16, api_key: &str) -> Config {
+        toml::from_str(&format!(
+            r#"
+            [relay]
+            url = "ws://127.0.0.1:9/ws"
+
+            [llama]
+            binary = "unused"
+            model = "unused"
+            model_id = "org/model"
+            backend_model_id = "served-name"
+            port = {port}
+            {api_key}
+
+            [node]
+            display_name = "start"
+            "#
+        ))
+        .unwrap()
+    }
+
+    /// The error a `--no-backend` start ends with (it must fail).
+    async fn no_backend_start_error(config: &Config) -> String {
+        let args = Args::parse_from(["teale-node", "--no-backend"]);
+        match start_backend(config, &args).await {
+            Ok(_) => panic!("the start must fail"),
+            Err(err) => {
+                let error = format!("{err:#}");
+                println!("start error: {error}");
+                error
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn no_backend_start_error_names_an_address_where_nothing_answers() {
+        // A port that was free a moment ago: nothing listens there.
+        let port = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.local_addr().unwrap().port()
+        };
+        let error = no_backend_start_error(&no_backend_config(port, "")).await;
+        assert!(
+            error.starts_with("backend health check timed out after 10s"),
+            "{error}"
+        );
+        assert!(
+            error.contains(&format!("nothing answered at http://127.0.0.1:{port}")),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn no_backend_start_error_says_the_server_asks_for_an_api_key() {
+        let port = keyed_backend("sk-test-key").await;
+        let error = no_backend_start_error(&no_backend_config(port, "")).await;
+        assert!(
+            error.starts_with("backend health check timed out after 10s"),
+            "{error}"
+        );
+        assert!(error.contains("HTTP 401"), "{error}");
+        assert!(
+            error.contains("the server asks for an API key: set [llama] api_key"),
+            "{error}"
+        );
+
+        // A wrong key is named as refused, and never printed.
+        let error =
+            no_backend_start_error(&no_backend_config(port, r#"api_key = "sk-wrong-secret""#))
+                .await;
+        assert!(error.contains("HTTP 401"), "{error}");
+        assert!(
+            error.contains("refused the configured [llama] api_key"),
+            "{error}"
+        );
+        assert!(!error.contains("sk-wrong-secret"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn no_backend_start_error_names_another_http_status() {
+        let (port, _) = crate::cluster::testing::recording_backend(|head| {
+            if head.starts_with("GET /v1/models ") {
+                crate::cluster::testing::http_response(
+                    "500 Internal Server Error",
+                    "application/json",
+                    "{}",
+                )
+            } else {
+                crate::cluster::testing::http_response("404 Not Found", "application/json", "{}")
+            }
+        })
+        .await;
+        let error = no_backend_start_error(&no_backend_config(port, "")).await;
+        assert!(
+            error.starts_with("backend health check timed out after 10s"),
+            "{error}"
+        );
+        assert!(
+            error.contains("HTTP 500 Internal Server Error from /v1/models"),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn no_backend_start_error_lists_the_model_ids_the_server_has() {
+        let (port, _) = crate::cluster::testing::recording_backend(|head| {
+            if head.starts_with("GET /v1/models ") {
+                let data: Vec<_> = (1..=6)
+                    .map(|n| serde_json::json!({ "id": format!("other-model-{n}") }))
+                    .collect();
+                let body = serde_json::json!({ "object": "list", "data": data }).to_string();
+                crate::cluster::testing::http_response("200 OK", "application/json", &body)
+            } else {
+                crate::cluster::testing::http_response("404 Not Found", "application/json", "{}")
+            }
+        })
+        .await;
+        let error = no_backend_start_error(&no_backend_config(port, "")).await;
+        assert!(
+            error.starts_with("backend health check timed out after 10s"),
+            "{error}"
+        );
+        assert!(error.contains("\"served-name\""), "{error}");
+        for n in 1..=5 {
+            assert!(error.contains(&format!("\"other-model-{n}\"")), "{error}");
+        }
+        assert!(!error.contains("other-model-6"), "{error}");
     }
 }
