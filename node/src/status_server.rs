@@ -3642,6 +3642,7 @@ mod tests {
             &swap,
             &node_state,
             &serde_json::json!({}),
+            None,
         )
         .await;
         crate::cluster::testing::next_message(&mut sent).await
