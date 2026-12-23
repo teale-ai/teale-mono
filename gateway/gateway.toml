@@ -84,6 +84,21 @@ heavy_hold_ttl_seconds = 1900
 # 429 at_capacity + Retry-After instead of 503 model_unavailable.
 saturation_429 = false
 
+# [billing]
+# How a served request's output tokens are billed. Unset means "chunks".
+#   "chunks" (the default): the lowest of three counts - the gateway's own
+#     count of chunks that carry output, the backend's reported
+#     usage.completion_tokens, and the node's count of chunks. A backend that
+#     packs several tokens into one chunk is billed for its chunks.
+#   "size_floor": when the backend reported usage.completion_tokens, bill
+#     that number, but no more than the higher of the "chunks" count and an
+#     estimate from the answer's size (output bytes / 4, rounded up, plus 16:
+#     the same estimate that caps billed input). A backend that packs tokens
+#     is then billed for its tokens; one that over-reports is still held to
+#     what the size of its answer can explain. When the backend reported no
+#     count, the "chunks" rule. Never 0.
+# output_count = "chunks"
+
 [stranger_supply]
 # Probation tier for unknown peers (compiled defaults shown). Disabled: the
 # [fleet] allowlist below is the whole admission story.
