@@ -123,6 +123,13 @@ function forwardToTarget(kind: string, payload: TargetedPayload & Record<string,
     return;
   }
 
+  // A session ID follows the same rule (clients send a UUID). A message
+  // without a sessionID is forwarded as before.
+  if ("sessionID" in payload && !isValidNodeID(payload.sessionID)) {
+    sendError(sender, "invalid_session_id", `${kind}: sessionID ${INVALID_NODE_ID_MESSAGE}`);
+    return;
+  }
+
   const target = peers.get(payload.toNodeID);
   if (!target) {
     sendError(sender, "peer_not_found", `Peer ${payload.toNodeID} is not connected`);

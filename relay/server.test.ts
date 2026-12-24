@@ -236,3 +236,94 @@ describe("node IDs", () => {
     b.close();
   });
 });
+
+const SESSION_ID_ERROR = "sessionID must be 1 to 128 printable ASCII characters";
+
+const REFUSED_SESSION_IDS: [string, unknown][] = [
+  ["is not ASCII", "s-relay€-1"],
+  ["is empty", ""],
+  ["is 129 characters long", "s".repeat(129)],
+  ["holds a space", "s 1"],
+  ["is a number", 7],
+  ["is null", null],
+  ["is an object", { id: "s-1" }],
+];
+
+describe("session IDs", () => {
+  async function pair() {
+    const sender = await Client.connect();
+    const senderID = hexID();
+    await sender.register(senderID);
+    const target = await Client.connect();
+    const targetID = hexID();
+    await target.register(targetID);
+    return { sender, senderID, target, targetID };
+  }
+
+  /** What the target receives before a valid message sent last on the sender's socket. */
+  async function receivedBefore(sender: Client, senderID: string, target: Client, targetID: string) {
+    const marker = { fromNodeID: senderID, toNodeID: targetID, sessionID: "s-marker" };
+    sender.send({ relayOpen: marker });
+    const received = await target.until((m) => m.relayOpen?.sessionID === "s-marker");
+    return received.filter((m) => !isBroadcast(m)).slice(0, -1);
+  }
+
+  /** A discover answer comes next only if no error is waiting for the sender. */
+  async function expectNoError(sender: Client, senderID: string) {
+    sender.send({ discover: { requestingNodeID: senderID } });
+    expect((await sender.reply()).discoverResponse).toBeDefined();
+  }
+
+  for (const [what, sessionID] of REFUSED_SESSION_IDS) {
+    test(`a forwarded message whose sessionID ${what} is refused and not delivered`, async () => {
+      const { sender, senderID, target, targetID } = await pair();
+      for (const kind of FORWARDED) {
+        sender.send({ [kind]: { fromNodeID: senderID, toNodeID: targetID, sessionID } });
+        expect((await sender.reply()).error).toEqual({ code: "invalid_session_id", message: `${kind}: ${SESSION_ID_ERROR}` });
+      }
+      expect(await receivedBefore(sender, senderID, target, targetID)).toEqual([]);
+      sender.close();
+      target.close();
+    });
+  }
+
+  test("Swift's {\"_0\": ...} wrapper is checked the same way", async () => {
+    const { sender, senderID, target, targetID } = await pair();
+    sender.send({ relayClose: { _0: { fromNodeID: senderID, toNodeID: targetID, sessionID: "s-relay€-1" } } });
+    expect((await sender.reply()).error?.code).toBe("invalid_session_id");
+    expect(await receivedBefore(sender, senderID, target, targetID)).toEqual([]);
+
+    const close = { fromNodeID: senderID, toNodeID: targetID, sessionID: crypto.randomUUID().toUpperCase() };
+    sender.send({ relayClose: { _0: close } });
+    expect(await target.reply()).toEqual({ relayClose: close });
+    sender.close();
+    target.close();
+  });
+
+  test("a forwarded message without a sessionID is forwarded as before", async () => {
+    const { sender, senderID, target, targetID } = await pair();
+    for (const kind of FORWARDED) {
+      const payload = { fromNodeID: senderID, toNodeID: targetID, data: "eyJ4IjoxfQ==" };
+      sender.send({ [kind]: payload });
+      expect(await target.reply()).toEqual({ [kind]: payload });
+    }
+    await expectNoError(sender, senderID);
+    sender.close();
+    target.close();
+  });
+
+  test("UUIDs, 32 hex characters and the 1 and 128 character bounds are forwarded unchanged", async () => {
+    const { sender, senderID, target, targetID } = await pair();
+    const uuid = crypto.randomUUID();
+    for (const sessionID of [uuid, uuid.toUpperCase(), hexID().slice(0, 32), "x", "s".repeat(128), "!~s-1_A.b:c"]) {
+      for (const kind of FORWARDED) {
+        const payload = { fromNodeID: senderID, toNodeID: targetID, sessionID, data: "eyJ4IjoxfQ==" };
+        sender.send({ [kind]: payload });
+        expect(await target.reply()).toEqual({ [kind]: payload });
+      }
+    }
+    await expectNoError(sender, senderID);
+    sender.close();
+    target.close();
+  });
+});
