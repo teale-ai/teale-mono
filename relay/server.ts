@@ -108,7 +108,21 @@ function sendError(ws: ServerWebSocket<unknown>, code: string, errorMessage: str
   });
 }
 
+// A node ID is 1 to 128 printable ASCII characters other than space
+// (0x21-0x7E). Clients send 64 hex characters (an Ed25519 public key).
+const NODE_ID_PATTERN = /^[\x21-\x7e]{1,128}$/;
+const INVALID_NODE_ID_MESSAGE = "must be 1 to 128 printable ASCII characters";
+
+function isValidNodeID(value: unknown): value is string {
+  return typeof value === "string" && NODE_ID_PATTERN.test(value);
+}
+
 function forwardToTarget(kind: string, payload: TargetedPayload & Record<string, JSONValue>, sender: ServerWebSocket<unknown>) {
+  if (!isValidNodeID(payload?.fromNodeID) || !isValidNodeID(payload?.toNodeID)) {
+    sendError(sender, "invalid_node_id", `${kind}: fromNodeID and toNodeID ${INVALID_NODE_ID_MESSAGE}`);
+    return;
+  }
+
   const target = peers.get(payload.toNodeID);
   if (!target) {
     sendError(sender, "peer_not_found", `Peer ${payload.toNodeID} is not connected`);
@@ -124,6 +138,10 @@ function forwardToTarget(kind: string, payload: TargetedPayload & Record<string,
 function handleRegister(ws: ServerWebSocket<unknown>, payload: RegisterPayload) {
   if (!payload?.nodeID) {
     sendError(ws, "invalid_register", "Missing nodeID in register payload");
+    return;
+  }
+  if (!isValidNodeID(payload.nodeID)) {
+    sendError(ws, "invalid_node_id", `register: nodeID ${INVALID_NODE_ID_MESSAGE}`);
     return;
   }
   console.log(`[register] nodeID=${payload.nodeID.substring(0, 16)}... displayName=${payload.displayName} peers_before=${peers.size}`);
@@ -187,6 +205,11 @@ function handleRegister(ws: ServerWebSocket<unknown>, payload: RegisterPayload) 
 }
 
 function handleDiscover(ws: ServerWebSocket<unknown>, payload: DiscoverPayload) {
+  if (!isValidNodeID(payload?.requestingNodeID)) {
+    sendError(ws, "invalid_node_id", `discover: requestingNodeID ${INVALID_NODE_ID_MESSAGE}`);
+    return;
+  }
+
   const responsePeers = Array.from(peers.values())
     .filter((peer) => peer.nodeID !== payload.requestingNodeID)
     .map(peerInfo);
