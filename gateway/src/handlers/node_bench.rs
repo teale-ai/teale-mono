@@ -1,4 +1,5 @@
 //! POST /v1/admin/node-bench - one chat request to one node, named by its id.
+//! GET /v1/admin/node-bench/records - what those requests did, one row each.
 //!
 //! Measures a node before anyone decides to admit it as supply: the request
 //! goes to that node and no other, whether or not the registry knows it, and
@@ -11,12 +12,12 @@ use std::convert::Infallible;
 use std::time::Duration;
 
 use axum::body::Bytes;
-use axum::extract::rejection::BytesRejection;
-use axum::extract::{DefaultBodyLimit, State};
+use axum::extract::rejection::{BytesRejection, QueryRejection};
+use axum::extract::{DefaultBodyLimit, Query, State};
 use axum::http::StatusCode;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::routing::{post, MethodRouter};
-use axum::Extension;
+use axum::{Extension, Json};
 use futures_util::Stream;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Semaphore, SemaphorePermit};
@@ -27,8 +28,10 @@ use crate::auth::AuthPrincipal;
 use crate::collect::{collect_measured, MeasureLimits, MeasuredCompletion};
 use crate::error::GatewayError;
 use crate::handlers::admin::require_static;
+use crate::node_bench_record::{self, NodeBenchRecord};
 use crate::state::AppState;
 
+const NODE_ID_RULE: &str = "node_id must be 64 lower-case hex characters";
 const MAX_BODY_BYTES: usize = 1024 * 1024;
 const MAX_TOKENS: u32 = 4096;
 const FIRST_TOKEN_TIMEOUT_S: std::ops::RangeInclusive<u64> = 10..=900;
@@ -93,7 +96,7 @@ fn parse(body: Result<Bytes, BytesRejection>) -> Result<(NodeBenchReq, u32), Gat
     let req: NodeBenchReq =
         serde_json::from_slice(&body).map_err(|err| GatewayError::BadRequest(err.to_string()))?;
     if !is_node_id(&req.node_id) {
-        return bad("node_id must be 64 lower-case hex characters".into());
+        return bad(NODE_ID_RULE.into());
     }
     if !is_run_label(&req.run) {
         return bad("run must be 1 to 64 characters of A-Z a-z 0-9 . _ -".into());
@@ -184,6 +187,7 @@ async fn run(
         first_chunk: Duration::from_secs(req.first_token_timeout_s),
         total: Duration::from_secs(req.total_timeout_s),
     };
+    let model_id = req.request.model.clone().unwrap_or_default();
     let measured =
         collect_measured(&state, &req.node_id, req.request, limits, req.include_text).await;
     // Ids, counts and times only: never the prompt, the answer or the node's
@@ -204,13 +208,101 @@ async fn run(
         total_ms = measured.total_ms,
         "node bench request finished"
     );
-    NodeBenchRes {
+    let answer = NodeBenchRes {
         run: req.run,
         seq: req.seq,
         node_id: req.node_id,
         max_tokens,
         measured,
+    };
+    if let Some(pool) = state.db.clone() {
+        node_bench_record::spawn_insert(pool, answer.to_record(model_id));
     }
+    answer
+}
+
+impl NodeBenchRes {
+    /// The row kept of this answer.
+    fn to_record(&self, model_id: String) -> NodeBenchRecord {
+        let int = |v: u64| i64::try_from(v).unwrap_or(i64::MAX);
+        let measured = &self.measured;
+        NodeBenchRecord {
+            id: 0,
+            ts: crate::db::unix_now(),
+            run: self.run.clone(),
+            seq: self.seq,
+            node_id: self.node_id.clone(),
+            model_id,
+            relay_request_id: measured.relay_request_id.clone(),
+            backend_response_id: measured.backend_response_id.clone(),
+            outcome: measured.outcome.as_str().to_string(),
+            error_code: measured.error.as_ref().and_then(|e| e.code.clone()),
+            backend_prompt_tokens: measured.backend_prompt_tokens.map(int),
+            backend_completion_tokens: measured.backend_completion_tokens.map(int),
+            chunks: int(measured.chunks),
+            output_chunks: int(measured.output_chunks),
+            node_reported_tokens: measured.node_reported_tokens.map(i64::from),
+            output_bytes: int(measured.output_bytes),
+            max_tokens: i64::from(self.max_tokens),
+            first_chunk_ms: measured.first_chunk_ms.map(int),
+            first_output_ms: measured.first_output_ms.map(int),
+            total_ms: int(measured.total_ms),
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct RecordsQuery {
+    /// Node id (required).
+    pub node_id: Option<String>,
+    /// Only this run (default: every run).
+    pub run: Option<String>,
+    /// Unix seconds, inclusive (default 0).
+    pub since: Option<i64>,
+    /// Unix seconds, exclusive (default: no upper bound).
+    pub until: Option<i64>,
+    /// Rows to answer, 1..=10000 (default 1000).
+    pub limit: Option<u32>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct RecordsRes {
+    pub rows: Vec<NodeBenchRecord>,
+}
+
+/// The node-bench records of one node, oldest first.
+pub async fn records(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    query: Result<Query<RecordsQuery>, QueryRejection>,
+) -> Result<Json<RecordsRes>, GatewayError> {
+    require_static(&principal)?;
+    let Query(q) = query.map_err(|err| GatewayError::BadRequest(err.body_text()))?;
+    let node_id = q
+        .node_id
+        .filter(|id| is_node_id(id))
+        .ok_or_else(|| GatewayError::BadRequest(NODE_ID_RULE.into()))?;
+    let limit = q.limit.unwrap_or(node_bench_record::DEFAULT_LIST_LIMIT);
+    if limit == 0 || limit > node_bench_record::MAX_LIST_LIMIT {
+        return Err(GatewayError::BadRequest(format!(
+            "limit must be 1 to {}",
+            node_bench_record::MAX_LIST_LIMIT
+        )));
+    }
+    let pool = state
+        .db
+        .as_ref()
+        .ok_or_else(|| GatewayError::Other(anyhow::anyhow!("db not initialized")))?;
+    let rows = node_bench_record::list(
+        pool,
+        &node_id,
+        q.run.as_deref(),
+        q.since.unwrap_or(0),
+        q.until,
+        limit,
+    )
+    .map_err(|e| GatewayError::Other(anyhow::anyhow!("node-bench records: {}", e)))?;
+    Ok(Json(RecordsRes { rows }))
 }
 
 #[cfg(test)]
@@ -329,6 +421,38 @@ mod tests {
             self.far.assert_released(NODE, &session_id).await;
             assert_eq!(IN_FLIGHT.available_permits(), MAX_IN_FLIGHT);
             record
+        }
+
+        /// The records of `NODE`, once `count` are written.
+        async fn rows(&self, count: usize) -> Vec<NodeBenchRecord> {
+            let pool = self.far.state.db.as_ref().unwrap();
+            for _ in 0..2_000 {
+                let rows = node_bench_record::list(pool, NODE, None, 0, None, 100).unwrap();
+                if rows.len() >= count {
+                    assert_eq!(rows.len(), count);
+                    return rows;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            panic!("the row was never written")
+        }
+
+        async fn get_records(&self, principal: PrincipalKind, query: &str) -> (StatusCode, Value) {
+            let path = "/v1/admin/node-bench/records";
+            let response = Router::new()
+                .route(path, axum::routing::get(records))
+                .layer(Extension(AuthPrincipal { kind: principal }))
+                .with_state(self.far.state.clone())
+                .oneshot(
+                    Request::get(format!("{path}{query}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let status = response.status();
+            let bytes = to_bytes(response.into_body(), 1 << 20).await.unwrap();
+            (status, serde_json::from_slice(&bytes).unwrap())
         }
 
         async fn session_closed_by_peer(&self, session_id: &str) {
@@ -883,6 +1007,9 @@ mod tests {
         let both = IN_FLIGHT.acquire_many(MAX_IN_FLIGHT as u32);
         let both = tokio::time::timeout(Duration::from_secs(60), both).await;
         drop(both.expect("the permit was never given back"));
+        let rows = bench.rows(1).await;
+        assert_eq!(rows[0].relay_request_id, node.request_id);
+        assert_eq!(rows[0].outcome, "ok");
     }
 
     #[derive(Clone, Default)]
@@ -969,5 +1096,173 @@ mod tests {
         assert!(line.contains("outcome=\"node_error\""), "{line}");
         assert!(line.contains("error_code=\"internalerror\""), "{line}");
         assert!(!line.contains("secret"), "{line}");
+    }
+
+    #[tokio::test]
+    async fn every_dispatched_request_leaves_one_row_and_a_refused_one_none() {
+        let mut bench = Bench::new().await;
+        let started = crate::db::unix_now();
+        let ok = bench
+            .record(body(NODE), |node| async move {
+                node.chunk(delta(json!({ "role": "assistant" }))).await;
+                node.chunk(delta(json!({ "content": "the secret answer" })))
+                    .await;
+                node.chunk(usage(48, 12)).await;
+                node.complete(Some(3)).await;
+            })
+            .await;
+        bench.rows(1).await;
+        let mut asked = body(NODE);
+        asked["run"] = json!("run-2");
+        asked.as_object_mut().unwrap().remove("seq");
+        let busy = bench
+            .record(asked, |node| async move {
+                node.error("the secret prompt had to wait", Some("queuefull"))
+                    .await;
+            })
+            .await;
+        bench.rows(2).await;
+        let response = bench.post(body(NODE)).await;
+        bench.far.open().await;
+        bench.far.peer_not_found(NODE).await;
+        let gone = read(response).await;
+        let rows = bench.rows(3).await;
+
+        // Every column that is a field of the answer holds what was answered.
+        for (row, answer) in rows.iter().zip([&ok, &busy, &gone]) {
+            let row = serde_json::to_value(row).unwrap();
+            for (column, value) in row.as_object().unwrap() {
+                match column.as_str() {
+                    "id" => {}
+                    "ts" => assert!(value.as_i64().unwrap() >= started),
+                    "model_id" => assert_eq!(value, "test/model"),
+                    "error_code" => assert_eq!(value, &answer["error"]["code"]),
+                    _ => assert_eq!(Some(value), answer.get(column), "{column}"),
+                }
+            }
+        }
+        let outcomes: Vec<_> = rows.iter().map(|r| r.outcome.as_str()).collect();
+        assert_eq!(outcomes, ["ok", "node_busy", "node_not_connected"]);
+        assert_eq!(rows[0].backend_completion_tokens, Some(12));
+        assert_eq!(rows[1].error_code.as_deref(), Some("queuefull"));
+        assert_eq!(rows[1].seq, None);
+        let kept = serde_json::to_string(&rows).unwrap();
+        assert!(!kept.contains("secret"), "{kept}");
+
+        // A refused request leaves none, and does not write one later.
+        bench.supply(NODE, false, false);
+        let (status, _) = bench.refused(operator(), body(NODE).to_string()).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        bench.rows(3).await;
+    }
+
+    #[tokio::test]
+    async fn a_failed_insert_warns_once_and_the_request_still_answers() {
+        let mut bench = Bench::new().await;
+        let pool = bench.far.state.db.clone().unwrap();
+        pool.lock()
+            .execute_batch("DROP TABLE node_bench_records")
+            .unwrap();
+        let (_guard, lines) = log_lines();
+        let record = bench
+            .record(body(NODE), |node| async move {
+                node.content("hello").await;
+                node.complete(Some(1)).await;
+            })
+            .await;
+        assert_eq!(record["outcome"], "ok");
+
+        let mut logged = lines();
+        for _ in 0..2_000 {
+            if logged.len() >= 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            logged.extend(lines());
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        logged.extend(lines());
+        assert_eq!(logged.len(), 2, "{logged:?}");
+        assert!(logged[0].contains("node bench request finished"));
+        assert!(logged[1].contains("node bench record insert failed"));
+        assert!(logged[1].contains(record["relay_request_id"].as_str().unwrap()));
+    }
+
+    #[tokio::test]
+    async fn the_records_route_filters_by_node_run_and_time() {
+        let bench = Bench::new().await;
+        let pool = bench.far.state.db.as_ref().unwrap();
+        let insert = |node_id: &str, run: &str, ts: i64, seq: i64| {
+            let record = NodeBenchRecord {
+                id: 0,
+                ts,
+                run: run.into(),
+                seq: Some(seq),
+                node_id: node_id.into(),
+                model_id: "test/model".into(),
+                relay_request_id: format!("request-{seq}"),
+                backend_response_id: None,
+                outcome: "ok".into(),
+                error_code: None,
+                backend_prompt_tokens: None,
+                backend_completion_tokens: None,
+                chunks: 1,
+                output_chunks: 1,
+                node_reported_tokens: None,
+                output_bytes: 1,
+                max_tokens: 64,
+                first_chunk_ms: Some(1),
+                first_output_ms: Some(1),
+                total_ms: 1,
+            };
+            node_bench_record::insert(pool, &record).unwrap();
+        };
+        // Written out of time order.
+        insert(NODE, "a", 300, 3);
+        insert(NODE, "a", 100, 1);
+        insert(NODE, "b", 200, 2);
+        insert(NODE, "a", 300, 4);
+        insert(OTHER, "a", 150, 9);
+
+        for (filter, expected) in [
+            ("", vec![1, 2, 3, 4]),
+            ("&run=a", vec![1, 3, 4]),
+            ("&run=c", vec![]),
+            ("&since=200", vec![2, 3, 4]),
+            ("&until=300", vec![1, 2]),
+            ("&since=100&until=200", vec![1]),
+            ("&limit=2", vec![1, 2]),
+            ("&run=a&since=101&limit=10000", vec![3, 4]),
+        ] {
+            let query = format!("?node_id={NODE}{filter}");
+            let (status, answer) = bench.get_records(operator(), &query).await;
+            assert_eq!(status, StatusCode::OK, "{filter}");
+            let rows = answer["rows"].as_array().unwrap();
+            let seqs: Vec<i64> = rows.iter().map(|r| r["seq"].as_i64().unwrap()).collect();
+            assert_eq!(seqs, expected, "{filter}");
+            assert!(rows.iter().all(|r| r["node_id"] == NODE));
+        }
+
+        for query in [
+            String::new(),
+            "?run=a".into(),
+            "?node_id=".into(),
+            "?node_id=abc".into(),
+            format!("?node_id={NODE}&limit=0"),
+            format!("?node_id={NODE}&limit=10001"),
+            format!("?node_id={NODE}&since=yesterday"),
+        ] {
+            let (status, answer) = bench.get_records(operator(), &query).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{query}");
+            assert_eq!(answer["error"]["code"], "invalid_request");
+        }
+        let device = PrincipalKind::Device {
+            device_id: "dev".into(),
+        };
+        let query = format!("?node_id={NODE}");
+        let (status, answer) = bench.get_records(device, &query).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(answer["error"]["code"], "forbidden");
     }
 }

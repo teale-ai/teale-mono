@@ -404,6 +404,10 @@ async fn main() -> anyhow::Result<()> {
             post(handlers::admin::reset_genesis),
         )
         .route("/v1/admin/node-bench", handlers::node_bench::route())
+        .route(
+            "/v1/admin/node-bench/records",
+            get(handlers::node_bench::records),
+        )
         .layer(middleware::from_fn_with_state(
             state.clone(),
             auth::require_bearer,
