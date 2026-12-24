@@ -253,6 +253,34 @@ impl RelayHandle {
         self.ready_waiters.lock().keys().cloned().collect()
     }
 
+    /// A test handle and the frames it sends toward the relay.
+    #[cfg(test)]
+    pub(crate) fn test_handle_with_outbox() -> (Self, mpsc::UnboundedReceiver<Message>) {
+        let (outbox, sent) = mpsc::unbounded_channel();
+        let mut handle = Self::test_handle();
+        handle.outbox = outbox;
+        (handle, sent)
+    }
+
+    /// Feed one relay message through the client's own dispatch, as the
+    /// reader loop does.
+    #[cfg(test)]
+    pub(crate) async fn test_incoming(&self, registry: &Arc<Registry>, msg: IncomingRelayMessage) {
+        handle_incoming(
+            msg,
+            registry,
+            &self.sessions,
+            &self.ready_waiters,
+            60,
+            &Default::default(),
+            &Default::default(),
+            &Default::default(),
+            self,
+            &Default::default(),
+        )
+        .await;
+    }
+
     #[cfg(test)]
     pub fn test_signal_ready(&self, session_id: &str) -> bool {
         self.ready_waiters
@@ -260,6 +288,22 @@ impl RelayHandle {
             .remove(session_id)
             .map(|waiter| waiter.tx.send(Ok(())).is_ok())
             .unwrap_or(false)
+    }
+
+    /// A registered session's relay request id, serving node and event
+    /// sender, so a test can play the node's side of the session.
+    #[cfg(test)]
+    pub fn test_pending_session(
+        &self,
+        session_id: &str,
+    ) -> Option<(String, String, mpsc::Sender<SessionEvent>)> {
+        self.sessions.get(session_id).map(|s| {
+            (
+                s.request_id.clone(),
+                s.device_node_id.clone(),
+                s.chunks_tx.clone(),
+            )
+        })
     }
 }
 
