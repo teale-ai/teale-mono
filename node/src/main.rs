@@ -773,7 +773,7 @@ async fn dispatch(
         IncomingRelayMessage::RegisterAck { node_id } => {
             info!(
                 "Registered with relay (nodeID: {}...)",
-                &node_id[..16.min(node_id.len())]
+                cluster::short(&node_id)
             );
             let should_discover = {
                 let mut backoff = relay_backoff.lock().await;
@@ -798,8 +798,8 @@ async fn dispatch(
         IncomingRelayMessage::RelayOpen(session) => {
             info!(
                 "Relay session opened by {}... (session: {}...)",
-                &session.from_node_id[..16.min(session.from_node_id.len())],
-                &session.session_id[..8.min(session.session_id.len())]
+                cluster::short(&session.from_node_id),
+                cluster::char_prefix(&session.session_id, 8)
             );
             // relayReady is sent inline by the relay read task (relay.rs) so
             // it never queues behind inference; only session bookkeeping
@@ -813,7 +813,7 @@ async fn dispatch(
         IncomingRelayMessage::RelayClose(session) => {
             info!(
                 "Relay session closed: {}...",
-                &session.session_id[..8.min(session.session_id.len())]
+                cluster::char_prefix(&session.session_id, 8)
             );
             // Abort any in-flight inference worker for this session (#229):
             // the client is gone, stop burning GPU on it. The helper logs
@@ -825,7 +825,7 @@ async fn dispatch(
             info!(
                 "Peer joined: {} ({}...)",
                 peer.display_name,
-                &peer.node_id[..16.min(peer.node_id.len())]
+                cluster::short(&peer.node_id)
             );
         }
 
@@ -833,7 +833,7 @@ async fn dispatch(
             info!(
                 "Peer left: {} ({}...)",
                 peer.display_name,
-                &peer.node_id[..16.min(peer.node_id.len())]
+                cluster::short(&peer.node_id)
             );
             // Requests toward a departed peer are generating into the
             // void; stop them (#237).
@@ -865,7 +865,7 @@ async fn dispatch(
                         warn!(
                             "Aborted {} in-flight inference request(s) toward unreachable peer {}...",
                             aborted,
-                            &peer_id[..16.min(peer_id.len())]
+                            cluster::short(peer_id)
                         );
                     }
                 }
@@ -1087,3 +1087,6 @@ mod tests {
         assert!(backoff.next_delay(Some(short), 0.0) >= Duration::from_secs(2));
     }
 }
+
+#[cfg(test)]
+mod relay_ids_tests;

@@ -188,7 +188,7 @@ pub async fn handle_relay_data(
         None => {
             warn!(
                 "Failed to decode relay data from {}",
-                &payload.from_node_id[..16.min(payload.from_node_id.len())]
+                short(&payload.from_node_id)
             );
             return;
         }
@@ -787,7 +787,16 @@ fn send(relay: &RelayClient, to_node_id: &str, session_id: &str, message: &Clust
 }
 
 pub(crate) fn short(node_id: &str) -> &str {
-    &node_id[..16.min(node_id.len())]
+    char_prefix(node_id, 16)
+}
+
+/// At most `max_chars` characters of `text`, cut on a character boundary.
+/// Ids in log lines come from the relay or a peer and need not be ASCII.
+pub(crate) fn char_prefix(text: &str, max_chars: usize) -> &str {
+    match text.char_indices().nth(max_chars) {
+        Some((end, _)) => &text[..end],
+        None => text,
+    }
 }
 
 /// Abort one in-flight worker with its per-request outcome line: every
@@ -872,9 +881,32 @@ pub fn peer_not_found_id(message: &str) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::{
-        peer_not_found_id, pre_first_token_queued, SendFailureThrottle, SEND_FAILURE_LOG_INTERVAL,
+        char_prefix, peer_not_found_id, pre_first_token_queued, short, SendFailureThrottle,
+        SEND_FAILURE_LOG_INTERVAL,
     };
     use std::time::Instant;
+
+    #[test]
+    fn char_prefix_cuts_on_character_boundaries() {
+        assert_eq!(char_prefix("", 16), "");
+        assert_eq!(char_prefix("abc", 16), "abc");
+        assert_eq!(char_prefix("abc", 0), "");
+        assert_eq!(char_prefix("abcdefgh", 8), "abcdefgh");
+        assert_eq!(char_prefix("abcdefghi", 8), "abcdefgh");
+        // The euro sign is three bytes; byte 16 falls inside it.
+        let wide = format!("{}\u{20ac}{}", "a".repeat(15), "b".repeat(48));
+        let cut = format!("{}\u{20ac}", "a".repeat(15));
+        assert_eq!(char_prefix(&wide, 16), cut);
+        assert_eq!(short(&wide), cut);
+        let euros = "\u{20ac}".repeat(6);
+        assert_eq!(char_prefix(&euros, 16), euros);
+        assert_eq!(char_prefix(&euros, 5), "\u{20ac}".repeat(5));
+        // Characters, not grapheme clusters: a combining accent counts as
+        // one, so a cut may fall between it and its letter.
+        let combining = "e\u{301}".repeat(5);
+        assert_eq!(char_prefix(&combining, 3), "e\u{301}e");
+        assert_eq!(char_prefix(&combining, 4), "e\u{301}e\u{301}");
+    }
 
     #[test]
     fn din_queue_join_leave_respects_depth() {
