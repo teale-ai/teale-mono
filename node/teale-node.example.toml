@@ -6,6 +6,12 @@
 
 [relay]
 url = "wss://relay.teale.com/ws"
+# Opt in to PIN-only serving. The node does not register on or open a
+# session to the ordinary relay, and cannot serve the public gateway.
+# Keep url set: the PIN control plane and wallet derive the gateway URL
+# from it. Enroll approved PIN members separately. Startup fails if the
+# PIN runtime cannot start; ordinary relay is never a fallback.
+# pin_only = true
 
 [llama]
 # Path to llama-server binary
