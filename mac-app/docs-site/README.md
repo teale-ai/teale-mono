@@ -29,6 +29,9 @@ npm run build
 mkdir -p /path/to/teale-www/docs
 cp -r build/* /path/to/teale-www/docs/
 
+# The build also holds a copy of the app's own screen. It is not a docs page.
+rm -rf /path/to/teale-www/docs/desktop-companion
+
 # Commit and push teale-www
 cd /path/to/teale-www
 git add docs/
@@ -46,7 +49,7 @@ Requires Node 18-22. Node 25 has a webpack compatibility issue — pin `webpack@
 docs-site/
   docs/                     # Markdown content for the released apps
     index.md                # Landing page (teale.com/docs/)
-    getting-started/        # Install + quickstart for macOS and Windows
+    getting-started/        # Install + quickstart for macOS, Windows and Linux
     guides/                 # App behavior, models, wallet, account
     api/                    # Released local/app HTTP surfaces
     faq.md                  # FAQ

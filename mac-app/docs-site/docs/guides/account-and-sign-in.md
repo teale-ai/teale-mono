@@ -1,58 +1,47 @@
-# Account and Sign-In
-
-Sign-in is optional in the released Teale apps.
-
-You can still:
-
-- load local models
-- chat locally
-- use live Teale Network models
-- earn into the device wallet
-
-without signing in first.
-
+---
+title: Account and Sign-In
+description: "What a Teale account adds: sign in with an email code, link several devices, use the account wallet and create API keys."
 ---
 
-## What sign-in is for
+# Account and Sign-In
 
-Use sign-in when you want to:
+You do not need an account to load models, to chat, or to use network models with the credits in your device wallet.
 
-- link multiple devices to the same human account
-- view linked devices
-- keep device and account identity connected
-- use account-level wallet actions where they are available
+## What an account adds
 
-## macOS flow
+- one list of all your devices
+- an account wallet shared by them
+- API keys for your own programs
+- creating a private network in the app
 
-On macOS, the **Account** tab includes a single **Sign in** action that opens the configured auth window.
+## Sign in
 
-After sign-in, the app shows:
+1. Open the **account** tab.
+2. Enter your email address and choose **Send email code**.
+3. Enter the code from the email and choose **Verify code**.
 
-- signed-in state
-- account identifiers such as email or phone when present
-- linked devices on that account
+The app then links this device to the account.
 
-## Windows flow
+## Devices
 
-On Windows, the **Account** tab exposes the released entry points directly:
+The list shows every linked device with its ID and balance. For each one you can send credits to it, sweep its balance into the account wallet, or remove it from the account. Before you send, check [the unit of the amount](wallet-and-payments.md#credits-or-usd).
 
-- GitHub
-- Google
-- SMS phone verification
+## API keys
 
-After sign-in, the app shows:
+Under **direct gateway api keys** you can create a key for programs that call `https://gateway.teale.com`. Such a key:
 
-- account identifiers
-- providers linked to the account
-- linked devices
-- account-wallet controls
+- starts with `tk_live_`
+- is shown once, when you create it
+- spends from the account wallet
+- works until you revoke it
 
-## Linked devices
+See [Quickstart: API](../getting-started/quickstart-api.md).
 
-The linked-device list is the human-account view of Teale devices, separate from the device wallet itself.
+## Sign out
 
-This is where you verify that multiple Macs or PCs are attached to the same account identity.
+You can sign out in the same tab. The device wallet and your local models stay as they are.
 
-## Sign-out
+## Next steps
 
-You can sign out from the Account tab at any time. Device-wallet earnings and local model management continue to work even after sign-out.
+- [Wallet and payments](wallet-and-payments.md)
+- [App overview](app-overview.md)

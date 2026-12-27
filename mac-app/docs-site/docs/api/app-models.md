@@ -1,47 +1,45 @@
-# App Model Controls
+---
+title: Model Management
+description: "Endpoints for loading, downloading, and unloading models on the node."
+---
 
-The released macOS and Windows apps both expose model-control endpoints under `/v1/app/models`.
+# Model Management
 
-## POST /v1/app/models/download
+These endpoints control the models on your own computer. Use port `11435` on macOS and port `11437` on Windows and Linux.
 
-Starts a model download from the app catalog.
+The names differ by system. [`GET /v1/app`](app-snapshot.md) lists them in the field `models`.
+
+| System | Example name |
+|---|---|
+| macOS | `hermes-3-llama-3.1-8b-4bit` |
+| Windows and Linux | `nousresearch/hermes-3-llama-3.1-8b` |
+
+## Download
 
 ```bash
 curl http://127.0.0.1:11435/v1/app/models/download \
   -H "Content-Type: application/json" \
-  -d '{"model":"hermes-3-llama-3.1-8b-4bit"}'
+  -d '{"model": "hermes-3-llama-3.1-8b-4bit"}'
 ```
 
-## POST /v1/app/models/load
+## Load
 
-Loads a downloaded model into memory so it becomes usable for local inference and supply.
+Loads a downloaded model into memory. Only then can it answer.
 
 ```bash
 curl http://127.0.0.1:11435/v1/app/models/load \
   -H "Content-Type: application/json" \
-  -d '{"model":"hermes-3-llama-3.1-8b-4bit"}'
+  -d '{"model": "hermes-3-llama-3.1-8b-4bit"}'
 ```
 
-## POST /v1/app/models/unload
+On macOS you can add `"download_if_needed": true` to do both in one step.
 
-Unloads the current local model.
+## Unload
 
 ```bash
 curl -X POST http://127.0.0.1:11435/v1/app/models/unload
 ```
 
-## Response shape
+## Answer
 
-Both platforms return the updated app snapshot after these operations.
-
-## Important distinction
-
-These endpoints manage the local machine's downloaded and loaded models.
-
-They are different from the live Teale Network model list shown in:
-
-- the Home chat model picker
-- `GET /v1/app/network/models` on Windows
-- `GET /v1/models` on macOS
-
-Those views only represent models that are currently available to serve requests.
+Each call returns the state of the app, as `GET /v1/app` does.

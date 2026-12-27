@@ -1,50 +1,37 @@
+---
+title: "Quickstart: Earn"
+description: "How sharing a machine with Teale is meant to work. Today the network sends work only to approved machines, so a new machine will not earn credits yet."
+---
+
 # Quickstart: Earn
 
-Use the released app to supply inference, earn availability credits while your device is ready, and collect the provider share when the network routes real requests to your machine.
+Today the network sends work only to machines on a list Teale keeps, so a new machine will not serve other people or earn credits yet.
 
----
+This page explains how earning works for a machine on that list, and what the app shows.
 
-## How earnings work
+## What a machine on the list can earn
 
-The released apps surface two earning modes:
+- **For the requests it answers.** The serving machine's share is 70% of the credits charged, rounded down to whole credits. If an outside provider answers instead, 95% of the charge is kept for that provider. Gateway chat uses the selected model's input and output rates.
+- **For being available.** An approved machine that is online and available with a model loaded may also earn availability credits. The amount can be zero. The rate depends on the model and on how much that model has been requested in the last hour.
 
-- **Availability earnings** while a compatible model is loaded, online, and ready to serve.
-- **Served inference earnings** when Teale actually routes completions through your device.
+How many requests arrive varies.
 
-Served inference uses the released split:
+## What the app shows
 
-- **95% to the provider**
-- **5% network fee**
+The app shows an earning rate as soon as your machine is connected and has a model loaded. That rate is an estimate made on your own computer. It does not mean that credits are being paid. The balance and the ledger in the **wallet** tab come from the gateway. Those are the ones that count.
 
-## Step by step
+## Turn sharing on or off
 
-### 1. Load a model from Supply
+- The simple view has a switch called **supply inference**.
+- **Unload current model** in the **supply** tab stops it too.
 
-The fastest path is the recommended model action. You can also choose a different model from the catalog.
+On a Windows laptop, sharing pauses while the computer runs on battery.
 
-### 2. Leave the device available
+## What credits are good for
 
-- Keep the app running.
-- Stay on power if possible.
-- Avoid unloading the active model.
-
-### 3. Watch the rate in the app
-
-- **Supply** shows the availability rate plus the served-inference split.
-- **Wallet** shows your current device balance, USDC reference balance, active rate, and start time.
-
-### 4. Export or send from the wallet
-
-The released apps support:
-
-- sending **Teale credits** from the device wallet
-- exporting the ledger as CSV
-- displaying the same balance in either Credits or USD view
-
----
+You can spend credits on network models or send them to someone else. For taking money out, see [withdrawals](../guides/wallet-and-payments.md#withdraw).
 
 ## Next steps
 
 - [Wallet and payments](../guides/wallet-and-payments.md)
 - [Manage models](../guides/manage-models.md)
-- [Quickstart: API](quickstart-api.md)

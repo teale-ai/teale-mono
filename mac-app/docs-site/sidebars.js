@@ -8,6 +8,7 @@ module.exports = {
       items: [
         'getting-started/install-mac',
         'getting-started/install-windows',
+        'getting-started/install-linux',
         'getting-started/quickstart-chat',
         'getting-started/quickstart-api',
         'getting-started/quickstart-earn',

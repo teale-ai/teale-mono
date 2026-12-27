@@ -1,82 +1,61 @@
-# App State and Network Metadata
+---
+title: App Snapshot
+description: "GET /v1/app returns the state of the Teale app: the loaded model, the local address and the catalog, with the fields for each system."
+---
 
-The released apps expose app state under `GET /v1/app`, but the response shape differs by platform.
+# GET /v1/app
+
+Returns the state of the app. The fields differ by system.
 
 ## macOS
-
-Request:
 
 ```bash
 curl http://127.0.0.1:11435/v1/app
 ```
 
-The macOS snapshot includes:
-
-- `appVersion`
-- `loadedModelID`
-- `engineStatus`
-- `isServerRunning`
-- `auth`
-- `demand`
-- `settings`
-- `models`
-
-The `demand` block is useful for external clients because it exposes:
-
-- `local_base_url`
-- `local_model_id`
-- `network_base_url`
-- `network_bearer_token`
-
-`network_bearer_token` is the app's rotating device bearer. It is useful for the app's own transport and short-lived debugging, but persistent direct gateway clients should use a revocable human-account API key from **Account > direct gateway api keys** instead.
+| Field | Content |
+|---|---|
+| `appVersion` | Version of the app |
+| `loadedModelID`, `loadedModelRepo` | The loaded model |
+| `engineStatus`, `isServerRunning` | State of the model server |
+| `auth` | Sign-in state |
+| `demand` | Addresses for local and network requests |
+| `settings` | Settings of the app |
+| `models` | The catalog for this computer |
 
 ## Windows and Linux
-
-Request:
 
 ```bash
 curl http://127.0.0.1:11437/v1/app
 ```
 
-The Windows and Linux snapshots include:
+| Field | Content |
+|---|---|
+| `app_version` | Version of the app |
+| `service_state`, `state_reason` | State, and why |
+| `supply_enabled` | Whether sharing is switched on |
+| `relay_connected` | Whether the machine is connected to the network |
+| `loaded_model_id`, `models`, `active_transfer` | Loaded model, catalog, running download |
+| `device` | Name, hardware and power state |
+| `auth` | Sign-in state |
+| `demand` | Addresses for local and network requests |
+| `privacy_filter` | Setting and state of the privacy filter |
+| `wallet`, `wallet_transactions` | Device wallet and its ledger |
 
-- `app_version`
-- `service_state`
-- `state_reason`
-- `device`
-- `auth`
-- `demand`
-- `wallet`
-- `wallet_transactions`
-- `loaded_model_id`
-- `models`
-- `active_transfer`
+## The field demand
 
-## Windows and Linux network metadata
+On every system it holds:
 
-The Windows and Linux companion APIs also expose the data used by the Demand and Home tabs:
+- `local_base_url`
+- `local_model_id`
+- `network_base_url`
+- `network_bearer_token`: a key of the app that changes regularly. Treat it like a password. For your own programs, create a [gateway key](index.md#gateway-keys).
 
-### GET /v1/app/network/models
+## Figures about the network
 
-Returns the live Teale Network model table with:
+On Windows and Linux, port `11437` also answers:
 
-- model ID
-- context length
-- live device count
-- TTFT
-- TPS
-- prompt pricing
-- completion pricing
+- `GET /v1/app/network/models`: network models with context length, number of machines, speed and rates
+- `GET /v1/app/network/stats`: totals for the network, such as devices, memory and models
 
-### GET /v1/app/network/stats
-
-Returns high-level network totals such as:
-
-- total devices
-- total RAM
-- total models
-- average TTFT
-- average TPS
-- total credits earned
-- total credits spent
-- total USDC distributed
+On macOS the same two exist on port `11435` under `/v1/desktop/app/network/...`.
