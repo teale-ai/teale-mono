@@ -1,153 +1,109 @@
-# Quickstart: API
-
-Use the released apps as OpenAI-compatible local clients and as a gateway entry point for live Teale Network models.
-
+---
+title: "Quickstart: API"
+description: "Call a model from your own code: the local address of the Teale app on Mac, Windows and Linux, and the gateway for network models."
 ---
 
-## Prerequisites
+# Quickstart: API
 
-- [Install on Mac](install-mac.md)
-- [Install on Windows](install-windows.md)
-- [Install on Linux](install-linux.md)
+There are two places to send a request. Both accept the OpenAI chat format.
 
-Teale must be running with a local model loaded if you want local inference.
+| | Address | Key | Cost |
+|---|---|---|---|
+| A model on your computer | macOS: `http://127.0.0.1:11435/v1`<br/>Windows and Linux: `http://127.0.0.1:11436/v1` by default | None | Nothing |
+| A network model | `https://gateway.teale.com/v1` | Your API key | Credits |
 
-## Local base URLs
+On Windows and Linux the **demand** tab shows the local address in use.
 
-- macOS app: `http://127.0.0.1:11435/v1`
-- Windows local model server: use the **Demand** tab or `GET /v1/app` on `http://127.0.0.1:11437`
-- Linux local model server: use the **Demand** tab or `GET /v1/app` on `http://127.0.0.1:11437`
+## Call your local model
 
-## Claude Desktop Cowork on 3P
-
-Create a revocable API key from **Account > direct gateway api keys**, then configure Claude Desktop with Teale as an LLM gateway:
-
-```json
-{
-  "inferenceProvider": "gateway",
-  "inferenceGatewayBaseUrl": "https://gateway.teale.com",
-  "inferenceGatewayApiKey": "<TEALE_API_KEY>",
-  "inferenceGatewayAuthScheme": "bearer",
-  "inferenceGatewayHeaders": "[\"X-Teale-Prefer-Linked-Device: true\"]",
-  "disabledBuiltinTools": "[\"WebSearch\"]",
-  "coworkEgressAllowedHosts": "[\"*\"]"
-}
-```
-
-Leave `inferenceModels` unset for Teale model auto-discovery from `GET /v1/models`. The linked-device header makes Teale try your account-linked serving device first when it is healthy, then fall back to the network fleet.
-
-For Claude Code or the Claude Desktop Code tab, use `ANTHROPIC_BASE_URL=https://gateway.teale.com` without `/v1`; Claude adds `/v1/messages`.
-
-## Anthropic Messages curl
+[Load a model](../guides/manage-models.md) first. Then ask the app for its name:
 
 ```bash
-curl https://gateway.teale.com/v1/messages \
-  -H "Authorization: Bearer $TEALE_API_KEY" \
-  -H "anthropic-version: 2023-06-01" \
-  -H "Content-Type: application/json" \
-  -d '{
-    "model": "teale/auto",
-    "max_tokens": 256,
-    "messages": [{"role": "user", "content": "Hello from the Teale Network"}]
-  }'
+curl http://127.0.0.1:11435/v1/models
 ```
 
-`teale/auto` lets Teale pick the best currently available route. The endpoint also accepts `x-api-key: $TEALE_API_KEY` for clients that follow the Anthropic SDK auth shape.
-
-## Local curl
+Use that name in the request:
 
 ```bash
 curl http://127.0.0.1:11435/v1/chat/completions \
   -H "Content-Type: application/json" \
   -d '{
-    "model": "teale-auto",
+    "model": "nousresearch/hermes-3-llama-3.1-8b",
     "messages": [{"role": "user", "content": "Hello!"}],
     "stream": true
   }'
 ```
 
-`teale-auto` lets the app choose the best immediately available model. You can also pass a specific loaded model ID.
+:::note
 
-## Network curl (OpenAI-compatible)
+On a Mac, a request can leave your computer. If you name a model that is not loaded, the app can pass the request on to the Teale Network, where it costs credits. With `teale-auto`, the app chooses among the models it can reach, which can include other connected machines. To stay on the device, name the model you have loaded.
 
-For direct demand clients, create a revocable API key from **Account > direct gateway api keys** and use that key against the gateway. The app still uses its device bearer automatically for in-app network chat, but that device token rotates and is not the recommended long-lived credential for external scripts or tools.
+:::
+
+## Call a network model
+
+1. Sign in with an email code in the **account** tab.
+2. Under **direct gateway api keys**, create a key. The app shows it once.
+3. Keep it in an environment variable, not in your code.
 
 ```bash
 curl https://gateway.teale.com/v1/chat/completions \
   -H "Authorization: Bearer $TEALE_API_KEY" \
   -H "Content-Type: application/json" \
   -d '{
-    "model": "moonshotai/kimi-k2.6",
+    "model": "teale/auto",
     "messages": [{"role": "user", "content": "Hello from the Teale Network"}],
     "stream": true
   }'
 ```
 
-## Python
+`teale/auto` picks the smallest available model that fits your request. To choose one yourself, take a name from the live list at `https://gateway.teale.com/v1/models`. The list changes as machines load other models.
 
-Install the OpenAI Python library if you don't have it:
+You can also get a key without the app. The [guide in the source repository](https://github.com/teale-ai/teale-mono/blob/main/docs/consuming-inference.md) shows how.
+
+A network model receives your request in plain text on the machine that serves it. Do not send what you would not send to a third party.
+
+## Python
 
 ```bash
 pip install openai
 ```
 
-Point it at the app's local base URL:
-
 ```python
+import os
 from openai import OpenAI
 
 client = OpenAI(
-    base_url="http://127.0.0.1:11435/v1",
-    api_key="not-needed",
+    base_url="https://gateway.teale.com/v1",
+    api_key=os.environ["TEALE_API_KEY"],
 )
 
 response = client.chat.completions.create(
-    model="teale-auto",
+    model="teale/auto",
     messages=[{"role": "user", "content": "Hello!"}],
 )
 
 print(response.choices[0].message.content)
 ```
 
-To hit the gateway directly instead of your local node:
+To use your local model instead, change `base_url` to the local address and `model` to the name of your loaded model. The key differs by system:
 
-```python
-gateway = OpenAI(
-    base_url="https://gateway.teale.com/v1",
-    api_key="<account api key>",
-)
+- **macOS.** The OpenAI client always sends a key, and the Mac app refuses a key it did not make. [Create a local key](../api/index.md#local-keys-on-a-mac) and use that one.
+- **Windows and Linux.** The local model server asks for no key. Any text will do.
 
-response = gateway.chat.completions.create(
-    model="qwen/qwen3.6-35b-a3b",
-    messages=[{"role": "user", "content": "Summarize this release"}],
-)
+## Claude Code
+
+The gateway accepts the Anthropic Messages format, so Claude Code can use it:
+
+```bash
+export ANTHROPIC_BASE_URL=https://gateway.teale.com
+export ANTHROPIC_AUTH_TOKEN="$TEALE_API_KEY"
 ```
 
-## Find the live endpoints inside the apps
-
-- macOS app state and demand metadata: `GET http://127.0.0.1:11435/v1/app`
-- Windows companion state and demand metadata: `GET http://127.0.0.1:11437/v1/app`
-- Linux companion state and demand metadata: `GET http://127.0.0.1:11437/v1/app`
-
-The demand snapshot includes:
-
-- `local_base_url`
-- `local_model_id`
-- `network_base_url`
-- `network_bearer_token` for the app's rotating device-bearer transport, not for persistent external demand clients
-
-## What is documented here
-
-The released docs only cover the surfaces that ship in the macOS, Windows, and Linux apps:
-
-- `GET /health`
-- `GET /v1/models`
-- `POST /v1/chat/completions`
-- `POST /v1/messages` on `gateway.teale.com` for Anthropic Messages API clients
-- released app-control endpoints under `/v1/app`
+Do not add `/v1` to that address. See [Anthropic Messages API](../api/messages.md).
 
 ## Next steps
 
-- [API Reference](../api/index.md)
-- [Quickstart: Chat](quickstart-chat.md)
+- [API reference](../api/index.md)
 - [Manage models](../guides/manage-models.md)
+- [Wallet and payments](../guides/wallet-and-payments.md)

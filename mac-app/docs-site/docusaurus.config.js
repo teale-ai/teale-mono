@@ -3,11 +3,12 @@
 /** @type {import('@docusaurus/types').Config} */
 const config = {
   title: 'Teale Docs',
-  tagline: 'Released macOS and Windows app documentation',
+  tagline: 'Documentation for the Teale apps on macOS, Windows and Linux',
   favicon: 'img/favicon.ico',
 
   url: 'https://teale.com',
   baseUrl: '/docs/',
+  trailingSlash: true,
 
   onBrokenLinks: 'warn',
   markdown: {
@@ -41,6 +42,8 @@ const config = {
   themeConfig:
     /** @type {import('@docusaurus/preset-classic').ThemeConfig} */
     ({
+      image: 'https://teale.com/share/teale.png',
+      metadata: [{ property: 'og:site_name', content: 'Teale' }],
       colorMode: {
         defaultMode: 'light',
         respectPrefersColorScheme: true,
@@ -83,6 +86,7 @@ const config = {
             items: [
               { label: 'Install on Mac', to: '/getting-started/install-mac' },
               { label: 'Install on Windows', to: '/getting-started/install-windows' },
+              { label: 'Install on Linux', to: '/getting-started/install-linux' },
               { label: 'App Overview', to: '/guides/app-overview' },
               { label: 'API Reference', to: '/api/' },
             ],

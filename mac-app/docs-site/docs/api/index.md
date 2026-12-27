@@ -1,43 +1,69 @@
+---
+title: API Reference
+sidebar_label: Overview
+description: "The local HTTP API of the Teale app: chat completions and model listing in the OpenAI format, plus endpoints that control the app itself."
+---
+
 # API Reference
 
-This reference only documents the HTTP surfaces that ship in the currently released macOS, Windows, and Linux apps.
+## Addresses
 
-## Base URLs
-
-| Surface | Base URL | Notes |
+| What | Address | Key |
 |---|---|---|
-| macOS local API | `http://127.0.0.1:11435` | OpenAI-compatible local server plus app endpoints |
-| Windows local model API | see `demand.local_base_url` | Usually `http://127.0.0.1:11436/v1` |
-| Windows companion API | `http://127.0.0.1:11437` | Companion state, network metadata, wallet, and account endpoints |
-| Linux local model API | see `demand.local_base_url` | Usually `http://127.0.0.1:11436/v1` |
-| Linux companion API | `http://127.0.0.1:11437` | Companion state, network metadata, wallet, and account endpoints |
-| Teale Network gateway | `https://gateway.teale.com` | Use a revocable human-account API key |
+| macOS app: models, chat and app control | `http://127.0.0.1:11435` | None by default |
+| Windows and Linux: models and chat | `http://127.0.0.1:11436` by default | None |
+| Windows and Linux: app control | `http://127.0.0.1:11437` | None |
+| Teale gateway: network models | `https://gateway.teale.com` | Your API key |
 
-## Authentication
+On Windows and Linux the model address is in the **demand** tab and in the field `demand.local_base_url` of [`GET /v1/app`](app-snapshot.md).
 
-- Local macOS requests may require a bearer token if local network exposure is enabled for the app.
-- Teale Network gateway requests should use a revocable human-account API key from **Account > direct gateway api keys**.
-- In-app network chat already uses the bearer automatically.
+## Models and chat
 
-## Gateway endpoints
+| Endpoint | On your computer | On the gateway |
+|---|---|---|
+| [`GET /health`](health.md) | Yes | Yes |
+| [`GET /v1/models`](models.md) | Yes | Yes |
+| [`POST /v1/chat/completions`](chat-completions.md) | Yes | Yes |
+| [`POST /v1/messages`](messages.md) | No | Yes |
 
-Teale's gateway speaks both Anthropic Messages and OpenAI Chat Completions on the same base URL — pick whichever your client uses.
+## App control
 
-- [GET /health](health.md)
-- [GET /v1/models](models.md)
-- [POST /v1/messages](messages.md) — Anthropic Messages API for Claude Desktop Cowork on 3P, Claude Code, and the Anthropic SDK
-- [POST /v1/chat/completions](chat-completions.md) — OpenAI-compatible endpoint for the OpenAI SDK and most other clients
+| Endpoint | What it does |
+|---|---|
+| [`GET /v1/app`](app-snapshot.md) | State of the app |
+| [`POST /v1/app/models/...`](app-models.md) | Download, load and unload a model |
+| [Wallet endpoints](app-wallet.md) | Balance, sending credits, account |
 
-`teale-auto` lets Teale pick the best currently available route on either endpoint.
+## Keys
 
-## App endpoints in the released apps
+### Gateway keys
 
-- [App state and network metadata](app-snapshot.md)
-- [Model download/load/unload](app-models.md)
-- [Wallet and account endpoints](app-wallet.md)
+Create a key in the **account** tab under **direct gateway api keys**. It starts with `tk_live_`, spends from the account wallet and works until you revoke it.
 
-## Platform notes
+The app itself uses another key that changes regularly. It appears as `network_bearer_token` in the app state. Do not build on it.
 
-- The macOS app exposes `/v1/app` from the same local port as chat and models.
-- The Windows and Linux releases expose `/v1/app` from the companion server on `127.0.0.1:11437`.
-- The Windows and Linux **Demand** tabs also give you a copyable local curl and network curl so you do not have to assemble URLs manually.
+### Local keys on a Mac
+
+By default the Mac app answers only programs on the same computer and needs no key. If a request does carry a key, the app checks it and refuses one it does not know. This matters for clients that always send a key, such as the OpenAI libraries.
+
+Create a local key:
+
+```bash
+curl http://127.0.0.1:11435/v1/app/apikeys \
+  -H "Content-Type: application/json" \
+  -d '{"name": "my-app"}'
+```
+
+The answer holds the key in the field `key`. It starts with `sk-teale-`. Later lists show it shortened.
+
+### Opening the Mac app to your local network
+
+The setting `allow_network_access` lets other computers on your network reach the Mac app. From then on every request needs a local key.
+
+```bash
+curl -X PATCH http://127.0.0.1:11435/v1/app/settings \
+  -H "Content-Type: application/json" \
+  -d '{"allow_network_access": true}'
+```
+
+The connection is plain HTTP. Use it only in a network you trust.

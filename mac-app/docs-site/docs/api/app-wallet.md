@@ -1,77 +1,60 @@
-# Wallet and Account Endpoints
+---
+title: Wallet
+description: "Endpoints for the device wallet and the account wallet in the Teale app: read the balance, list transactions and send credits."
+---
 
-The released apps expose device-wallet operations directly, and the Windows and Linux companions also expose account-level wallet and linked-device operations.
+# Wallet
 
-## Device wallet
+These endpoints work on your own computer. Use port `11435` on macOS and port `11437` on Windows and Linux.
 
-### GET /v1/app/wallet
+## Read the balance
 
-macOS returns the current device wallet snapshot, including:
-
-- `deviceID`
-- balance
-- total earned
-- total spent
-
-### GET /v1/app/wallet/transactions
-
-macOS returns recent wallet transactions. The request supports a `limit` query parameter.
-
-### POST /v1/app/wallet/send
-
-Both released apps support sending Teale credits from the device wallet.
+**macOS**
 
 ```bash
-curl http://127.0.0.1:11435/v1/app/wallet/send \
+curl http://127.0.0.1:11435/v1/app/wallet
+curl "http://127.0.0.1:11435/v1/app/wallet/transactions?limit=20"
+```
+
+The first returns `deviceID`, `balance`, `totalEarned` and `totalSpent`. These amounts are in US dollars: `1.0` stands for 1,000,000 credits.
+
+**Windows and Linux**
+
+The balance is part of [`GET /v1/app`](app-snapshot.md), in the fields `wallet` and `wallet_transactions`. Amounts there are in credits.
+
+## Send credits
+
+This moves credits at once. Check the recipient first.
+
+```bash
+curl http://127.0.0.1:11435/v1/desktop/app/wallet/send \
   -H "Content-Type: application/json" \
   -d '{
     "asset": "credits",
-    "recipient": "tailor512g1s-mac-studio.local",
-    "amount": 1000000,
-    "memo": "test send"
+    "recipient": "<full wallet ID>",
+    "amount": 1000,
+    "memo": "test"
   }'
 ```
 
-The released send flow is for **Teale credits**. USDC transfers are not part of the current app flow.
+- `asset` must be `credits`. USDC cannot be sent.
+- `recipient` is a 64-character device ID or a full account wallet ID.
+- `amount` is a whole number of credits.
 
-## Routing rules
+On Windows and Linux the same path works on port `11437`.
 
-- device IDs route to the destination device wallet
-- phone, email, and GitHub username route to the destination account wallet
-- sharing a device ID publicly is safe for receiving funds; spending still requires the sender's own bearer-authenticated wallet session
+## Account
 
-## Windows and Linux account endpoints
+These need a device that is linked to an account. The paths are the same on all systems.
 
-The Windows and Linux companion APIs also expose account state under `127.0.0.1:11437`.
+| Endpoint | What it does |
+|---|---|
+| `GET /v1/desktop/app/account` | Balance, linked devices and ledger of the account |
+| `POST /v1/desktop/app/account/send` | Sends credits from the account wallet |
+| `POST /v1/desktop/app/account/sweep` | Moves the balance of a linked device into the account wallet |
+| `POST /v1/desktop/app/account/devices/remove` | Removes a device from the account |
+| `GET /v1/desktop/app/account/deposit-info` | Treasury address and your deposit memo |
+| `POST /v1/desktop/app/account/withdraw` | Requests a withdrawal |
+| `GET /v1/desktop/app/account/withdrawals` | Lists your withdrawal requests |
 
-### GET /v1/app/account
-
-Returns:
-
-- account user ID
-- account balance
-- USDC reference balance
-- display name
-- phone, email, GitHub username
-- linked devices
-- account ledger entries
-
-### POST /v1/app/account/link
-
-Links the local device to a human account record.
-
-### POST /v1/app/account/send
-
-Sends credits from the account wallet.
-
-### POST /v1/app/account/sweep
-
-Sweeps a linked device balance into the account wallet.
-
-### POST /v1/app/account/devices/remove
-
-Removes a device from the linked-device list.
-
-## Windows and Linux auth session lookup
-
-`POST /v1/app/auth/session` is part of the released Windows and Linux auth flow and is used to hydrate the local companion session from an access token.
+Withdrawals have conditions. Read [Withdraw](../guides/wallet-and-payments.md#withdraw) first.

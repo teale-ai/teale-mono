@@ -1,73 +1,57 @@
+---
+title: Frequently Asked Questions
+sidebar_label: FAQ
+description: "Common questions about the Teale app: which open models fit your computer, whether it works offline, and how to use it from OpenAI-compatible tools."
+---
+
 # Frequently Asked Questions
 
-Common questions about the released macOS, Windows, and Linux apps.
+## Which models can I run?
 
-## What do these docs cover?
+That depends on your computer's memory. See [which models fit](guides/manage-models.md#which-models-fit-on-a-mac).
 
-Only the currently released Teale desktop apps on macOS, Windows, and Linux, plus the API surfaces they expose locally.
+## Does Teale work without internet?
 
-Older docs about protocol internals, PTNs, SDKs, self-hosting, and broader platform support were intentionally removed from this docs site.
+Yes, with a local model that is already downloaded. Network models, sign-in and the wallet need the internet.
 
-## Does Teale work without sign-in?
+## Do I need an account?
 
-Yes. Local inference always works with a loaded local model. The internet is only needed for Teale Network demand, wallet sync, linked-device account features, and remote model access.
+No. You need one only to manage several devices, to use the account wallet and to create API keys in the app.
 
-## Can I use OpenAI-compatible tools with it?
+## Is my data private?
 
-Yes. The released apps expose OpenAI-compatible `/v1/models` and `/v1/chat/completions` endpoints.
+It is when the model runs on your own computer: local requests stay on the device. A network model receives your request in plain text on the machine that serves it. Do not send what you would not send to a third party.
 
-```python
-from openai import OpenAI
+A successful Noise handshake encrypts that peer connection in transit. Without a Noise session, the relay can read ordinary messages. Direct connections and relayed audio require Noise.
 
-client = OpenAI(
-    base_url="http://127.0.0.1:11435/v1",
-    api_key="not-needed"
-)
-```
+## Can I use tools made for the OpenAI API?
 
-See [Quickstart: API](getting-started/quickstart-api.md).
+Yes, for text. Set the tool's base URL to the local address or to the gateway. See [Quickstart: API](getting-started/quickstart-api.md).
 
-## Why does the model list change over time?
+## Why does the model list change?
 
-The released apps only show models that are available right now:
+It shows only what can answer now: your loaded model, and network models that are loaded on a connected machine.
 
-- your loaded local model
-- live Teale Network models that are currently loaded somewhere else
+## How does pricing work?
 
-Downloaded but unloaded models do not appear as chat targets.
+Gateway chat uses the selected model's input and output rates. A local model is free.
 
-## What is the difference between Credits and USD in the UI?
+## How much can I earn?
 
-The toggle is a display preference.
+Nothing yet with a new machine. Today the network sends work only to machines on a list Teale keeps, so a new machine will not serve other people or earn credits yet. See [Quickstart: Earn](getting-started/quickstart-earn.md).
 
-- **Credits** is the native Teale balance.
-- **USD** is a formatted conversion of the same balance and pricing.
+## Can I send or withdraw USDC?
 
-## Can I send USDC from the app?
+The app sends credits, not USDC. Withdrawals can be requested, with conditions: see [Withdraw](guides/wallet-and-payments.md#withdraw).
 
-No. The released apps currently support sending **Teale credits**. USDC is shown in the UI as a reference balance.
+## To whom can I send credits?
 
-## What recipients can I send credits to?
+To a device or to an account, by its full wallet ID.
 
-You can send to:
+## Which languages does the app have?
 
-- device IDs
-- phone numbers
-- email addresses
-- GitHub usernames
+English, Spanish, Portuguese (Brazil), Filipino (Philippines) and Simplified Chinese.
 
-Device IDs route to device wallets. Account identifiers route to account wallets.
+## Why does macOS block the app at first?
 
-## What languages are supported in the released apps?
-
-- English
-- Spanish
-- Portuguese (Brazil)
-- Filipino (Philippines)
-
-## Why did macOS block the app the first time?
-
-The current mac release is Developer ID signed but not notarized. Use:
-
-- right-click `Teale.app` > **Open**
-- or **System Settings > Privacy & Security > Open Anyway**
+The Mac release is signed with a Developer ID but not notarized. See [what to do](getting-started/install-mac.md#if-macos-blocks-the-first-start).
