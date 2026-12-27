@@ -1,0 +1,182 @@
+name: Linux Node Release
+
+# Builds the headless Linux server package of teale-node (node/linux-server/):
+# teale-node-linux-x86_64.tar.gz and teale-node-linux-x86_64-checksums.txt.
+# It runs on glibc 2.35 (Ubuntu 22.04) and newer; the build fails when the
+# binary needs more or links a library the package does not name.
+#
+# Triggered by:
+#   - desktop-release.yml (workflow_call) for `teale-*` tags; that workflow
+#     creates the GitHub release once before this runs
+#   - pull requests that touch the package or this file, and manual
+#     dispatch (both upload a workflow artifact only)
+
+on:
+  workflow_call:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - 'node/linux-server/**'
+      - '.github/workflows/linux-node.yml'
+
+permissions: {}
+
+env:
+  RUST_BACKTRACE: 1
+
+jobs:
+  build:
+    name: Build teale-node server package
+    runs-on: ubuntu-24.04
+    # The build image's glibc bounds what the binary requires. A container
+    # keeps that at Ubuntu 22.04's 2.35 whichever runner images GitHub
+    # offers; check-binary.sh fails the job if the floor is ever exceeded.
+    container: ubuntu:22.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+
+    steps:
+      - name: Install build dependencies
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            binutils \
+            build-essential \
+            ca-certificates \
+            curl \
+            git \
+            libssl-dev \
+            pkg-config
+
+      - uses: actions/checkout@v7
+        with:
+          # Dependency build scripts run in this job; keep the token off disk.
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-gnu
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: linux-node-release
+
+      - name: Build teale-node (release)
+        run: cargo build --locked --release --target x86_64-unknown-linux-gnu -p teale-node
+
+      - name: Assemble the server package
+        run: |
+          mkdir -p .build
+          node/linux-server/build-package.sh \
+            target/x86_64-unknown-linux-gnu/release/teale-node \
+            .build/teale-node-linux-x86_64
+
+      - name: Check the glibc floor and the linked libraries
+        run: node/linux-server/check-binary.sh .build/teale-node-linux-x86_64/bin/teale-node
+
+      - name: Pack
+        run: |
+          tar -C .build -czf .build/teale-node-linux-x86_64.tar.gz teale-node-linux-x86_64
+          # Bare file name so `sha256sum -c` works next to the downloaded asset.
+          (cd .build && sha256sum teale-node-linux-x86_64.tar.gz > teale-node-linux-x86_64-checksums.txt)
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v7
+        with:
+          # ref_name can contain slashes on branch builds; use the run id.
+          name: teale-node-linux-run-${{ github.run_id }}
+          path: |
+            .build/teale-node-linux-x86_64.tar.gz
+            .build/teale-node-linux-x86_64-checksums.txt
+          if-no-files-found: error
+          retention-days: 90
+
+  smoke-test:
+    name: Smoke test without a desktop
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      actions: read
+
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Download this run's package
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh run download "$GITHUB_RUN_ID" --name "teale-node-linux-run-$GITHUB_RUN_ID" --dir dist
+          cd dist
+          sha256sum -c teale-node-linux-x86_64-checksums.txt
+
+      - name: Install, start, uninstall and reinstall on Ubuntu 22.04, offline
+        run: |
+          # A fresh Ubuntu 22.04 plus OpenSSL 3 and an ordinary user; no
+          # desktop library. The test itself then runs with no network.
+          docker run --name teale-node-smoke-prep ubuntu:22.04 bash -euo pipefail -c '
+            if ! ldconfig -p | grep -q "libssl\.so\.3 "; then
+              apt-get update
+              DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends libssl3
+            fi
+            useradd --create-home smoke
+          '
+          docker commit teale-node-smoke-prep teale-node-smoke
+          docker run --rm --network none \
+            -v "$PWD/dist:/dist:ro" \
+            -v "$PWD/node/linux-server:/scripts:ro" \
+            teale-node-smoke bash -euo pipefail -c '
+              if ldconfig -p | grep -E "libgtk-3|libwebkit2gtk|libsoup-3|libayatana"; then
+                echo "::error::the smoke-test image has desktop libraries"
+                exit 1
+              fi
+              ldd --version | sed -n 1p
+              ldconfig -p | grep -E "libssl\.so\.3|libcrypto\.so\.3"
+              runuser -u smoke -- bash /scripts/smoke-test.sh /dist/teale-node-linux-x86_64.tar.gz
+            '
+
+  publish:
+    name: Upload to GitHub release
+    needs: smoke-test
+    # Only a pushed teale-* tag (desktop-release.yml's trigger; a called
+    # workflow sees the caller's event). Manual runs stop at the artifact.
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/teale-')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      actions: read
+
+    # No checkout: the job that holds the write token runs no repo code.
+    steps:
+      - name: Download this run's package
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh run download "$GITHUB_RUN_ID" --name "teale-node-linux-run-$GITHUB_RUN_ID" --dir dist
+          cd dist
+          sha256sum -c teale-node-linux-x86_64-checksums.txt
+
+      - name: Upload to GitHub release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          # The release is created once by desktop-release.yml before this
+          # workflow starts; never create it here (that raced the other jobs).
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            echo "::error::GitHub release $TAG does not exist; tag builds must run through desktop-release.yml"
+            exit 1
+          fi
+          gh release upload "$TAG" \
+            dist/teale-node-linux-x86_64.tar.gz \
+            dist/teale-node-linux-x86_64-checksums.txt \
+            --clobber
