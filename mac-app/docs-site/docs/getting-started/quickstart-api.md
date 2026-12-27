@@ -7,7 +7,7 @@ description: "Call a model from your own code: the local address of the Teale ap
 
 There are two places to send a request. Both accept the OpenAI chat format.
 
-**A model on your computer.** Free, and no key by default.
+**A model on your computer.** Free when your computer does all the work, and no key by default.
 
 - macOS: `http://127.0.0.1:11435/v1`
 - Windows and Linux: `http://127.0.0.1:11436/v1` by default
@@ -40,7 +40,7 @@ curl http://127.0.0.1:11435/v1/chat/completions \
 
 :::note
 
-On a Mac, a request can leave your computer. If you name a model that is not loaded, the app can pass the request on to the Teale Network, where it costs credits. With `teale-auto`, the app chooses among the models it can reach, which can include other connected machines. To stay on the device, name the model you have loaded.
+On a Mac, a request can leave your computer, even if you name the model you have loaded: parts of a complex request can go to connected peers. If you name a model that is not loaded, the app can pass the request on to the Teale Network, where it costs credits. With `teale-auto`, the app chooses among the models it can reach, which can include other connected machines. To stay on the device, name the model you have loaded and switch peer connections off: see [what can leave your Mac](../api/chat-completions.md#what-can-leave-your-mac).
 
 :::
 
@@ -49,6 +49,8 @@ On a Mac, a request can leave your computer. If you name a model that is not loa
 1. Sign in with an email code in the **account** tab.
 2. Under **direct gateway api keys**, create a key. The app shows it once.
 3. Keep it in an environment variable, not in your code.
+
+This sends your text to a network provider and spends credits from your account wallet:
 
 ```bash
 curl https://gateway.teale.com/v1/chat/completions \
@@ -61,7 +63,7 @@ curl https://gateway.teale.com/v1/chat/completions \
   }'
 ```
 
-`teale/auto` picks the smallest available model that fits your request. To choose one yourself, take a name from the live list at `https://gateway.teale.com/v1/models`. The list changes as machines load other models.
+`teale/auto` picks the smallest model that fits your request from a group of available models. Requests from coding agents, or with tools, can get a group of their own, and support for tools can vary. To choose one yourself, take a name from the live list at `https://gateway.teale.com/v1/models`. The list changes as machines load other models.
 
 You can also get a key without the app. The [guide in the source repository](https://github.com/teale-ai/teale-mono/blob/main/docs/consuming-inference.md) shows how.
 
@@ -72,6 +74,8 @@ A network model receives your request in plain text on the machine that serves i
 ```bash
 pip install openai
 ```
+
+This sends your text to a network provider and spends credits from your account wallet:
 
 ```python
 import os
@@ -97,7 +101,7 @@ To use your local model instead, change `base_url` to the local address and `mod
 
 ## Claude Code
 
-The gateway accepts the Anthropic Messages format, so Claude Code can use it:
+The gateway accepts the Anthropic Messages format, so Claude Code can use it. This sends your text to a network provider and spends credits from your account wallet:
 
 ```bash
 export ANTHROPIC_BASE_URL=https://gateway.teale.com

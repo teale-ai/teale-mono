@@ -13,8 +13,8 @@ These docs cover the Teale apps for macOS, Windows and Linux and the APIs they u
 
 ## What you can do today
 
-- **Run a model on your own computer** and chat with it. Local requests stay on the device.
-- **Use a network model.** Requests to the network go through a central gateway, which picks a connected machine that has the model loaded. Gateway chat uses the selected model's input and output rates and is paid in credits.
+- **Run a model on your own computer** and chat with it. Work done wholly on your computer is free and stays there. On a Mac that is connected to peers, parts of a complex request can go to other machines: see [what can leave your Mac](api/chat-completions.md#what-can-leave-your-mac).
+- **Use a network model.** Requests to the network go through a central gateway. It picks a connected machine that has the model loaded or can load it, or an outside provider if one is set up for that model. Gateway chat uses the selected model's input and output rates and is paid in credits.
 - **Call both from your own code**, in the OpenAI format. The gateway also accepts the Anthropic Messages format.
 - **See and send credits** in the wallet, and sign in with an email code to manage several devices.
 

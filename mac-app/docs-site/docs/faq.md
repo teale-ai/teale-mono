@@ -16,13 +16,17 @@ Yes, with a local model that is already downloaded. Network models, sign-in and 
 
 ## Do I need an account?
 
-No. You need one only to manage several devices, to use the account wallet and to create API keys in the app.
+No. You need one only to manage several devices, to use the account wallet, to create API keys in the app and to create a private network.
 
 ## Is my data private?
 
-It is when the model runs on your own computer: local requests stay on the device. A network model receives your request in plain text on the machine that serves it. Do not send what you would not send to a third party.
+It is when your own computer does all the work. On a Mac that is connected to peers, parts of a complex request can go to other machines, even if you name the model you have loaded: see [what can leave your Mac](api/chat-completions.md#what-can-leave-your-mac). A network model receives your request in plain text on the machine that serves it. Do not send what you would not send to a third party.
 
-A successful Noise handshake encrypts that peer connection in transit. Without a Noise session, the relay can read ordinary messages. Direct connections and relayed audio require Noise.
+How a connection between two machines is protected depends on its kind:
+
+- **Direct connections over the internet, and audio through the relay,** require Noise encryption.
+- **Other messages through the relay** are encrypted after a successful Noise handshake. Without a Noise session, the relay can read them.
+- **Macs in a cluster on a local network** use TLS if the cluster has a passcode. Without a passcode they use plain TCP, which is not encrypted.
 
 ## Can I use tools made for the OpenAI API?
 
@@ -30,11 +34,11 @@ Yes, for text. Set the tool's base URL to the local address or to the gateway. S
 
 ## Why does the model list change?
 
-It shows only what can answer now: your loaded model, and network models that are loaded on a connected machine.
+It shows your loaded model, and network models that are loaded on a connected machine. Machines connect, leave and load other models. A model in the list can still be busy or unavailable.
 
 ## How does pricing work?
 
-Gateway chat uses the selected model's input and output rates. A local model is free.
+Gateway chat uses the selected model's input and output rates. Work done wholly on your own computer is free. See [what a request costs](guides/wallet-and-payments.md#what-a-request-costs).
 
 ## How much can I earn?
 
@@ -46,7 +50,7 @@ The app sends credits, not USDC. Withdrawals can be requested, with conditions: 
 
 ## To whom can I send credits?
 
-To a device or to an account, by its full wallet ID.
+To a device or to an account. Use the full wallet ID. The gateway also accepts an email address, a phone number or a GitHub name if exactly one account matches it.
 
 ## Which languages does the app have?
 

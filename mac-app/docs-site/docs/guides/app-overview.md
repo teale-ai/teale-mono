@@ -13,7 +13,7 @@ The app opens on a short page with your earnings, a switch for **supply inferenc
 
 ## teale
 
-An overview of your device and of the network, and the chat. The model list in the chat shows your loaded model and the network models that can answer now, with their rates.
+An overview of your device and of the network, and the chat. The model list in the chat shows your loaded model, and the network models that are loaded on a connected machine, with their rates. A model in the list can still be busy or unavailable.
 
 ## supply
 
@@ -38,7 +38,7 @@ The key shown here belongs to the app and changes regularly. For your own progra
 
 ## networks
 
-A private inference network joins devices that belong together, such as those of a team. Create one, or join with its network PIN. An administrator then has to approve the new device.
+A private inference network joins devices that belong together, such as those of a team. Create one, or join with its network PIN. An administrator then has to approve the new device. To create a network in the app, link the device to an account first.
 
 - Use inside the network is counted in tokens. It costs no credits.
 - Requests from your private network come first by default. A setting gives requests from the public network the same priority. Performance depends on the machines available and the requests waiting.
@@ -47,7 +47,7 @@ A private inference network joins devices that belong together, such as those of
 
 ## wallet
 
-The device wallet: device ID, balance, a form to send credits, and the ledger with **Export CSV**. See [Wallet and payments](wallet-and-payments.md).
+The device wallet: device ID, balance, a form to send credits, and the ledger with **Export CSV**. Check the unit before you send: the form reads the amount in credits or in USD, as set under **Display**. See [Wallet and payments](wallet-and-payments.md#credits-or-usd).
 
 ## account
 
@@ -60,13 +60,17 @@ The gear at the top right holds three settings:
 | Setting | Choices |
 |---|---|
 | Language | English, Spanish, Portuguese (Brazil), Filipino (Philippines), Simplified Chinese |
-| Display | Credits or USD. This changes only how amounts are shown |
+| Display | Credits or USD. This changes how amounts are shown, and the unit in which both **Send** forms read the amount you enter |
 | Privacy | Off, WAN auto or Always |
 
 ### The privacy filter
 
-The filter looks for names, email addresses, phone numbers, addresses, account numbers and secrets in your messages. It replaces what it finds with placeholders before a request leaves for the network, and puts the original words back into the answer. **WAN auto** does this for network requests only.
+The filter looks for names, email addresses, phone numbers, addresses, account numbers and secrets in your messages. It replaces what it finds with placeholders before a request leaves for the network, and puts the original words back into the answer. Not every request passes through it:
 
-It needs a helper program on your computer. If the helper is not available, a network request stops with an error.
+- **WAN auto** filters what the app sends through the gateway. On a Mac it also filters what goes to a peer over the internet, but not what goes to a Mac on your local network.
+- **Always**, on a Mac, also filters requests to your local model and to Macs on your local network. On Windows and Linux it does the same as **WAN auto**.
+- **Your own programs** bypass the filter when they call `https://gateway.teale.com` directly.
+
+The filter needs a helper program on your computer. If the helper is missing, only the requests that need the filter stop with an error. The others go out unfiltered.
 
 The filter can miss things. The machine that serves a network request still receives everything else in plain text.

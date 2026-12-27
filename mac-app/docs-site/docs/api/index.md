@@ -58,12 +58,14 @@ The answer holds the key in the field `key`. It starts with `sk-teale-`. Later l
 
 ### Opening the Mac app to your local network
 
-The setting `allow_network_access` lets other computers on your network reach the Mac app. From then on every request needs a local key.
+The setting `allow_network_access` lets other computers on your network reach the Mac app. The connection is plain HTTP. Use it only in a network you trust.
+
+1. [Create a local key](#local-keys-on-a-mac). You need it afterwards for every request.
+2. Change the setting with the command below.
+3. Restart Teale. Only then does the change take effect.
 
 ```bash
 curl -X PATCH http://127.0.0.1:11435/v1/app/settings \
   -H "Content-Type: application/json" \
   -d '{"allow_network_access": true}'
 ```
-
-The connection is plain HTTP. Use it only in a network you trust.

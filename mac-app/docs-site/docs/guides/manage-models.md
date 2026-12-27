@@ -8,7 +8,7 @@ description: "Download, load, and organize the models Teale uses for inference. 
 The app separates two things:
 
 - **supply** holds the models you can download and run on your own computer.
-- **demand** and the chat in **teale** show the models that can answer now.
+- **demand** and the chat in **teale** show the network models that are loaded on a connected machine. A model in the list can still be busy or unavailable.
 
 ## Local models
 
@@ -42,7 +42,7 @@ The recommended model can be a smaller one, because the app keeps some memory fr
 
 ## Network models
 
-A network model must be loaded on another machine that is connected now. The list therefore changes as machines load or unload models.
+The list shows models that are loaded on a connected machine, so it changes as machines load or unload models. The gateway can send your request to a machine that has the model loaded, or to one that can load it.
 
 The table **teale network models** in **demand** shows for each model:
 

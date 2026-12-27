@@ -12,6 +12,7 @@ You do not need an account to load models, to chat, or to use network models wit
 - one list of all your devices
 - an account wallet shared by them
 - API keys for your own programs
+- creating a private network in the app
 
 ## Sign in
 
@@ -23,7 +24,7 @@ The app then links this device to the account.
 
 ## Devices
 
-The list shows every linked device with its ID and balance. For each one you can send credits to it, sweep its balance into the account wallet, or remove it from the account.
+The list shows every linked device with its ID and balance. For each one you can send credits to it, sweep its balance into the account wallet, or remove it from the account. Before you send, check [the unit of the amount](wallet-and-payments.md#credits-or-usd).
 
 ## API keys
 

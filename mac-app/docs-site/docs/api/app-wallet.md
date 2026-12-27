@@ -38,7 +38,7 @@ curl http://127.0.0.1:11435/v1/desktop/app/wallet/send \
 ```
 
 - `asset` must be `credits`. USDC cannot be sent.
-- `recipient` is a 64-character device ID or a full account wallet ID.
+- `recipient` is a 64-character device ID or a full account wallet ID. The gateway also accepts an email address, a phone number or a GitHub name if exactly one account matches it. Use the full ID to be safe.
 - `amount` is a whole number of credits.
 
 On Windows and Linux the same path works on port `11437`.

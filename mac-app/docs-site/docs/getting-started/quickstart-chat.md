@@ -21,16 +21,16 @@ Open the **teale** tab. The chat is below the device and network overview.
 
 | In the list | Where it runs | What it costs |
 |---|---|---|
-| Your loaded model, marked **FREE** | On your device | Nothing |
-| Network models, with their input and output rates | On another machine | Credits from your device wallet |
+| Your loaded model, marked **FREE** | On your device. On a Mac, parts of a complex request can go to connected peers | Nothing for work done wholly on your device |
+| Network models, with their input and output rates | On another machine | Credits. Requests through the gateway spend from your device wallet |
 
-The list shows only models that can answer now. A model that is downloaded but not loaded is not in it. If the chosen model is gone, the app switches to another, which can be a network model.
+The list shows your loaded model, and network models that are loaded on a connected machine. A model in the list can still be busy or unavailable. A model that is downloaded but not loaded is not in it. If the chosen model is gone, the app switches to another, which can be a network model.
 
 ## 4. Send a message
 
 Type a message and press Enter. Shift+Enter adds a new line.
 
-- With your local model, the request stays on the device.
+- With your local model, the request stays on the device if your computer does all the work. On a Mac that is connected to peers, parts of a complex request can go to other machines: see [what can leave your Mac](../api/chat-completions.md#what-can-leave-your-mac).
 - A network model receives your request in plain text on the machine that serves it, with the earlier messages of the same chat. Do not send what you would not send to a third party.
 
 ## Next steps

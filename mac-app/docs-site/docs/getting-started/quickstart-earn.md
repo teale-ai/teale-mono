@@ -9,10 +9,10 @@ Today the network sends work only to machines on a list Teale keeps, so a new ma
 
 This page explains how earning works for a machine on that list, and what the app shows.
 
-## What a machine on the list earns
+## What a machine on the list can earn
 
-- **For the requests it answers.** The serving machine's share is 70% of the credits charged, rounded down to whole credits. Gateway chat uses the selected model's input and output rates.
-- **For being available.** A machine that is online with a model loaded also collects availability credits. The rate depends on the model and on how much that model has been requested in the last hour.
+- **For the requests it answers.** The serving machine's share is 70% of the credits charged, rounded down to whole credits. If an outside provider answers instead, 95% of the charge is kept for that provider. Gateway chat uses the selected model's input and output rates.
+- **For being available.** An approved machine that is online and available with a model loaded may also earn availability credits. The amount can be zero. The rate depends on the model and on how much that model has been requested in the last hour.
 
 How many requests arrive varies.
 

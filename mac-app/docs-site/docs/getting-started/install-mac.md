@@ -17,10 +17,12 @@ description: "Install the Teale desktop app on macOS. Includes the menu bar app,
 2. Download and open `Teale.dmg`.
 3. Drag `Teale.app` into `/Applications` and start it.
 
-Or install from Terminal with the `install.sh` attached to that release. It installs exactly that release and checks `Teale.zip` against the release's `checksums.txt`:
+Or install from Terminal with the `install.sh` attached to that release. It installs exactly that release and checks `Teale.zip` against the release's `checksums.txt`. It also links the command-line tool and can replace a file at `/usr/local/bin/teale`, so check first whether you have one there.
+
+Replace `mac-vYYYY.MM.DD.HHMM` with the tag of the release before you run this:
 
 ```bash
-curl -fsSL https://github.com/teale-ai/teale-mono/releases/download/<mac-v tag>/install.sh | sh
+curl -fsSL https://github.com/teale-ai/teale-mono/releases/download/mac-vYYYY.MM.DD.HHMM/install.sh | sh
 ```
 
 ## If macOS blocks the first start
@@ -50,10 +52,10 @@ See [Quickstart: API](quickstart-api.md).
 
 ## The command-line tool
 
-The release contains a command-line tool, `teale`. The Terminal installer links it for you. After installing from the DMG, link it yourself:
+The release contains a command-line tool, `teale`. The Terminal installer links it for you. After installing from the DMG, link it yourself. If there is already a file at `/usr/local/bin/teale`, the first command stops and leaves it as it is:
 
 ```bash
-sudo ln -sf /Applications/Teale.app/Contents/MacOS/teale-cli /usr/local/bin/teale
+sudo ln -s /Applications/Teale.app/Contents/MacOS/teale-cli /usr/local/bin/teale
 teale status
 ```
 
@@ -63,7 +65,7 @@ Move `Teale.app` to the Trash.
 
 :::warning
 
-The folder `~/Library/Application Support/Teale` holds your downloaded models and also the key of your device wallet. If you delete the key, you lose access to the credits in that wallet. Move the credits first: see [Wallet and payments](../guides/wallet-and-payments.md).
+The folder `~/Library/Application Support/Teale` holds your downloaded models and also the key of your device wallet. If you delete the key, you lose direct access to the credits in that wallet. Move the credits first: see [Wallet and payments](../guides/wallet-and-payments.md). If this Mac is still linked to an account, another device on that account can sweep them into the account wallet.
 
 :::
 

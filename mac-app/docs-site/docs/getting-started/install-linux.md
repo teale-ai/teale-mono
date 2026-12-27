@@ -28,7 +28,13 @@ sha256sum -c Teale-linux-x86_64-checksums.txt
 tar -xzf Teale-linux-x86_64.tar.gz
 ```
 
-3. Run the installer:
+3. The installer writes a start file to `~/.local/bin/teale` and replaces any file with that name. Check whether you already have one:
+
+```bash
+ls -l ~/.local/bin/teale
+```
+
+4. Run the installer:
 
 ```bash
 cd Teale-linux-x86_64
@@ -54,7 +60,9 @@ The installer copies Teale into your user profile, sets up the `teale-node` user
 
 :::warning
 
-The uninstaller deletes the folder `~/.local/share/teale`. It holds your downloaded models and also the key of your device wallet. If you delete the key, you lose access to the credits in that wallet. Move the credits first: see [Wallet and payments](../guides/wallet-and-payments.md).
+The uninstaller deletes the folder `~/.local/share/teale`. It holds your downloaded models and also the key of your device wallet. If you delete the key, you lose direct access to the credits in that wallet. Move the credits first: see [Wallet and payments](../guides/wallet-and-payments.md). If this computer is still linked to an account, another device on that account can sweep them into the account wallet.
+
+It also deletes the settings in `~/.config/teale`, the logs in `~/.local/state/teale` and the start file `~/.local/bin/teale`. If you have set `XDG_DATA_HOME`, `XDG_CONFIG_HOME` or `XDG_STATE_HOME`, it deletes the `teale` folder there instead. Back up your settings first.
 
 :::
 

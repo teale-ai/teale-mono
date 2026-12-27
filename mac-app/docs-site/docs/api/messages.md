@@ -18,6 +18,8 @@ Send your [gateway key](index.md#gateway-keys) as `Authorization: Bearer <key>` 
 
 ## Example
 
+This sends your text to a network provider and spends credits from your account wallet:
+
 ```bash
 curl https://gateway.teale.com/v1/messages \
   -H "Authorization: Bearer $TEALE_API_KEY" \
@@ -33,6 +35,8 @@ curl https://gateway.teale.com/v1/messages \
 
 ## Claude Code
 
+With these settings Claude Code sends your text to a network provider and spends credits from your account wallet:
+
 ```bash
 export ANTHROPIC_BASE_URL=https://gateway.teale.com
 export ANTHROPIC_AUTH_TOKEN="$TEALE_API_KEY"
@@ -42,7 +46,7 @@ Do not add `/v1` to that address.
 
 ## Claude Desktop
 
-The **account** tab of the Teale app shows these settings for Claude Desktop. Enter your gateway key as its API key.
+The **account** tab of the Teale app shows these settings for Claude Desktop. Enter your gateway key as its API key. Claude Desktop then sends your text to a network provider and spends credits from your account wallet.
 
 ```text
 inferenceProvider = gateway

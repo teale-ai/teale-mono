@@ -5,7 +5,7 @@ description: "Returns the list of models available on this node and its connecte
 
 # GET /v1/models
 
-Lists the models that can answer now.
+Lists the models you can ask for. A model in the list can still be busy or unavailable.
 
 ## On a Mac
 
@@ -17,7 +17,7 @@ The list holds:
 
 - `teale-auto`, which leaves the choice to the app
 - your loaded model
-- models on other machines the app is connected to
+- models on other machines the app is connected to or has discovered
 - models on the gateway
 
 The field `owned_by` tells them apart:
@@ -33,7 +33,7 @@ The field `owned_by` tells them apart:
 }
 ```
 
-Only the model marked `local` runs on your computer.
+The model marked `local` is the one loaded on your computer. Parts of a complex request to it can still go to connected peers: see [what can leave your Mac](chat-completions.md#what-can-leave-your-mac).
 
 ## On Windows and Linux
 
