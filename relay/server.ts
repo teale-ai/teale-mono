@@ -6,15 +6,16 @@ type JSONValue =
   | boolean
   | null
   | JSONValue[]
-  | { [key: string]: JSONValue };
+  // An undefined value is left out of the JSON.
+  | { [key: string]: JSONValue | undefined };
 
 type RegisterPayload = {
   nodeID: string;
-  publicKey: string;
-  wgPublicKey?: string;
-  displayName: string;
-  capabilities: JSONValue;
-  signature: string;
+  publicKey?: string;
+  wgPublicKey?: string | null;
+  displayName?: string;
+  capabilities?: { [key: string]: JSONValue | undefined };
+  signature?: string;
 };
 
 type DiscoverPayload = {
@@ -30,14 +31,37 @@ type TargetedPayload = {
 type RelayPeer = {
   ws: ServerWebSocket<unknown>;
   nodeID: string;
-  publicKey: string;
-  wgPublicKey?: string;
-  displayName: string;
-  capabilities: JSONValue;
+  publicKey?: string;
+  wgPublicKey?: string | null;
+  displayName?: string;
+  capabilities?: { [key: string]: JSONValue | undefined };
   lastSeenReferenceSeconds: number;
 };
 
 type RelayMessage = Record<string, JSONValue>;
+
+// Size limits. Bytes are UTF-8: a WebSocket message and a registration as
+// received, everything else as the JSON the relay sends on.
+export const LIMITS = {
+  // One WebSocket message; the runtime closes the connection over it. This is
+  // Bun's own default, written down. A forwarded message (offer ... relayClose)
+  // has no other size limit here: what a client can receive is its own limit.
+  socketMessageBytes: 16 * 1024 * 1024,
+  // One registration. Clients send 0.6 to 1.1 KB.
+  registrationBytes: 32 * 1024,
+  displayNameBytes: 512,
+  // publicKey and wgPublicKey, each. Clients send 64 hex characters.
+  publicKeyBytes: 256,
+  // Clients send 0.3 to 0.7 KB.
+  capabilitiesBytes: 16 * 1024,
+  // Objects and arrays inside each other, in the capabilities and in a
+  // forwarded message. Clients send up to 4 levels.
+  depth: 16,
+  // loadedModels and swappableModels together. Clients send up to 8, with names
+  // of up to 40 characters.
+  models: 256,
+  modelNameBytes: 256,
+};
 
 const port = Number(Bun.env.PORT ?? "8080");
 const referenceDateSeconds = Date.parse("2001-01-01T00:00:00Z") / 1000;
@@ -137,18 +161,104 @@ function forwardToTarget(kind: string, payload: TargetedPayload & Record<string,
     return;
   }
 
+  // Only a message that can be written out is sent on.
+  if (nestsDeeperThan(payload, LIMITS.depth)) {
+    const reason = `more than ${LIMITS.depth} levels deep`;
+    sendError(sender, "message_too_large", `${kind}: ${reason}`);
+    logEvent("refused", { from: sockets.get(sender) ?? "unknown", to: payload.toNodeID, msg_kind: kind, reason });
+    return;
+  }
+
   send(target.ws, {
     [kind]: payload
   });
 }
 
-function handleRegister(ws: ServerWebSocket<unknown>, payload: RegisterPayload) {
+function encodedBytes(value: unknown): number {
+  return Buffer.byteLength(JSON.stringify(value) ?? "");
+}
+
+function nestsDeeperThan(value: unknown, levels: number): boolean {
+  if (value === null || typeof value !== "object") return false;
+  return levels === 0 || Object.values(value).some((inner) => nestsDeeperThan(inner, levels - 1));
+}
+
+/** JSON can carry half of a UTF-16 pair, which strict JSON readers do not accept. */
+function isValidUnicode(value: unknown): boolean {
+  if (typeof value === "string") return value.isWellFormed();
+  if (value === null || typeof value !== "object") return true;
+  return Object.entries(value).every(([key, inner]) => key.isWellFormed() && isValidUnicode(inner));
+}
+
+type RegistrationFault = { code: "invalid_register" | "registration_too_large"; message: string };
+
+/**
+ * Why a registration is refused, or null. This looks at everything the relay
+ * stores of it and hands out to other clients.
+ */
+function registrationFault(payload: RegisterPayload, messageBytes: number): RegistrationFault | null {
+  const invalid = (message: string): RegistrationFault => ({ code: "invalid_register", message });
+  const tooLarge = (message: string): RegistrationFault => ({ code: "registration_too_large", message });
+
+  // First, so that the checks below only ever walk a small value.
+  if (messageBytes > LIMITS.registrationBytes) return tooLarge(`the message: over ${LIMITS.registrationBytes} bytes`);
+
+  // Every client sends text here. A registration may leave a field out, and a
+  // wgPublicKey of null says the same.
+  const { displayName, publicKey, wgPublicKey, capabilities } = payload;
+  const texts: [string, unknown, number][] = [
+    ["displayName", displayName, LIMITS.displayNameBytes],
+    ["publicKey", publicKey, LIMITS.publicKeyBytes],
+    ["wgPublicKey", wgPublicKey ?? undefined, LIMITS.publicKeyBytes],
+  ];
+  for (const [name, value, bytes] of texts) {
+    if (value === undefined) continue;
+    if (typeof value !== "string") return invalid(`${name} must be text`);
+    if (encodedBytes(value) > bytes) return tooLarge(`${name}: over ${bytes} bytes`);
+  }
+
+  if (capabilities !== undefined) {
+    if (capabilities === null || typeof capabilities !== "object" || Array.isArray(capabilities)) {
+      return invalid("capabilities must be an object");
+    }
+    if (nestsDeeperThan(capabilities, LIMITS.depth)) {
+      return tooLarge(`capabilities: more than ${LIMITS.depth} levels deep`);
+    }
+    if (encodedBytes(capabilities) > LIMITS.capabilitiesBytes) {
+      return tooLarge(`capabilities: over ${LIMITS.capabilitiesBytes} bytes`);
+    }
+    const models: JSONValue[] = [];
+    for (const name of ["loadedModels", "swappableModels"]) {
+      const list = capabilities[name];
+      if (list === undefined) continue;
+      if (!Array.isArray(list) || list.some((model) => typeof model !== "string")) {
+        return invalid(`capabilities: ${name} must be a list of text`);
+      }
+      models.push(...list);
+    }
+    if (models.length > LIMITS.models) return tooLarge(`capabilities: more than ${LIMITS.models} models`);
+    if (models.some((model) => encodedBytes(model) > LIMITS.modelNameBytes)) {
+      return tooLarge(`capabilities: a model name over ${LIMITS.modelNameBytes} bytes`);
+    }
+  }
+
+  if (!isValidUnicode([displayName, publicKey, wgPublicKey, capabilities])) return invalid("text must be valid Unicode");
+  return null;
+}
+
+function handleRegister(ws: ServerWebSocket<unknown>, payload: RegisterPayload, messageBytes: number) {
   if (!payload?.nodeID) {
     sendError(ws, "invalid_register", "Missing nodeID in register payload");
     return;
   }
   if (!isValidNodeID(payload.nodeID)) {
     sendError(ws, "invalid_node_id", `register: nodeID ${INVALID_NODE_ID_MESSAGE}`);
+    return;
+  }
+  const fault = registrationFault(payload, messageBytes);
+  if (fault) {
+    sendError(ws, fault.code, `register: ${fault.message}`);
+    logEvent("refused", { node: payload.nodeID, msg_kind: "register", bytes: messageBytes, reason: fault.message });
     return;
   }
   console.log(`[register] nodeID=${payload.nodeID.substring(0, 16)}... displayName=${payload.displayName} peers_before=${peers.size}`);
@@ -260,11 +370,14 @@ function handleMessage(ws: ServerWebSocket<unknown>, rawMessage: string | Buffer
   // Support both flat JSON and Swift's auto-synthesized {"_0": {...}} wrapper format.
   const payload = rawPayload?._0 ?? rawPayload;
 
-  console.log(`[msg] kind=${kind} from=${sockets.get(ws)?.substring(0, 16) ?? "unknown"}...`);
+  // A known kind is at most 12 characters; an unknown one is logged and
+  // answered cut short.
+  const shownKind = kind.substring(0, 64);
+  console.log(`[msg] kind=${shownKind} from=${sockets.get(ws)?.substring(0, 16) ?? "unknown"}...`);
 
   switch (kind) {
     case "register":
-      handleRegister(ws, payload as RegisterPayload);
+      handleRegister(ws, payload as RegisterPayload, Buffer.byteLength(rawMessage));
       break;
 
     case "discover":
@@ -282,8 +395,31 @@ function handleMessage(ws: ServerWebSocket<unknown>, rawMessage: string | Buffer
       break;
 
     default:
-      sendError(ws, "unsupported_message", `Unsupported relay message: ${kind}`);
+      sendError(ws, "unsupported_message", `Unsupported relay message: ${shownKind}`);
       break;
+  }
+}
+
+/** Do something that may fail without consequence. */
+function bestEffort(action: () => void) {
+  try {
+    action();
+  } catch {
+    // Nothing depends on it.
+  }
+}
+
+let failedMessages = 0;
+
+/** Every message goes through here: one that cannot be handled gets an error like any other. */
+function receive(ws: ServerWebSocket<unknown>, rawMessage: string | Buffer) {
+  try {
+    handleMessage(ws, rawMessage);
+  } catch {
+    if (failedMessages++ % 100 === 0) {
+      bestEffort(() => console.log("[message] could not be handled (one line for every 100)"));
+    }
+    bestEffort(() => sendError(ws, "invalid_message", "Could not handle relay message"));
   }
 }
 
@@ -365,7 +501,7 @@ const server = Bun.serve({
       const peerList = Array.from(peers.values()).map(p => ({
         nodeID: p.nodeID.substring(0, 16) + "...",
         displayName: p.displayName,
-        wgPublicKey: p.wgPublicKey ? p.wgPublicKey.substring(0, 16) + "..." : null,
+        wgPublicKey: typeof p.wgPublicKey === "string" ? p.wgPublicKey.substring(0, 16) + "..." : null,
         lastSeen: p.lastSeenReferenceSeconds,
       }));
       return Response.json({ peers: peerList });
@@ -378,8 +514,9 @@ const server = Bun.serve({
     return new Response("Not found", { status: 404 });
   },
   websocket: {
+    maxPayloadLength: LIMITS.socketMessageBytes,
     message(ws, message) {
-      handleMessage(ws, message);
+      receive(ws, message);
     },
     close(ws, code, reason) {
       handleClose(ws, code, reason);
