@@ -474,6 +474,27 @@ async fn handle_inference_request(
         state.queue_depth.load(Ordering::Relaxed)
     );
 
+    // Opt-in busy check (`[llama] busy_metrics_url`): a shared backend
+    // that already has requests waiting would queue this one past the
+    // gateway's first-token deadline, so answer as a full gate does, at
+    // once, and let the gateway try another device.
+    if swap.backend_has_waiting_requests().await {
+        info!(
+            "Inference request {} answered queue full: the backend has requests waiting",
+            request_id
+        );
+        state.failed_requests.fetch_add(1, Ordering::Relaxed);
+        reply_err(
+            relay,
+            from,
+            session,
+            &request_id,
+            "queue full",
+            Some(InferenceErrorCode::QueueFull),
+        );
+        return;
+    }
+
     let backend_request_id = crate::inference::backend_request_id(&request_id);
     if backend_request_id.is_none() {
         warn!(
