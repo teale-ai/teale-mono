@@ -7,10 +7,14 @@ description: "Call a model from your own code: the local address of the Teale ap
 
 There are two places to send a request. Both accept the OpenAI chat format.
 
-| | Address | Key | Cost |
-|---|---|---|---|
-| A model on your computer | macOS: `http://127.0.0.1:11435/v1`<br/>Windows and Linux: `http://127.0.0.1:11436/v1` by default | None | Nothing |
-| A network model | `https://gateway.teale.com/v1` | Your API key | Credits |
+**A model on your computer.** Free, and no key by default.
+
+- macOS: `http://127.0.0.1:11435/v1`
+- Windows and Linux: `http://127.0.0.1:11436/v1` by default
+
+**A network model.** Paid in credits, with your API key.
+
+- `https://gateway.teale.com/v1`
 
 On Windows and Linux the **demand** tab shows the local address in use.
 

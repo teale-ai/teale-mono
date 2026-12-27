@@ -14,7 +14,7 @@ This page explains how earning works for a machine on that list, and what the ap
 - **For the requests it answers.** The serving machine's share is 70% of the credits charged, rounded down to whole credits. Gateway chat uses the selected model's input and output rates.
 - **For being available.** A machine that is online with a model loaded also collects availability credits. The rate depends on the model and on how much that model has been requested in the last hour.
 
-How many requests arrive varies. Teale does not promise an amount.
+How many requests arrive varies.
 
 ## What the app shows
 

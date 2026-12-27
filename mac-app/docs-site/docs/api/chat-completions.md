@@ -3,9 +3,9 @@ title: Chat Completions
 description: "Generate a chat completion in the OpenAI format, on your own computer or on a network model, with or without streaming."
 ---
 
-# POST /v1/chat/completions
+# Chat Completions
 
-Takes a chat in the OpenAI format and returns the answer. Text only: images are not supported yet.
+`POST /v1/chat/completions` takes a chat in the OpenAI format and returns the answer. Text only: images are not supported yet.
 
 ## On your computer
 

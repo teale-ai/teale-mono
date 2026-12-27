@@ -1,6 +1,6 @@
 ---
 title: List Models
-description: "GET /v1/models lists the models that can answer now, on your own computer or on the Teale gateway, in the OpenAI format."
+description: "Returns the list of models available on this node and its connected peers. This endpoint is OpenAI-compatible."
 ---
 
 # GET /v1/models
