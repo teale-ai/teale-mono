@@ -46,7 +46,7 @@ impl CompletionBackend for crate::swap::SwapManager {
         &self,
         request: &ChatCompletionRequest,
     ) -> Result<mpsc::Receiver<crate::backend::StreamEvent>> {
-        crate::swap::SwapManager::stream_completion(self, request).await
+        crate::swap::SwapManager::stream_completion(self, request, None).await
     }
     async fn slots_occupancy(&self) -> Option<(u32, u32)> {
         crate::swap::SwapManager::backend_slots_occupancy(self).await

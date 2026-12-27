@@ -179,9 +179,10 @@ impl SwapManager {
     pub async fn stream_completion(
         &self,
         request: &ChatCompletionRequest,
+        request_id: Option<&str>,
     ) -> anyhow::Result<mpsc::Receiver<crate::backend::StreamEvent>> {
         let guard = self.inner.read().await;
-        guard.backend.stream_completion(request).await
+        guard.backend.stream_completion(request, request_id).await
     }
 
     /// Is `model_id` either the loaded one or in the swap whitelist?
