@@ -23,6 +23,11 @@ pub struct Config {
 
 #[derive(Debug, Deserialize, Clone, Default)]
 pub struct PinConfig {
+    /// `false` starts no PIN runtime at all: no UDP data-plane listener, no
+    /// STUN endpoint discovery, no PIN control-plane sync. Unset (or `true`)
+    /// starts it as before.
+    #[serde(default)]
+    pub enabled: Option<bool>,
     /// Preseeded join code for mass IT deployment: on startup, if this
     /// device is not yet a member of any network, it auto-submits a join
     /// request with this code and waits for admin approval.
@@ -78,6 +83,11 @@ pub struct LlamaConfig {
     pub port: u16,
     #[serde(default)]
     pub extra_args: Vec<String>,
+    /// API key of a backend that requires one (an already running vLLM
+    /// started with `--api-key`): sent as `Authorization: Bearer <key>` on
+    /// every request to it. Unset: no header.
+    #[serde(default)]
+    pub api_key: Option<String>,
 }
 
 impl LlamaConfig {
