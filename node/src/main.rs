@@ -388,6 +388,13 @@ async fn main() -> anyhow::Result<()> {
                 runtime.identity.wg_pubkey_hex()
             );
         }
+        unavailable if config.relay.pin_only => {
+            swap_manager.shutdown().await;
+            return match unavailable {
+                Ok(_) => Err(anyhow::anyhow!("PIN-only mode requires the PIN runtime")),
+                Err(err) => Err(err.context("PIN-only mode could not start the PIN runtime")),
+            };
+        }
         Ok(None) => {}
         Err(err) => warn!("PIN runtime disabled: {err:#}"),
     }
@@ -432,55 +439,60 @@ async fn main() -> anyhow::Result<()> {
     let shutdown_signal = Arc::new(Notify::new());
     install_signal_handlers(state.clone(), shutdown_signal.clone());
 
-    // Reconnect loop
-    let mut reconnect = ReconnectBackoff::new();
-    loop {
-        if state.shutting_down.load(Ordering::Relaxed) {
-            break;
-        }
-
-        let session_started = Instant::now();
-        let session_result = run_relay_session(
-            &config,
-            identity.as_ref(),
-            &display_name,
-            &capabilities,
-            &swap_manager,
-            &state,
-            &device_info,
-            tray_status.clone(),
-            shutdown_signal.clone(),
-        )
-        .await;
-
-        if state.shutting_down.load(Ordering::Relaxed) {
-            info!("Shutdown requested — not reconnecting");
-            break;
-        }
-
-        match session_result {
-            Ok(()) => {
-                info!("Relay session ended cleanly");
+    if config.relay.pin_only {
+        info!("PIN-only mode: ordinary relay connections disabled");
+        wait_for_shutdown(&state, &shutdown_signal).await;
+    } else {
+        // Reconnect loop for ordinary relay serving.
+        let mut reconnect = ReconnectBackoff::new();
+        loop {
+            if state.shutting_down.load(Ordering::Relaxed) {
                 break;
             }
-            Err(e) => {
-                if session_started.elapsed() >= ReconnectBackoff::HEALTHY_SESSION {
-                    reconnect.reset();
+
+            let session_started = Instant::now();
+            let session_result = run_relay_session(
+                &config,
+                identity.as_ref(),
+                &display_name,
+                &capabilities,
+                &swap_manager,
+                &state,
+                &device_info,
+                tray_status.clone(),
+                shutdown_signal.clone(),
+            )
+            .await;
+
+            if state.shutting_down.load(Ordering::Relaxed) {
+                info!("Shutdown requested — not reconnecting");
+                break;
+            }
+
+            match session_result {
+                Ok(()) => {
+                    info!("Relay session ended cleanly");
+                    break;
                 }
-                let retry_after = e
-                    .downcast_ref::<relay::RelayConnectError>()
-                    .and_then(|err| err.retry_after);
-                let delay = reconnect.next_delay(retry_after, rand::random::<f64>());
-                error!(
-                    "Relay session error: {}. Reconnecting in {:.1}s...",
-                    e,
-                    delay.as_secs_f64()
-                );
-                tokio::select! {
-                    _ = tokio::time::sleep(delay) => {}
-                    _ = shutdown_signal.notified() => {
-                        info!("Shutdown requested during backoff");
-                        break;
+                Err(e) => {
+                    if session_started.elapsed() >= ReconnectBackoff::HEALTHY_SESSION {
+                        reconnect.reset();
+                    }
+                    let retry_after = e
+                        .downcast_ref::<relay::RelayConnectError>()
+                        .and_then(|err| err.retry_after);
+                    let delay = reconnect.next_delay(retry_after, rand::random::<f64>());
+                    error!(
+                        "Relay session error: {}. Reconnecting in {:.1}s...",
+                        e,
+                        delay.as_secs_f64()
+                    );
+                    tokio::select! {
+                        _ = tokio::time::sleep(delay) => {}
+                        _ = shutdown_signal.notified() => {
+                            info!("Shutdown requested during backoff");
+                            break;
+                        }
                     }
                 }
             }
@@ -970,6 +982,15 @@ fn initial_on_ac_power() -> bool {
     }
 }
 
+async fn wait_for_shutdown(state: &NodeRuntimeState, shutdown_signal: &Notify) {
+    // Create the notification before checking state so a concurrent
+    // notify_waiters cannot leave us waiting after shutdown was requested.
+    let notified = shutdown_signal.notified();
+    if !state.shutting_down.load(Ordering::SeqCst) {
+        notified.await;
+    }
+}
+
 fn install_signal_handlers(state: Arc<NodeRuntimeState>, notify: Arc<Notify>) {
     #[cfg(unix)]
     {
@@ -1059,7 +1080,27 @@ async fn drain_in_flight(state: &Arc<NodeRuntimeState>, timeout_seconds: u64) {
 
 #[cfg(test)]
 mod tests {
-    use super::ReconnectBackoff;
+    use super::{wait_for_shutdown, NodeRuntimeState, ReconnectBackoff};
+    use std::sync::atomic::Ordering;
+    use tokio::sync::Notify;
+
+    #[tokio::test]
+    async fn pin_only_waits_for_shutdown_and_handles_prior_signal() {
+        let state = NodeRuntimeState::new(1);
+        let signal = Notify::new();
+        let wait = wait_for_shutdown(&state, &signal);
+        let stop = async {
+            tokio::task::yield_now().await;
+            state.shutting_down.store(true, Ordering::SeqCst);
+            signal.notify_waiters();
+        };
+        tokio::time::timeout(Duration::from_secs(1), async { tokio::join!(wait, stop) })
+            .await
+            .expect("shutdown signal wakes PIN-only node");
+        tokio::time::timeout(Duration::from_secs(1), wait_for_shutdown(&state, &signal))
+            .await
+            .expect("prior shutdown signal does not leave a PIN-only node waiting");
+    }
     use std::time::Duration;
 
     #[test]

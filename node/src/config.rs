@@ -50,6 +50,9 @@ pub struct PinConfig {
 pub struct RelayConfig {
     #[serde(default = "default_relay_url")]
     pub url: String,
+    /// Do not open the ordinary relay session. Keep the PIN and gateway paths.
+    #[serde(default)]
+    pub pin_only: bool,
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -419,6 +422,14 @@ mod tests {
         "#;
         let config: Config = toml::from_str(toml).expect("legacy config parses");
         assert_eq!(config.control.port, 11437);
+        assert!(!config.relay.pin_only);
+    }
+
+    #[test]
+    fn relay_pin_only_is_opt_in() {
+        let config: RelayConfig = toml::from_str("pin_only = true").expect("PIN-only relay config");
+        assert!(config.pin_only);
+        assert_eq!(config.url, default_relay_url());
     }
 
     #[test]
