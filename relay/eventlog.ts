@@ -24,7 +24,8 @@ type JSONValue =
   | JSONValue[]
   | { [key: string]: JSONValue };
 
-export type RelayEvent = { ts: string; kind: string } & Record<string, JSONValue>;
+// An undefined value is left out of the JSON.
+export type RelayEvent = { ts: string; kind: string } & Record<string, JSONValue | undefined>;
 
 const LOG_DIR = Bun.env.RELAY_LOG_DIR ?? "/app/logs";
 const LOG_FILE = join(LOG_DIR, "events.jsonl");
@@ -46,7 +47,7 @@ function rotateIfNeeded() {
   }
 }
 
-export function logEvent(kind: string, fields: Record<string, JSONValue> = {}) {
+export function logEvent(kind: string, fields: Record<string, JSONValue | undefined> = {}) {
   // kind last so a fields key can never clobber the event kind
   const event: RelayEvent = { ts: new Date().toISOString(), ...fields, kind };
   ring.push(event);
