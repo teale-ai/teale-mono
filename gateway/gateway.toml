@@ -10,6 +10,12 @@ models_yaml = "/app/models.yaml"
 
 [relay]
 url = "wss://relay.teale.com/ws"
+# Sign every session open with this gateway's identity key, so that a node
+# set to `require_signed_open` can tell that the open really comes from this
+# gateway: the open then also carries a timestamp and a signature. Clients
+# that do not check them ignore the two extra fields. Off by default: the
+# open is sent exactly as before.
+# sign_session_open = true
 
 [scheduler]
 max_queue_depth = 8

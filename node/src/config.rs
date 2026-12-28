@@ -55,6 +55,19 @@ pub struct PinConfig {
 pub struct RelayConfig {
     #[serde(default = "default_relay_url")]
     pub url: String,
+    /// Node ids (64 hex characters each, any case) whose relay traffic
+    /// this node takes. When set, a session open or a cluster message from
+    /// any other sender is dropped unanswered. Unset: every sender is
+    /// served, as before.
+    #[serde(default)]
+    pub allowed_senders: Option<Vec<String>>,
+    /// Take a session open only when it is signed by its sender (a node
+    /// id is the sender's ed25519 public key): a fresh timestamp, a valid
+    /// signature, a session id not seen before. Relay data then counts only
+    /// on such a session, from the sender that opened it. Needs
+    /// `allowed_senders`. Default false.
+    #[serde(default)]
+    pub require_signed_open: bool,
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -361,6 +374,7 @@ impl Config {
                 );
             }
         }
+        crate::relay_gate::SenderPolicy::from_config(&config.relay)?;
 
         Ok(config)
     }

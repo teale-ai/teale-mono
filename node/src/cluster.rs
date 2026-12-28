@@ -57,6 +57,8 @@ pub struct NodeRuntimeState {
     /// naming the target (#237) - aborts the worker so a dead client
     /// stops consuming GPU.
     pub inference_tasks: InferenceTaskMap,
+    /// `[relay] allowed_senders` state that outlives one relay connection.
+    pub relay_gate_memory: Arc<crate::relay_gate::GateMemory>,
 }
 
 /// In-flight inference worker entry: target peer id, request id, task
@@ -88,6 +90,7 @@ impl NodeRuntimeState {
             din_queue_depth: AtomicU32::new(2),
             din_queue_timeout_secs: AtomicU64::new(600),
             inference_tasks: std::sync::Mutex::new(std::collections::HashMap::new()),
+            relay_gate_memory: Default::default(),
         }
     }
 
@@ -182,7 +185,13 @@ pub async fn handle_relay_data(
     swap: &Arc<SwapManager>,
     state: &Arc<NodeRuntimeState>,
     device_info_json: &Value,
+    gate: Option<&crate::relay_gate::RelayGate>,
 ) {
+    // `[relay] allowed_senders`: a message from an unlisted sender is
+    // dropped before it is decoded, with no reply.
+    if gate.is_some_and(|gate| !gate.admit_data(payload)) {
+        return;
+    }
     let data_bytes = match decode_relay_data(&payload.data) {
         Some(b) => b,
         None => {
@@ -258,7 +267,10 @@ pub async fn handle_relay_data(
             let state_owned = state.clone();
             let session_key = session_owned.clone();
             let request_id_owned = req.request_id.clone();
+            // `require_signed_open`: the end of the request forgets the session.
+            let request_end = gate.and_then(|gate| gate.request_started(session));
             let handle = tokio::spawn(async move {
+                let _request_end = request_end;
                 handle_inference_request(
                     &relay_handle,
                     &from_owned,
@@ -1186,7 +1198,15 @@ mod tests {
         let longest = "x".repeat(128);
         for (session, id) in [("s-1", "req-1.a_B-9"), ("s-2", longest.as_str())] {
             let request = testing::inference_request("peer-1", session, id);
-            handle_relay_data(&relay, &request, &swap, &state, &serde_json::json!({})).await;
+            handle_relay_data(
+                &relay,
+                &request,
+                &swap,
+                &state,
+                &serde_json::json!({}),
+                None,
+            )
+            .await;
             let (kind, payload) = testing::final_message(&mut sent).await;
             assert_eq!(kind, "inferenceComplete", "{payload}");
         }
@@ -1222,7 +1242,15 @@ mod tests {
         let (_log_guard, logs) = testing::capture_logs();
         for (index, id) in refused.iter().enumerate() {
             let request = testing::inference_request("peer-1", &format!("s-{index}"), id);
-            handle_relay_data(&relay, &request, &swap, &state, &serde_json::json!({})).await;
+            handle_relay_data(
+                &relay,
+                &request,
+                &swap,
+                &state,
+                &serde_json::json!({}),
+                None,
+            )
+            .await;
             let (kind, payload) = testing::final_message(&mut sent).await;
             assert_eq!(kind, "inferenceComplete", "id {id:?}: {payload}");
         }
