@@ -348,6 +348,10 @@ async fn main() -> anyhow::Result<()> {
         .route("/v1/ledger/proof/:entry_id", get(handlers::anchors::proof))
         .route("/v1/admin/mint", post(handlers::admin::mint))
         .route(
+            "/v1/admin/sponsorships",
+            post(handlers::admin::set_sponsorship).get(handlers::admin::list_sponsorships),
+        )
+        .route(
             "/v1/admin/migrate-share-keys",
             post(handlers::admin::migrate_share_keys),
         )

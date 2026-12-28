@@ -25,6 +25,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::db::{unix_now, DbPool};
+use crate::sponsorships;
 
 pub const WELCOME_BONUS_CREDITS: i64 = 100_000;
 pub const CHALLENGE_TTL_SECONDS: i64 = 300;
@@ -76,6 +77,10 @@ pub enum LedgerType {
     /// Admin-initiated mint into a device wallet. Tracked separately from
     /// BONUS so audit trails distinguish operator top-ups from welcome bonuses.
     AdminMint,
+    /// Credits created for one request of a sponsored account and spent by the
+    /// SPENT row of the same settlement (see `sponsorships`). Lives in
+    /// `account_ledger`; the note carries the request id.
+    SponsorMint,
     /// Centralized 3rd-party provider's 95% share of a settled request.
     /// Lives in `provider_ledger` (not the device `ledger`) since providers
     /// have their own wallet table. The OPS_FEE row that pairs with this
@@ -99,6 +104,7 @@ impl LedgerType {
             LedgerType::ShareKeyFund => "SHARE_KEY_FUND",
             LedgerType::ShareKeyRefund => "SHARE_KEY_REFUND",
             LedgerType::AdminMint => "ADMIN_MINT",
+            LedgerType::SponsorMint => "SPONSOR_MINT",
             LedgerType::ProviderEarn => "PROVIDER_EARN",
             LedgerType::ProviderPayout => "PROVIDER_PAYOUT",
         }
@@ -2499,7 +2505,9 @@ pub fn normalize_account_user_id(value: &str) -> String {
     // email-derived ids: the address is case-insensitive per RFC 5321 and
     // our normalize_account_email already lowercases it - keep the id form
     // canonical too so "EMAIL:Taylor@Hou.vc" can never fork an account.
-    if v.len() > 6 && v[..6].eq_ignore_ascii_case("email:") {
+    if v.get(..6)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("email:"))
+    {
         return format!("email:{}", v[6..].to_lowercase());
     }
     v.to_string()
@@ -2738,7 +2746,10 @@ pub fn account_user_id_for_device(pool: &DbPool, device_id: &str) -> Option<Stri
 }
 
 pub fn account_balance_credits(pool: &DbPool, account_user_id: &str) -> i64 {
-    let conn = pool.lock();
+    account_balance_credits_locked(&pool.lock(), account_user_id)
+}
+
+fn account_balance_credits_locked(conn: &rusqlite::Connection, account_user_id: &str) -> i64 {
     conn.query_row(
         "SELECT balance_credits FROM account_wallets WHERE account_user_id = ?",
         [account_user_id],
@@ -2880,16 +2891,51 @@ pub fn transfer_from_account_wallet_for_account(
 /// Remaining credit limit for an API key (`limit - usage_credits`). Returns
 /// `None` if the key has no limit set or doesn't exist.
 pub fn api_key_remaining_limit(pool: &DbPool, key_id: &str) -> Option<i64> {
-    let conn = pool.lock();
-    let row = conn
-        .query_row(
-            "SELECT credit_limit, usage_credits FROM api_keys WHERE key_id = ?",
-            [key_id],
-            |r| Ok((r.get::<_, Option<i64>>(0)?, r.get::<_, i64>(1)?)),
-        )
-        .ok()?;
-    let (limit_opt, usage) = row;
-    limit_opt.map(|limit| (limit - usage).max(0))
+    api_key_remaining_limit_locked(&pool.lock(), key_id)
+        .ok()
+        .flatten()
+}
+
+fn api_key_remaining_limit_locked(
+    conn: &rusqlite::Connection,
+    key_id: &str,
+) -> rusqlite::Result<Option<i64>> {
+    let (limit, usage) = conn.query_row(
+        "SELECT credit_limit, usage_credits FROM api_keys WHERE key_id = ?",
+        [key_id],
+        |r| Ok((r.get::<_, Option<i64>>(0)?, r.get::<_, i64>(1)?)),
+    )?;
+    Ok(limit.map(|limit| (limit - usage).max(0)))
+}
+
+pub(crate) struct AccountBudget {
+    pub(crate) available: i64,
+    sponsored: bool,
+}
+
+/// Use the same calculation at admission and settlement. A sponsorship or
+/// sponsored key lookup failure leaves the budget unknown.
+pub(crate) fn account_budget_locked(
+    conn: &rusqlite::Connection,
+    account_user_id: &str,
+    key_id: Option<&str>,
+    now: i64,
+) -> rusqlite::Result<AccountBudget> {
+    let ceiling = sponsorships::remaining_locked(conn, account_user_id, now)?;
+    let mut available =
+        ceiling.unwrap_or_else(|| account_balance_credits_locked(conn, account_user_id));
+    if let Some(id) = key_id {
+        match api_key_remaining_limit_locked(conn, id) {
+            Ok(Some(limit)) => available = available.min(limit),
+            Err(e) if ceiling.is_some() => return Err(e),
+            // Keep the existing ordinary-account fallback on a key read error.
+            Ok(None) | Err(_) => {}
+        }
+    }
+    Ok(AccountBudget {
+        available,
+        sponsored: ceiling.is_some(),
+    })
 }
 
 /// Snapshot of an account's spendable credits for the OpenRouter-style
@@ -4803,6 +4849,9 @@ pub fn get_provider_wallet(
 /// with the originating `api_key_id`, increments `api_keys.usage_credits`,
 /// and then distributes the same 70/25/5 split into device wallets that the
 /// device-rooted path uses.
+///
+/// A sponsored account pays with credits created here for this request, up to
+/// what its daily ceiling still allows, instead of with its balance.
 #[allow(clippy::too_many_arguments)]
 fn settle_request_account(
     pool: &DbPool,
@@ -4818,31 +4867,8 @@ fn settle_request_account(
     let now = unix_now();
     let tx = conn.transaction()?;
 
-    let bal: i64 = tx
-        .query_row(
-            "SELECT balance_credits FROM account_wallets WHERE account_user_id = ?",
-            [account_user_id],
-            |r| r.get(0),
-        )
-        .unwrap_or(0);
-    let mut effective_cost = cost.min(bal.max(0));
-
-    // Per-key credit-limit clamp. The limit is a lifetime cap on usage_credits
-    // for this key; the pre-flight clamp in chat.rs already accounts for it,
-    // but we re-check under lock to defeat concurrent-request edge cases.
-    if let Some(key_id) = api_key_id {
-        let (current_usage, credit_limit): (i64, Option<i64>) = tx
-            .query_row(
-                "SELECT usage_credits, credit_limit FROM api_keys WHERE key_id = ?",
-                [key_id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .unwrap_or((0, None));
-        if let Some(limit) = credit_limit {
-            let remaining = (limit - current_usage).max(0);
-            effective_cost = effective_cost.min(remaining);
-        }
-    }
+    let budget = account_budget_locked(&tx, account_user_id, api_key_id, now)?;
+    let effective_cost = cost.min(budget.available.max(0));
     let shortfall = cost - effective_cost;
 
     let direct_earn = effective_cost * 70 / 100;
@@ -4871,6 +4897,29 @@ fn settle_request_account(
     } else {
         note_base.clone()
     };
+
+    // Created and spent in this one transaction: the sponsored account's
+    // balance is the same before and after.
+    if budget.sponsored && effective_cost > 0 {
+        // The grant helper floors the pool at zero. Record only the extra
+        // issuance needed for this request, then debit the full grant as
+        // usual. No extra balance stays in the pool for other uses.
+        tx.execute(
+            "UPDATE mint_pool
+             SET total_minted = total_minted + (?1 - remaining), remaining = ?1
+             WHERE id = 1 AND remaining < ?1",
+            [effective_cost],
+        )?;
+        credit_account_wallet_tx(
+            &tx,
+            account_user_id,
+            effective_cost,
+            LedgerType::SponsorMint.as_str(),
+            None,
+            &format!("request:{}", request_id),
+            now,
+        )?;
+    }
 
     // SPENT row on account_ledger. We always record (even at effective_cost==0)
     // so the request shows up in account history.
@@ -8410,6 +8459,416 @@ mod tests {
         assert_eq!(key.usage_credits, 50);
         let snap = credits_snapshot(&pool, "acc-2").unwrap();
         assert_eq!(snap.total_usage_credits, 50);
+    }
+
+    /// Every credit row and balance, without times and with api key ids
+    /// replaced by their names, one per line.
+    fn credit_state(pool: &DbPool) -> String {
+        let conn = pool.lock();
+        let mut out = String::new();
+        for sql in [
+            "SELECT 'account_ledger', l.id, l.account_user_id, l.asset, l.amount, l.type,
+                    l.device_id, REPLACE(l.note, COALESCE(l.api_key_id, 'no key'), 'KEY'), k.name
+             FROM account_ledger l LEFT JOIN api_keys k ON k.key_id = l.api_key_id ORDER BY l.id",
+            "SELECT 'ledger', l.id, l.device_id, l.type, l.amount, l.ref_request_id,
+                    CASE WHEN l.note LIKE 'api_key:%'
+                         THEN 'api_key:KEY' || SUBSTR(l.note, INSTR(l.note, ' ')) ELSE l.note END
+             FROM ledger l ORDER BY l.id",
+            "SELECT 'balances', device_id, balance, total_earned, total_spent
+             FROM balances ORDER BY device_id",
+            "SELECT 'account_wallets', account_user_id, balance_credits, usdc_cents
+             FROM account_wallets ORDER BY account_user_id",
+            "SELECT 'api_keys', name, credit_limit, usage_credits FROM api_keys ORDER BY name",
+            "SELECT 'mint_pool', total_minted, remaining FROM mint_pool",
+        ] {
+            let mut stmt = conn.prepare(sql).unwrap();
+            let columns = stmt.column_count();
+            let mut rows = stmt.query([]).unwrap();
+            while let Some(row) = rows.next().unwrap() {
+                let cells: Vec<String> = (0..columns)
+                    .map(|i| match row.get_ref(i).unwrap() {
+                        rusqlite::types::ValueRef::Integer(n) => n.to_string(),
+                        rusqlite::types::ValueRef::Text(t) => String::from_utf8_lossy(t).into(),
+                        _ => "-".to_string(),
+                    })
+                    .collect();
+                out.push_str(&cells.join(" | "));
+                out.push('\n');
+            }
+        }
+        out
+    }
+
+    /// An account with a wallet of `credits`, one unlimited key and one with
+    /// a limit of 50, two suppliers and nothing else.
+    fn account_with_keys(credits: i64) -> (DbPool, String, String) {
+        use crate::api_keys::{create_api_key, CreateApiKeyParams};
+        let pool = seed_account_with_balance("acc", "own-device", 0);
+        record_account_bonus(&pool, "acc", credits, None, "seed").unwrap();
+        for device_id in ["supplier", "peer"] {
+            upsert_device(&pool, device_id).unwrap();
+        }
+        let key = |name: &str, credit_limit| {
+            let params = CreateApiKeyParams {
+                name: Some(name.into()),
+                credit_limit,
+                ..Default::default()
+            };
+            create_api_key(&pool, "acc", params).unwrap().public.key_id
+        };
+        let (open, limited) = (key("open", None), key("limited", Some(50)));
+        (pool, open, limited)
+    }
+
+    fn settle_as_account(pool: &DbPool, key_id: Option<&str>, cost: i64, request_id: &str) {
+        settle_request(
+            pool,
+            &ConsumerPrincipal::Account {
+                account_user_id: "acc".into(),
+                api_key_id: key_id.map(str::to_string),
+            },
+            Some("supplier"),
+            &["supplier".to_string(), "peer".to_string()],
+            cost,
+            request_id,
+            "model-a",
+        )
+        .unwrap();
+    }
+
+    /// What `account_without_a_sponsorship_settles_as_it_always_did` left on
+    /// main before sponsorships existed (95da46c), row for row.
+    const ORDINARY_ACCOUNT_BEFORE_SPONSORSHIPS: &str = "\
+account_ledger | 1 | acc | credits | 1000 | BONUS | - | seed | -
+account_ledger | 2 | acc | credits | -333 | SPENT | - | api_key:KEY model=model-a | open
+account_ledger | 3 | acc | credits | -40 | SPENT | - | api_key:KEY model=model-a | limited
+account_ledger | 4 | acc | credits | -10 | SPENT | - | api_key:KEY model=model-a shortfall=30 | limited
+account_ledger | 5 | acc | credits | -101 | SPENT | - | model=model-a | -
+account_ledger | 6 | acc | credits | -516 | SPENT | - | api_key:KEY model=model-a shortfall=9483 | open
+account_ledger | 7 | acc | credits | 0 | SPENT | - | api_key:KEY model=model-a shortfall=7 | open
+ledger | 1 | supplier | DIRECT_EARN | 233 | r1 | api_key:KEY model=model-a
+ledger | 2 | peer | AVAILABILITY_EARN | 83 | r1 | api_key:KEY model=model-a
+ledger | 3 | __ops__ | OPS_FEE | 17 | r1 | api_key:KEY model=model-a
+ledger | 4 | supplier | DIRECT_EARN | 28 | r2 | api_key:KEY model=model-a
+ledger | 5 | peer | AVAILABILITY_EARN | 10 | r2 | api_key:KEY model=model-a
+ledger | 6 | __ops__ | OPS_FEE | 2 | r2 | api_key:KEY model=model-a
+ledger | 7 | supplier | DIRECT_EARN | 7 | r3 | api_key:KEY model=model-a shortfall=30
+ledger | 8 | peer | AVAILABILITY_EARN | 2 | r3 | api_key:KEY model=model-a shortfall=30
+ledger | 9 | __ops__ | OPS_FEE | 1 | r3 | api_key:KEY model=model-a shortfall=30
+ledger | 10 | supplier | DIRECT_EARN | 70 | r4 | model=model-a
+ledger | 11 | peer | AVAILABILITY_EARN | 25 | r4 | model=model-a
+ledger | 12 | __ops__ | OPS_FEE | 6 | r4 | model=model-a
+ledger | 13 | supplier | DIRECT_EARN | 361 | r5 | api_key:KEY model=model-a shortfall=9483
+ledger | 14 | peer | AVAILABILITY_EARN | 129 | r5 | api_key:KEY model=model-a shortfall=9483
+ledger | 15 | __ops__ | OPS_FEE | 26 | r5 | api_key:KEY model=model-a shortfall=9483
+balances | __ops__ | 52 | 52 | 0
+balances | own-device | 0 | 0 | 0
+balances | peer | 249 | 249 | 0
+balances | supplier | 699 | 699 | 0
+account_wallets | acc | 0 | 0
+api_keys | limited | 50 | 50
+api_keys | open | - | 849
+mint_pool | 1000000000 | 999999000
+";
+
+    #[test]
+    fn account_without_a_sponsorship_settles_as_it_always_did() {
+        let (pool, open, limited) = account_with_keys(1_000);
+        settle_as_account(&pool, Some(&open), 333, "r1");
+        settle_as_account(&pool, Some(&limited), 40, "r2");
+        // Over the key's limit, without a key, over the balance, empty.
+        settle_as_account(&pool, Some(&limited), 40, "r3");
+        settle_as_account(&pool, None, 101, "r4");
+        settle_as_account(&pool, Some(&open), 9_999, "r5");
+        settle_as_account(&pool, Some(&open), 7, "r6");
+        settle_as_account(&pool, Some(&open), 0, "r7");
+        let state = credit_state(&pool);
+        assert_eq!(state, ORDINARY_ACCOUNT_BEFORE_SPONSORSHIPS, "\n{state}");
+    }
+
+    fn sponsor(pool: &DbPool, ceiling: Option<i64>) {
+        sponsorships::set(pool, sponsorships::AccountName::Id("acc"), ceiling, "test").unwrap();
+    }
+
+    /// The amount and note of the account's rows of one type, oldest first.
+    fn account_rows(pool: &DbPool, type_: &str) -> Vec<(i64, String)> {
+        let conn = pool.lock();
+        let mut stmt = conn
+            .prepare(
+                "SELECT amount, note FROM account_ledger
+                 WHERE account_user_id = 'acc' AND type = ? ORDER BY id",
+            )
+            .unwrap();
+        stmt.query_map([type_], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    }
+
+    /// Everything but the account's own wallet, and the credits Teale created
+    /// for the request, is what the same request leaves for a paying account.
+    #[test]
+    fn sponsored_request_with_an_empty_wallet_differs_from_a_paid_one_only_by_its_mint() {
+        let (paid, paid_key, _) = account_with_keys(1_000);
+        settle_as_account(&paid, Some(&paid_key), 333, "r1");
+        let (pool, key, _) = account_with_keys(0);
+        sponsor(&pool, Some(1_000));
+        settle_as_account(&pool, Some(&key), 333, "r1");
+
+        assert_eq!(account_balance_credits(&pool, "acc"), 0);
+        // 70 percent to the supplier, 25 to the peer, the rest to Teale.
+        assert_eq!(get_balance(&pool, "supplier").balance_credits, 233);
+        assert_eq!(get_balance(&pool, "peer").balance_credits, 83);
+        assert_eq!(get_balance(&pool, "__ops__").balance_credits, 17);
+        let usage = crate::api_keys::get_api_key(&pool, "acc", &key).unwrap();
+        assert_eq!(usage.usage_credits, 333);
+
+        let only_in = |a: &str, b: &str| -> Vec<String> {
+            let known: Vec<&str> = b.lines().collect();
+            let new = a.lines().filter(|line| !known.contains(line));
+            new.map(str::to_string).collect()
+        };
+        let (paid, sponsored) = (credit_state(&paid), credit_state(&pool));
+        assert_eq!(
+            only_in(&sponsored, &paid),
+            [
+                "account_ledger | 1 | acc | credits | 0 | BONUS | - | seed | -",
+                "account_ledger | 2 | acc | credits | 333 | SPONSOR_MINT | - | request:r1 | -",
+                "account_ledger | 3 | acc | credits | -333 | SPENT | - | api_key:KEY model=model-a | open",
+                "account_wallets | acc | 0 | 0",
+                "mint_pool | 1000000000 | 999999667",
+            ]
+        );
+        assert_eq!(
+            only_in(&paid, &sponsored),
+            [
+                "account_ledger | 1 | acc | credits | 1000 | BONUS | - | seed | -",
+                "account_ledger | 2 | acc | credits | -333 | SPENT | - | api_key:KEY model=model-a | open",
+                "account_wallets | acc | 667 | 0",
+                "mint_pool | 1000000000 | 999999000",
+            ]
+        );
+    }
+
+    #[test]
+    fn sponsored_settlement_leaves_the_accounts_own_credit_alone() {
+        let (pool, key, _) = account_with_keys(100);
+        sponsor(&pool, Some(1_000));
+        settle_as_account(&pool, Some(&key), 60, "r1");
+        settle_as_account(&pool, None, 500, "r2");
+        assert_eq!(account_balance_credits(&pool, "acc"), 100);
+        assert_eq!(
+            account_rows(&pool, "SPONSOR_MINT"),
+            [(60, "request:r1".into()), (500, "request:r2".into())]
+        );
+    }
+
+    #[test]
+    fn sponsored_settlement_stops_at_the_ceiling() {
+        // The wallet could pay, but past the ceiling nothing pays.
+        let (pool, key, _) = account_with_keys(5_000);
+        sponsor(&pool, Some(100));
+        settle_as_account(&pool, Some(&key), 70, "r1");
+        settle_as_account(&pool, Some(&key), 70, "r2");
+        settle_as_account(&pool, Some(&key), 70, "r3");
+        let note = |rest: &str| format!("api_key:{key} model=model-a{rest}");
+        assert_eq!(
+            account_rows(&pool, "SPENT"),
+            [
+                (-70, note("")),
+                (-30, note(" shortfall=40")),
+                (0, note(" shortfall=70")),
+            ]
+        );
+        assert_eq!(
+            account_rows(&pool, "SPONSOR_MINT"),
+            [(70, "request:r1".into()), (30, "request:r2".into())]
+        );
+        assert_eq!(account_balance_credits(&pool, "acc"), 5_000);
+        assert_eq!(get_balance(&pool, "supplier").balance_credits, 49 + 21);
+    }
+
+    #[test]
+    fn requests_racing_the_last_credits_never_pass_the_ceiling() {
+        for _ in 0..20 {
+            let (pool, key, _) = account_with_keys(0);
+            sponsor(&pool, Some(100));
+            let start = std::sync::Barrier::new(4);
+            std::thread::scope(|scope| {
+                for i in 0..4 {
+                    let (pool, key, start) = (&pool, &key, &start);
+                    scope.spawn(move || {
+                        start.wait();
+                        settle_as_account(pool, Some(key), 60, &format!("r{i}"));
+                    });
+                }
+            });
+            let amounts = |type_| -> Vec<i64> {
+                let rows = account_rows(&pool, type_);
+                rows.into_iter().map(|(amount, _)| amount).collect()
+            };
+            assert_eq!(amounts("SPENT"), [-60, -40, 0, 0]);
+            assert_eq!(amounts("SPONSOR_MINT"), [60, 40]);
+            assert_eq!(account_balance_credits(&pool, "acc"), 0);
+        }
+    }
+
+    #[test]
+    fn a_keys_own_limit_still_caps_a_sponsored_request() {
+        let (pool, _, limited) = account_with_keys(0);
+        sponsor(&pool, Some(1_000));
+        settle_as_account(&pool, Some(&limited), 40, "r1");
+        settle_as_account(&pool, Some(&limited), 40, "r2");
+        settle_as_account(&pool, Some(&limited), 40, "r3");
+        let amounts: Vec<i64> = account_rows(&pool, "SPENT").iter().map(|r| r.0).collect();
+        assert_eq!(amounts, [-40, -10, 0]);
+        assert_eq!(account_rows(&pool, "SPONSOR_MINT").len(), 2);
+        assert_eq!(account_balance_credits(&pool, "acc"), 0);
+        // The key is spent, the account is not.
+        settle_as_account(&pool, None, 40, "r4");
+        assert_eq!(account_rows(&pool, "SPONSOR_MINT").len(), 3);
+    }
+
+    #[test]
+    fn a_lifted_account_pays_from_its_wallet_again() {
+        let (pool, key, _) = account_with_keys(50);
+        sponsor(&pool, Some(1_000));
+        settle_as_account(&pool, Some(&key), 200, "r1");
+        assert_eq!(account_balance_credits(&pool, "acc"), 50);
+        sponsor(&pool, None);
+        settle_as_account(&pool, Some(&key), 200, "r2");
+        assert_eq!(account_balance_credits(&pool, "acc"), 0);
+        assert_eq!(account_rows(&pool, "SPONSOR_MINT").len(), 1);
+        let (amount, note) = account_rows(&pool, "SPENT").pop().unwrap();
+        assert_eq!(amount, -50);
+        assert!(note.ends_with("shortfall=150"), "{note}");
+    }
+
+    /// The provider path has its own settlement and no check before it: a
+    /// sponsorship does not reach it, the account's wallet pays as before.
+    #[test]
+    fn centralized_provider_spend_is_not_sponsored() {
+        let (pool, key, _) = account_with_keys(100);
+        seed_provider_for_test(&pool, "prov");
+        sponsor(&pool, Some(1_000));
+        let consumer = ConsumerPrincipal::Account {
+            account_user_id: "acc".into(),
+            api_key_id: Some(key),
+        };
+        settle_provider_request(&pool, &consumer, "prov", 60, "r1", "model-a").unwrap();
+        assert_eq!(account_balance_credits(&pool, "acc"), 40);
+        assert_eq!(account_rows(&pool, "SPONSOR_MINT"), []);
+        assert_eq!(sponsorships::remaining(&pool, "acc"), Some(1_000));
+    }
+
+    #[test]
+    fn sponsor_supply_counts_credits_beyond_the_last_pool_balance() {
+        let (pool, key, _) = account_with_keys(0);
+        let seed = crate::db::INITIAL_MINT_POOL;
+        admin_mint(&pool, "own-device", seed - 10, "grant").unwrap();
+        sponsor(&pool, Some(100));
+
+        // Cross zero, then settle again with the pool already empty.
+        for (request, paid) in [("r1", 60), ("r2", 100)] {
+            settle_as_account(&pool, Some(&key), 60, request);
+            let snapshot = mint_pool_snapshot(&pool).unwrap();
+            let owed = solvency_liabilities(&pool).unwrap();
+            let ops = get_balance(&pool, "__ops__").balance_credits;
+            let wallets = owed.account_credits + owed.device_credits + ops;
+            assert_eq!(wallets, seed - 10 + paid);
+            assert_eq!(snapshot.remaining, 0);
+            assert_eq!(snapshot.total_minted - snapshot.remaining, wallets);
+        }
+    }
+
+    #[test]
+    fn sponsor_settlement_rolls_back_if_a_late_payout_fails() {
+        let (pool, key, _) = account_with_keys(70);
+        sponsor(&pool, Some(100));
+        let before = credit_state(&pool);
+        pool.lock()
+            .execute_batch(
+                "CREATE TEMP TRIGGER fail_payout BEFORE INSERT ON ledger
+                 WHEN NEW.type = 'OPS_FEE'
+                 BEGIN SELECT RAISE(ABORT, 'payout unavailable'); END;",
+            )
+            .unwrap();
+        let err = settle_request_account(
+            &pool,
+            "acc",
+            Some(&key),
+            Some("supplier"),
+            &["peer".into()],
+            100,
+            "r1",
+            "model-a",
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("payout unavailable"));
+        assert_eq!(credit_state(&pool), before);
+    }
+
+    /// The three views that audit the ledger still add up: every credit out
+    /// of the mint pool lies in a wallet, every wallet is the sum of its
+    /// rows, and the anchors cover and prove every device row.
+    #[test]
+    fn supply_and_anchors_add_up_after_sponsored_requests() {
+        use crate::anchoring;
+        let (pool, open, limited) = account_with_keys(500);
+        admin_mint(&pool, "own-device", 1_000, "grant").unwrap();
+        let assert_adds_up = |spent_by_teale: i64| {
+            let liabilities = solvency_liabilities(&pool).unwrap();
+            let ops = get_balance(&pool, "__ops__").balance_credits;
+            let outstanding = liabilities.device_credits + liabilities.account_credits + ops;
+            let mint = mint_pool_snapshot(&pool).unwrap();
+            assert_eq!(outstanding, mint.total_minted - mint.remaining);
+            assert_eq!(outstanding, 500 + 1_000 + spent_by_teale);
+            let unequal: i64 = pool
+                .lock()
+                .query_row(
+                    "SELECT (SELECT COUNT(*) FROM balances b WHERE balance !=
+                                (SELECT COALESCE(SUM(amount), 0) FROM ledger
+                                 WHERE device_id = b.device_id))
+                          + (SELECT COUNT(*) FROM account_wallets w WHERE balance_credits !=
+                                (SELECT COALESCE(SUM(amount), 0) FROM account_ledger
+                                 WHERE account_user_id = w.account_user_id))",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(unequal, 0, "a wallet is not the sum of its rows");
+        };
+        let assert_anchored = |tx_signature: &str| {
+            let anchor = anchoring::prepare_anchor(&pool).unwrap().unwrap().record;
+            anchoring::confirm_anchor(&pool, anchor.id, tx_signature).unwrap();
+            let (first, last) = (anchor.first_entry_id, anchor.last_entry_id);
+            assert_eq!(anchor.entry_count, last - first + 1);
+            for entry_id in first..=last {
+                let found = anchoring::inclusion_proof(&pool, entry_id)
+                    .unwrap()
+                    .unwrap();
+                let bytes = |text: &str| -> [u8; 32] {
+                    hex::decode(text).unwrap().try_into().expect("32 bytes")
+                };
+                let (leaf, root) = (bytes(&found.entry_hash), bytes(&anchor.merkle_root));
+                assert!(anchoring::verify_proof(&leaf, &found.proof, &root));
+            }
+            last
+        };
+
+        settle_as_account(&pool, Some(&open), 101, "own");
+        assert_adds_up(0);
+        let first_range = assert_anchored("tx-1");
+
+        sponsor(&pool, Some(600));
+        settle_as_account(&pool, Some(&open), 333, "r1");
+        settle_as_account(&pool, Some(&limited), 60, "r2");
+        settle_as_account(&pool, Some(&open), 500, "r3");
+        assert_eq!(account_balance_credits(&pool, "acc"), 399);
+        // 333, the key's 50 and the last 116: all that the ceiling of 600
+        // left after the 101 of the same day.
+        assert_adds_up(499);
+        assert!(assert_anchored("tx-2") > first_range);
     }
 
     #[test]

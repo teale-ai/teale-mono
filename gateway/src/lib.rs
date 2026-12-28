@@ -27,4 +27,5 @@ pub mod router;
 pub mod scheduler;
 pub mod shadow;
 pub mod solana;
+pub mod sponsorships;
 pub mod state;

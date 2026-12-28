@@ -1,8 +1,9 @@
 //! Admin-only endpoints.
 //!
-//! Operator endpoints for credit top-ups and share-key maintenance. Gated by a **static** bearer (from
-//! `GATEWAY_TOKENS` env). Device and share-key bearers are rejected so
-//! user-scoped tokens can never mint.
+//! Operator endpoints for credit top-ups, sponsored accounts and share-key
+//! maintenance. Gated by a **static** bearer (from `GATEWAY_TOKENS` env).
+//! Device and share-key bearers are rejected so user-scoped tokens can never
+//! mint.
 
 use axum::{extract::State, Extension, Json};
 use serde::{Deserialize, Serialize};
@@ -12,6 +13,7 @@ use crate::db::DbPool;
 use crate::error::GatewayError;
 use crate::ledger;
 use crate::solana;
+use crate::sponsorships::{self, AccountName, Sponsorship, SponsorshipError};
 use crate::state::AppState;
 
 pub(crate) fn require_static(principal: &AuthPrincipal) -> Result<(), GatewayError> {
@@ -75,6 +77,84 @@ pub async fn mint(
         minted_credits: req.amount,
         balance_credits: balance,
     }))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SetSponsorshipReq {
+    /// The account, by its id or by its email: exactly one of the two.
+    #[serde(default)]
+    pub account_user_id: Option<String>,
+    #[serde(default)]
+    pub email: Option<String>,
+    /// Credits the account may spend in any 24 hours (1 credit = $0.000001).
+    /// `null` lifts the sponsorship; the field cannot be left out, so that a
+    /// forgotten ceiling is refused and not taken for a lift.
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub daily_ceiling_credits: Option<i64>,
+    /// Why, and for whom. Kept with the change; must not be empty.
+    #[serde(default)]
+    pub note: String,
+}
+
+/// POST /v1/admin/sponsorships — sponsor an existing account up to a daily
+/// ceiling, or lift its sponsorship. Every call that is not refused leaves a
+/// row (see `sponsorships`).
+pub async fn set_sponsorship(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Json(req): Json<SetSponsorshipReq>,
+) -> Result<Json<Sponsorship>, GatewayError> {
+    require_static(&principal)?;
+    let account = match (&req.account_user_id, &req.email) {
+        (Some(id), None) => AccountName::Id(id),
+        (None, Some(email)) => AccountName::Email(email),
+        _ => {
+            return Err(GatewayError::BadRequest(
+                "name the account by accountUserId or by email, not both".into(),
+            ))
+        }
+    };
+    let pool = require_pool(&state)?;
+    let sponsorship = sponsorships::set(pool, account, req.daily_ceiling_credits, &req.note)
+        .map_err(map_sponsorship_error)?;
+    tracing::info!(
+        account_user_id = %sponsorship.account_user_id,
+        daily_ceiling_credits = ?sponsorship.daily_ceiling_credits,
+        note = %sponsorship.note,
+        "admin changed account sponsorship"
+    );
+    Ok(Json(sponsorship))
+}
+
+fn map_sponsorship_error(err: SponsorshipError) -> GatewayError {
+    match err {
+        SponsorshipError::InvalidCeiling | SponsorshipError::EmptyNote => {
+            GatewayError::BadRequest(err.to_string())
+        }
+        SponsorshipError::AccountNotFound => GatewayError::NotFound(err.to_string()),
+        SponsorshipError::AmbiguousEmail => GatewayError::Conflict(err.to_string()),
+        SponsorshipError::Db(e) => GatewayError::Other(anyhow::anyhow!("sponsorships: {}", e)),
+    }
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SponsorshipsRes {
+    pub sponsorships: Vec<Sponsorship>,
+}
+
+/// GET /v1/admin/sponsorships — the accounts sponsored now, each with its
+/// ceiling, note, set time and the last 24 hours' spend.
+pub async fn list_sponsorships(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+) -> Result<Json<SponsorshipsRes>, GatewayError> {
+    require_static(&principal)?;
+    let pool = require_pool(&state)?;
+    let sponsorships = sponsorships::list(pool)
+        .map_err(|e| GatewayError::Other(anyhow::anyhow!("sponsorships: {}", e)))?;
+    Ok(Json(SponsorshipsRes { sponsorships }))
 }
 
 #[derive(Debug, Serialize)]
@@ -244,6 +324,7 @@ mod tests {
     use std::sync::Arc;
 
     use axum::Extension;
+    use serde_json::json;
     use tokio::sync::broadcast;
 
     use crate::auth::TokenTable;
@@ -323,6 +404,203 @@ mod tests {
         .unwrap();
         assert_eq!(report.keys_closed, 1);
         assert_eq!(report.credits_refunded, 50);
+    }
+
+    fn as_principal(kind: PrincipalKind) -> Extension<AuthPrincipal> {
+        Extension(AuthPrincipal { kind })
+    }
+
+    fn operator() -> Extension<AuthPrincipal> {
+        as_principal(PrincipalKind::Static {
+            scope: "admin".into(),
+        })
+    }
+
+    /// A state with one account: id "acc", email site@example.com, no credit.
+    fn state_with_account() -> AppState {
+        let state = test_state();
+        state
+            .db
+            .as_ref()
+            .unwrap()
+            .lock()
+            .execute(
+                "INSERT INTO account_wallets (account_user_id, email, created_at, updated_at)
+                 VALUES ('acc', 'site@example.com', 1, 1)",
+                [],
+            )
+            .unwrap();
+        state
+    }
+
+    fn count(state: &AppState, table: &str) -> i64 {
+        let conn = state.db.as_ref().unwrap().lock();
+        conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
+            .unwrap()
+    }
+
+    /// `body` read as the route reads it, then the call.
+    async fn post_sponsorship(
+        state: &AppState,
+        principal: Extension<AuthPrincipal>,
+        body: serde_json::Value,
+    ) -> Result<serde_json::Value, GatewayError> {
+        let req = serde_json::from_value(body).expect("a body the route accepts");
+        let Json(res) = set_sponsorship(State(state.clone()), principal, Json(req)).await?;
+        Ok(serde_json::to_value(res).unwrap())
+    }
+
+    async fn listed(state: &AppState) -> serde_json::Value {
+        let Json(res) = list_sponsorships(State(state.clone()), operator())
+            .await
+            .unwrap();
+        serde_json::to_value(res).unwrap()
+    }
+
+    #[tokio::test]
+    async fn sponsorship_is_set_listed_and_lifted_by_the_same_call() {
+        let state = state_with_account();
+        let by_email = json!({
+            "email": "Site@Example.com", "dailyCeilingCredits": 10_000_000, "note": "public page",
+        });
+        let set = post_sponsorship(&state, operator(), by_email)
+            .await
+            .unwrap();
+        let set_at = set["setAt"].as_i64().unwrap();
+        assert!(set_at > 0);
+        let expected = json!({
+            "accountUserId": "acc",
+            "email": "site@example.com",
+            "dailyCeilingCredits": 10_000_000,
+            "note": "public page",
+            "setAt": set_at,
+            "spentLast24hCredits": 0,
+        });
+        assert_eq!(set, expected);
+        assert_eq!(listed(&state).await, json!({ "sponsorships": [expected] }));
+
+        let by_id = json!({
+            "accountUserId": "acc", "dailyCeilingCredits": null, "note": "page is gone",
+        });
+        let lifted = post_sponsorship(&state, operator(), by_id).await.unwrap();
+        assert_eq!(lifted["dailyCeilingCredits"], serde_json::Value::Null);
+        assert_eq!(listed(&state).await, json!({ "sponsorships": [] }));
+        assert_eq!(count(&state, "account_sponsorships"), 2);
+    }
+
+    #[tokio::test]
+    async fn sponsorship_calls_refuse_every_user_token() {
+        let state = state_with_account();
+        for kind in [
+            PrincipalKind::Device {
+                device_id: "dev".into(),
+            },
+            PrincipalKind::Share {
+                issuer_device_id: "dev".into(),
+                key_id: "share".into(),
+                budget_remaining: 1,
+            },
+            PrincipalKind::ApiKey {
+                key_id: "key".into(),
+                account_user_id: "acc".into(),
+                role: crate::api_keys::ApiKeyRole::Provisioning,
+                credit_limit: None,
+                usage_credits: 0,
+            },
+            PrincipalKind::AccountSession {
+                account_user_id: "acc".into(),
+                session_id: "session".into(),
+            },
+        ] {
+            let body = json!({ "accountUserId": "acc", "dailyCeilingCredits": 5, "note": "me" });
+            let err = post_sponsorship(&state, as_principal(kind.clone()), body)
+                .await
+                .unwrap_err();
+            assert!(matches!(err, GatewayError::Forbidden(_)), "{kind:?}");
+            let err = list_sponsorships(State(state.clone()), as_principal(kind.clone()))
+                .await
+                .unwrap_err();
+            assert!(matches!(err, GatewayError::Forbidden(_)), "{kind:?}");
+        }
+        assert_eq!(count(&state, "account_sponsorships"), 0);
+    }
+
+    #[tokio::test]
+    async fn sponsor_unknown_unicode_account_is_not_found() {
+        let state = state_with_account();
+        let body = json!({ "accountUserId": "Frédéric", "dailyCeilingCredits": 5, "note": "n" });
+        let err = post_sponsorship(&state, operator(), body)
+            .await
+            .unwrap_err();
+        assert_eq!(err.status().as_u16(), 404);
+        assert_eq!(count(&state, "account_sponsorships"), 0);
+        assert_eq!(count(&state, "account_wallets"), 1);
+    }
+
+    #[tokio::test]
+    async fn sponsorship_refusals_carry_their_status_and_write_nothing() {
+        let state = state_with_account();
+        for (status, body) in [
+            // An account nobody has, by id and by email, set or lifted.
+            (
+                404,
+                json!({ "accountUserId": "acd", "dailyCeilingCredits": 5, "note": "n" }),
+            ),
+            (
+                404,
+                json!({ "email": "sit@example.com", "dailyCeilingCredits": 5, "note": "n" }),
+            ),
+            (
+                404,
+                json!({ "accountUserId": "acd", "dailyCeilingCredits": null, "note": "n" }),
+            ),
+            // No note, or a blank one.
+            (
+                400,
+                json!({ "accountUserId": "acc", "dailyCeilingCredits": 5 }),
+            ),
+            (
+                400,
+                json!({ "accountUserId": "acc", "dailyCeilingCredits": 5, "note": " " }),
+            ),
+            (
+                400,
+                json!({ "accountUserId": "acc", "dailyCeilingCredits": null, "note": "" }),
+            ),
+            // A ceiling that is not above zero.
+            (
+                400,
+                json!({ "accountUserId": "acc", "dailyCeilingCredits": 0, "note": "n" }),
+            ),
+            (
+                400,
+                json!({ "accountUserId": "acc", "dailyCeilingCredits": -5, "note": "n" }),
+            ),
+            // No account, or two names for one.
+            (400, json!({ "dailyCeilingCredits": 5, "note": "n" })),
+            (
+                400,
+                json!({
+                    "accountUserId": "acc", "email": "site@example.com",
+                    "dailyCeilingCredits": 5, "note": "n",
+                }),
+            ),
+        ] {
+            let err = post_sponsorship(&state, operator(), body.clone())
+                .await
+                .unwrap_err();
+            assert_eq!(err.status().as_u16(), status, "{body}: {err}");
+        }
+        // Left out or misspelt, a ceiling is refused before the call.
+        for body in [
+            json!({ "accountUserId": "acc", "note": "n" }),
+            json!({ "accountUserId": "acc", "dailyCeiling": 5, "note": "n" }),
+            json!({ "accountUserId": "acc", "dailyCeilingCredits": 1.5, "note": "n" }),
+        ] {
+            assert!(serde_json::from_value::<SetSponsorshipReq>(body).is_err());
+        }
+        assert_eq!(count(&state, "account_sponsorships"), 0);
+        assert_eq!(count(&state, "account_wallets"), 1);
     }
 
     #[tokio::test]
