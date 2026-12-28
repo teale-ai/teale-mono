@@ -731,6 +731,28 @@ const MIGRATIONS: &[&str] = &[
     CREATE INDEX IF NOT EXISTS idx_node_bench_records_node_ts
         ON node_bench_records(node_id, ts);
     "#,
+    // account_sponsorships.sql — accounts whose fleet spend Teale pays for,
+    // up to a daily ceiling (see sponsorships.rs). Append-only: every set and
+    // every lift is a row, the newest one per account is its state, and a
+    // NULL ceiling is a lift. The index on account_ledger answers what an
+    // account spent in the last 24 hours, asked twice per sponsored request,
+    // without reading the rows themselves.
+    r#"
+    CREATE TABLE IF NOT EXISTS account_sponsorships (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        account_user_id TEXT NOT NULL,
+        daily_ceiling_credits INTEGER CHECK(daily_ceiling_credits > 0),
+        note TEXT NOT NULL CHECK(note != ''),
+        set_at INTEGER NOT NULL,
+        FOREIGN KEY (account_user_id) REFERENCES account_wallets(account_user_id) ON DELETE CASCADE
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_account_sponsorships_account
+        ON account_sponsorships(account_user_id, id DESC);
+    CREATE INDEX IF NOT EXISTS idx_account_ledger_spent
+        ON account_ledger(account_user_id, timestamp, amount)
+        WHERE type = 'SPENT' AND asset = 'credits';
+    "#,
 ];
 
 pub fn open<P: AsRef<Path>>(path: P) -> anyhow::Result<DbPool> {
@@ -884,6 +906,65 @@ mod tests {
         };
         assert_eq!(count("node_bench_records"), 0);
         assert_eq!(count("ledger"), 1);
+    }
+
+    /// A database from before sponsorships gains the table on its next open;
+    /// the open after that changes neither the schema nor a row.
+    #[test]
+    fn existing_database_gains_account_sponsorships_once() {
+        let tmp = TempDb::new("sponsorships");
+        let before = MIGRATIONS
+            .iter()
+            .position(|sql| sql.contains("TABLE IF NOT EXISTS account_sponsorships"))
+            .unwrap();
+        {
+            let conn = Connection::open(&tmp.0).unwrap();
+            for sql in &MIGRATIONS[..before] {
+                conn.execute_batch(sql).unwrap();
+            }
+            conn.execute_batch(&format!(
+                "PRAGMA user_version = {before};
+                 INSERT INTO account_wallets (account_user_id, balance_credits, created_at, updated_at)
+                 VALUES ('acc', 7, 1, 1);"
+            ))
+            .unwrap();
+        }
+        let contents = |pool: &DbPool| -> Vec<String> {
+            let conn = pool.lock();
+            let read = |sql: &str| -> Vec<String> {
+                let mut stmt = conn.prepare(sql).unwrap();
+                let rows = stmt.query_map([], |r| r.get(0)).unwrap();
+                rows.collect::<Result<_, _>>().unwrap()
+            };
+            let mut all = read("SELECT COALESCE(sql, name) FROM sqlite_schema ORDER BY name");
+            all.extend(read(
+                "SELECT account_user_id || balance_credits || updated_at FROM account_wallets",
+            ));
+            all.extend(read(
+                "SELECT id || account_user_id || daily_ceiling_credits || note || set_at
+                 FROM account_sponsorships",
+            ));
+            all
+        };
+
+        let first = {
+            let pool = open(&tmp.0).unwrap();
+            assert_eq!(snapshot(&pool).2, MIGRATIONS.len() as i64);
+            pool.lock()
+                .execute(
+                    "INSERT INTO account_sponsorships
+                        (account_user_id, daily_ceiling_credits, note, set_at)
+                     VALUES ('acc', 5, 'n', 9)",
+                    [],
+                )
+                .unwrap();
+            contents(&pool)
+        };
+        assert!(first.contains(&"acc71".to_string()));
+        assert!(first.contains(&"1acc5n9".to_string()));
+        let pool = open(&tmp.0).unwrap();
+        assert_eq!(snapshot(&pool).2, MIGRATIONS.len() as i64);
+        assert_eq!(contents(&pool), first);
     }
 
     /// The production open path (file-backed, WAL, foreign keys on, migrations,

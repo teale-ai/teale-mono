@@ -39,6 +39,7 @@ use crate::error::GatewayError;
 use crate::ledger;
 use crate::metrics;
 use crate::relay_client::{PendingSession, SessionEvent, SESSION_CHANNEL_CAPACITY};
+use crate::sponsorships;
 use crate::state::AppState;
 
 /// Completion budget assumed when the client omits `max_tokens`, for the
@@ -534,6 +535,8 @@ pub(crate) fn prepare_chat_request_excluding(
         //   Share-key (funded=1) → pre-funded pool remainder.
         //   Share-key (funded=0, legacy) → min(pool remainder, issuer wallet).
         //     (Old semantics where the pool was just a cap on issuer spend.)
+        //   Account → min(wallet balance, key's remaining limit); a sponsored
+        //     account's daily ceiling stands in for its balance.
         let effective_budget = match consumer_p {
             ledger::ConsumerPrincipal::Share {
                 key_id,
@@ -553,12 +556,13 @@ pub(crate) fn prepare_chat_request_excluding(
                 account_user_id,
                 api_key_id,
             } => {
-                let account_balance = ledger::account_balance_credits(pool, account_user_id);
+                let account_budget = sponsorships::remaining(pool, account_user_id)
+                    .unwrap_or_else(|| ledger::account_balance_credits(pool, account_user_id));
                 let key_remaining = api_key_id
                     .as_deref()
                     .and_then(|k| ledger::api_key_remaining_limit(pool, k))
                     .unwrap_or(i64::MAX);
-                account_balance.min(key_remaining)
+                account_budget.min(key_remaining)
             }
         };
 
@@ -2776,6 +2780,7 @@ mod tests {
 
     use crate::auth::TokenTable;
     use crate::config::{Config, PerModelFloor, RelayConfig, ReliabilityConfig, SchedulerConfig};
+    use crate::db::DbPool;
     use crate::model_metrics::ModelMetricsTracker;
     use crate::registry::Registry;
     use crate::scheduler::Scheduler;
@@ -4700,6 +4705,141 @@ pricing_completion: "0.00000050"
         assert_eq!(prepared.requested_max_tokens, Some(384_000));
         assert_eq!(prepared.required_ctx, prepared.prompt_tokens + 384_000);
         assert!(prepared_is_heavy(&state, &prepared));
+    }
+
+    /// An account with an empty wallet, one API key (limited to `key_limit`
+    /// credits) and a device that serves `model`.
+    fn account_key_state(
+        model: &CatalogModel,
+        key_limit: Option<i64>,
+    ) -> (AppState, DbPool, AuthPrincipal) {
+        let state = funded_state(model, "own-device", 1);
+        let pool = state.db.clone().unwrap();
+        ledger::link_device_to_account(&pool, "own-device", "acc", &Default::default()).unwrap();
+        let params = crate::api_keys::CreateApiKeyParams {
+            credit_limit: key_limit,
+            ..Default::default()
+        };
+        let key = crate::api_keys::create_api_key(&pool, "acc", params).unwrap();
+        let principal = AuthPrincipal {
+            kind: PrincipalKind::ApiKey {
+                key_id: key.public.key_id,
+                account_user_id: "acc".into(),
+                role: crate::api_keys::ApiKeyRole::Live,
+                credit_limit: key_limit,
+                usage_credits: 0,
+            },
+        };
+        (state, pool, principal)
+    }
+
+    fn sponsor(pool: &DbPool, ceiling: Option<i64>) {
+        sponsorships::set(pool, sponsorships::AccountName::Id("acc"), ceiling, "test").unwrap();
+    }
+
+    /// The completion cap the pre-flight forwards, or the answer it refuses
+    /// the request with.
+    fn preflight(
+        state: &AppState,
+        principal: &AuthPrincipal,
+        model: &CatalogModel,
+    ) -> Result<u64, String> {
+        prepare_chat_request(state, &HeaderMap::new(), principal, body_for(model, None))
+            .map(|prepared| {
+                prepared.req_body["max_tokens"]
+                    .as_u64()
+                    .expect("a budget cap")
+            })
+            .map_err(|e| format!("{} {} {e}", e.status().as_u16(), e.code()))
+    }
+
+    #[tokio::test]
+    async fn sponsored_account_is_checked_against_its_ceiling_not_its_balance() {
+        let model = huge_ceiling_model();
+        // What wallets of these sizes may ask for.
+        let with_balance = |credits| {
+            let state = funded_state(&model, "dev", credits);
+            preflight(&state, &device_principal("dev"), &model).unwrap()
+        };
+        let (state, pool, principal) = account_key_state(&model, None);
+        let check = || preflight(&state, &principal, &model);
+        let empty_wallet = check().unwrap_err();
+        assert!(
+            empty_wallet.starts_with("402 insufficient_credits insufficient credits: balance 0,"),
+            "{empty_wallet}"
+        );
+
+        sponsor(&pool, Some(10_000));
+        assert_eq!(check(), Ok(with_balance(10_000)));
+        let consumer = consumer_principal(&principal).unwrap();
+        let spend = |cost, request_id: &str| {
+            ledger::settle_request(&pool, &consumer, Some("node-a"), &[], cost, request_id, "m")
+                .unwrap()
+        };
+        spend(4_000, "r1");
+        assert_eq!(check(), Ok(with_balance(6_000)));
+        spend(6_000, "r2");
+        assert_eq!(check().unwrap_err(), empty_wallet);
+
+        // Its own credit does not carry a sponsored account past the ceiling;
+        // lifted, it is an ordinary account at the next request.
+        ledger::record_account_bonus(&pool, "acc", 3_000, None, "own").unwrap();
+        assert_eq!(check().unwrap_err(), empty_wallet);
+        sponsor(&pool, None);
+        assert_eq!(check(), Ok(with_balance(3_000)));
+        spend(3_000, "r3");
+        assert_eq!(check().unwrap_err(), empty_wallet);
+    }
+
+    #[tokio::test]
+    async fn sponsored_account_is_still_held_to_the_keys_own_limit() {
+        let model = huge_ceiling_model();
+        let (state, pool, principal) = account_key_state(&model, Some(2_000));
+        sponsor(&pool, Some(1_000_000_000));
+        let capped = preflight(&state, &principal, &model).unwrap();
+        let wallet = funded_state(&model, "dev", 2_000);
+        assert_eq!(
+            Ok(capped),
+            preflight(&wallet, &device_principal("dev"), &model)
+        );
+
+        let consumer = consumer_principal(&principal).unwrap();
+        ledger::settle_request(&pool, &consumer, Some("node-a"), &[], 9_000, "r1", "m").unwrap();
+        let refused = preflight(&state, &principal, &model).unwrap_err();
+        assert!(refused.starts_with("402 insufficient_credits"), "{refused}");
+        assert_eq!(ledger::account_balance_credits(&pool, "acc"), 0);
+    }
+
+    /// Both requests pass the pre-flight on the same last credits; what they
+    /// settle together is the ceiling, not a credit more.
+    #[tokio::test]
+    async fn sponsored_requests_that_share_the_last_credits_settle_within_the_ceiling() {
+        let model = huge_ceiling_model();
+        let (state, pool, principal) = account_key_state(&model, None);
+        sponsor(&pool, Some(1_000));
+        let prepare = || {
+            prepare_chat_request(
+                &state,
+                &HeaderMap::new(),
+                &principal,
+                body_for(&model, None),
+            )
+            .expect("the ceiling still allows this request")
+        };
+        let (first, second) = (prepare(), prepare());
+        for prepared in [first, second] {
+            let billed = BillableUsage {
+                prompt_tokens: 0,
+                completion_tokens: 1_200, // 600 credits
+            };
+            let consumer = prepared.consumer.as_ref().unwrap();
+            settle_completed(&state, consumer, "node-a", &prepared.catalog_model, billed);
+        }
+        assert_eq!(sponsorships::remaining(&pool, "acc"), Some(0));
+        let spent = ledger::credits_snapshot(&pool, "acc").unwrap();
+        assert_eq!(spent.total_usage_credits, 1_000);
+        assert_eq!(spent.balance_credits, 0);
+        assert_eq!(ledger::get_balance(&pool, "node-a").balance_credits, 700);
     }
 
     #[test]
