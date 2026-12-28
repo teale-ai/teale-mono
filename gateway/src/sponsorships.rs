@@ -130,14 +130,11 @@ pub fn list(pool: &DbPool) -> anyhow::Result<Vec<Sponsorship>> {
     Ok(sponsorships)
 }
 
-/// `remaining_locked` for the pre-flight check. A failed read counts as not
-/// sponsored: the request then meets the wallet's balance.
-pub fn remaining(pool: &DbPool, account_user_id: &str) -> Option<i64> {
-    let conn = pool.lock();
-    remaining_locked(&conn, account_user_id, unix_now()).unwrap_or_else(|e| {
-        tracing::warn!("sponsorship read failed: {}", e);
-        None
-    })
+/// The unclamped account remainder for tests. A failed read must never
+/// be mistaken for the absence of a sponsorship.
+#[cfg(test)]
+pub(crate) fn remaining(pool: &DbPool, account_user_id: &str) -> Option<i64> {
+    remaining_locked(&pool.lock(), account_user_id, unix_now()).unwrap()
 }
 
 /// What the ceiling of a sponsored account still allows at `now`: the ceiling

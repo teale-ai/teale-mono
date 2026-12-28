@@ -526,6 +526,18 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn sponsor_unknown_unicode_account_is_not_found() {
+        let state = state_with_account();
+        let body = json!({ "accountUserId": "Frédéric", "dailyCeilingCredits": 5, "note": "n" });
+        let err = post_sponsorship(&state, operator(), body)
+            .await
+            .unwrap_err();
+        assert_eq!(err.status().as_u16(), 404);
+        assert_eq!(count(&state, "account_sponsorships"), 0);
+        assert_eq!(count(&state, "account_wallets"), 1);
+    }
+
+    #[tokio::test]
     async fn sponsorship_refusals_carry_their_status_and_write_nothing() {
         let state = state_with_account();
         for (status, body) in [

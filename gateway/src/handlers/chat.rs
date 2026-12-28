@@ -39,7 +39,6 @@ use crate::error::GatewayError;
 use crate::ledger;
 use crate::metrics;
 use crate::relay_client::{PendingSession, SessionEvent, SESSION_CHANNEL_CAPACITY};
-use crate::sponsorships;
 use crate::state::AppState;
 
 /// Completion budget assumed when the client omits `max_tokens`, for the
@@ -556,13 +555,18 @@ pub(crate) fn prepare_chat_request_excluding(
                 account_user_id,
                 api_key_id,
             } => {
-                let account_budget = sponsorships::remaining(pool, account_user_id)
-                    .unwrap_or_else(|| ledger::account_balance_credits(pool, account_user_id));
-                let key_remaining = api_key_id
-                    .as_deref()
-                    .and_then(|k| ledger::api_key_remaining_limit(pool, k))
-                    .unwrap_or(i64::MAX);
-                account_budget.min(key_remaining)
+                let conn = pool.lock();
+                ledger::account_budget_locked(
+                    &conn,
+                    account_user_id,
+                    api_key_id.as_deref(),
+                    crate::db::unix_now(),
+                )
+                .map_err(|e| {
+                    tracing::warn!("account budget read failed: {}", e);
+                    anyhow::anyhow!("account budget unavailable")
+                })?
+                .available
             }
         };
 
@@ -2784,6 +2788,7 @@ mod tests {
     use crate::model_metrics::ModelMetricsTracker;
     use crate::registry::Registry;
     use crate::scheduler::Scheduler;
+    use crate::sponsorships;
     use crate::state::{AppState, ShareKeyIssuers};
 
     fn kimi_like() -> CatalogModel {
@@ -4808,6 +4813,24 @@ pricing_completion: "0.00000050"
         let refused = preflight(&state, &principal, &model).unwrap_err();
         assert!(refused.starts_with("402 insufficient_credits"), "{refused}");
         assert_eq!(ledger::account_balance_credits(&pool, "acc"), 0);
+    }
+
+    #[tokio::test]
+    async fn sponsor_preflight_requires_a_readable_ceiling_and_key_limit() {
+        let model = huge_ceiling_model();
+        for table in ["account_sponsorships", "api_keys"] {
+            let (state, pool, principal) = account_key_state(&model, Some(2_000));
+            ledger::record_account_bonus(&pool, "acc", 3_000, None, "own").unwrap();
+            sponsor(&pool, Some(10_000));
+            pool.lock()
+                .execute_batch(&format!("ALTER TABLE {table} RENAME TO unavailable"))
+                .unwrap();
+            let result = preflight(&state, &principal, &model);
+            assert!(
+                matches!(&result, Err(e) if e.starts_with("500 ")),
+                "{table}: {result:?}"
+            );
+        }
     }
 
     /// Both requests pass the pre-flight on the same last credits; what they

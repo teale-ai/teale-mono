@@ -2505,7 +2505,9 @@ pub fn normalize_account_user_id(value: &str) -> String {
     // email-derived ids: the address is case-insensitive per RFC 5321 and
     // our normalize_account_email already lowercases it - keep the id form
     // canonical too so "EMAIL:Taylor@Hou.vc" can never fork an account.
-    if v.len() > 6 && v[..6].eq_ignore_ascii_case("email:") {
+    if v.get(..6)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("email:"))
+    {
         return format!("email:{}", v[6..].to_lowercase());
     }
     v.to_string()
@@ -2744,7 +2746,10 @@ pub fn account_user_id_for_device(pool: &DbPool, device_id: &str) -> Option<Stri
 }
 
 pub fn account_balance_credits(pool: &DbPool, account_user_id: &str) -> i64 {
-    let conn = pool.lock();
+    account_balance_credits_locked(&pool.lock(), account_user_id)
+}
+
+fn account_balance_credits_locked(conn: &rusqlite::Connection, account_user_id: &str) -> i64 {
     conn.query_row(
         "SELECT balance_credits FROM account_wallets WHERE account_user_id = ?",
         [account_user_id],
@@ -2886,16 +2891,51 @@ pub fn transfer_from_account_wallet_for_account(
 /// Remaining credit limit for an API key (`limit - usage_credits`). Returns
 /// `None` if the key has no limit set or doesn't exist.
 pub fn api_key_remaining_limit(pool: &DbPool, key_id: &str) -> Option<i64> {
-    let conn = pool.lock();
-    let row = conn
-        .query_row(
-            "SELECT credit_limit, usage_credits FROM api_keys WHERE key_id = ?",
-            [key_id],
-            |r| Ok((r.get::<_, Option<i64>>(0)?, r.get::<_, i64>(1)?)),
-        )
-        .ok()?;
-    let (limit_opt, usage) = row;
-    limit_opt.map(|limit| (limit - usage).max(0))
+    api_key_remaining_limit_locked(&pool.lock(), key_id)
+        .ok()
+        .flatten()
+}
+
+fn api_key_remaining_limit_locked(
+    conn: &rusqlite::Connection,
+    key_id: &str,
+) -> rusqlite::Result<Option<i64>> {
+    let (limit, usage) = conn.query_row(
+        "SELECT credit_limit, usage_credits FROM api_keys WHERE key_id = ?",
+        [key_id],
+        |r| Ok((r.get::<_, Option<i64>>(0)?, r.get::<_, i64>(1)?)),
+    )?;
+    Ok(limit.map(|limit| (limit - usage).max(0)))
+}
+
+pub(crate) struct AccountBudget {
+    pub(crate) available: i64,
+    sponsored: bool,
+}
+
+/// Use the same calculation at admission and settlement. A sponsorship or
+/// sponsored key lookup failure leaves the budget unknown.
+pub(crate) fn account_budget_locked(
+    conn: &rusqlite::Connection,
+    account_user_id: &str,
+    key_id: Option<&str>,
+    now: i64,
+) -> rusqlite::Result<AccountBudget> {
+    let ceiling = sponsorships::remaining_locked(conn, account_user_id, now)?;
+    let mut available =
+        ceiling.unwrap_or_else(|| account_balance_credits_locked(conn, account_user_id));
+    if let Some(id) = key_id {
+        match api_key_remaining_limit_locked(conn, id) {
+            Ok(Some(limit)) => available = available.min(limit),
+            Err(e) if ceiling.is_some() => return Err(e),
+            // Keep the existing ordinary-account fallback on a key read error.
+            Ok(None) | Err(_) => {}
+        }
+    }
+    Ok(AccountBudget {
+        available,
+        sponsored: ceiling.is_some(),
+    })
 }
 
 /// Snapshot of an account's spendable credits for the OpenRouter-style
@@ -4827,32 +4867,8 @@ fn settle_request_account(
     let now = unix_now();
     let tx = conn.transaction()?;
 
-    let bal: i64 = tx
-        .query_row(
-            "SELECT balance_credits FROM account_wallets WHERE account_user_id = ?",
-            [account_user_id],
-            |r| r.get(0),
-        )
-        .unwrap_or(0);
-    let sponsored = sponsorships::remaining_locked(&tx, account_user_id, now)?;
-    let mut effective_cost = cost.min(sponsored.unwrap_or(bal).max(0));
-
-    // Per-key credit-limit clamp. The limit is a lifetime cap on usage_credits
-    // for this key; the pre-flight clamp in chat.rs already accounts for it,
-    // but we re-check under lock to defeat concurrent-request edge cases.
-    if let Some(key_id) = api_key_id {
-        let (current_usage, credit_limit): (i64, Option<i64>) = tx
-            .query_row(
-                "SELECT usage_credits, credit_limit FROM api_keys WHERE key_id = ?",
-                [key_id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .unwrap_or((0, None));
-        if let Some(limit) = credit_limit {
-            let remaining = (limit - current_usage).max(0);
-            effective_cost = effective_cost.min(remaining);
-        }
-    }
+    let budget = account_budget_locked(&tx, account_user_id, api_key_id, now)?;
+    let effective_cost = cost.min(budget.available.max(0));
     let shortfall = cost - effective_cost;
 
     let direct_earn = effective_cost * 70 / 100;
@@ -4884,7 +4900,16 @@ fn settle_request_account(
 
     // Created and spent in this one transaction: the sponsored account's
     // balance is the same before and after.
-    if sponsored.is_some() && effective_cost > 0 {
+    if budget.sponsored && effective_cost > 0 {
+        // The grant helper floors the pool at zero. Record only the extra
+        // issuance needed for this request, then debit the full grant as
+        // usual. No extra balance stays in the pool for other uses.
+        tx.execute(
+            "UPDATE mint_pool
+             SET total_minted = total_minted + (?1 - remaining), remaining = ?1
+             WHERE id = 1 AND remaining < ?1",
+            [effective_cost],
+        )?;
         credit_account_wallet_tx(
             &tx,
             account_user_id,
@@ -8734,6 +8759,53 @@ mint_pool | 1000000000 | 999999000
         assert_eq!(account_balance_credits(&pool, "acc"), 40);
         assert_eq!(account_rows(&pool, "SPONSOR_MINT"), []);
         assert_eq!(sponsorships::remaining(&pool, "acc"), Some(1_000));
+    }
+
+    #[test]
+    fn sponsor_supply_counts_credits_beyond_the_last_pool_balance() {
+        let (pool, key, _) = account_with_keys(0);
+        let seed = crate::db::INITIAL_MINT_POOL;
+        admin_mint(&pool, "own-device", seed - 10, "grant").unwrap();
+        sponsor(&pool, Some(100));
+
+        // Cross zero, then settle again with the pool already empty.
+        for (request, paid) in [("r1", 60), ("r2", 100)] {
+            settle_as_account(&pool, Some(&key), 60, request);
+            let snapshot = mint_pool_snapshot(&pool).unwrap();
+            let owed = solvency_liabilities(&pool).unwrap();
+            let ops = get_balance(&pool, "__ops__").balance_credits;
+            let wallets = owed.account_credits + owed.device_credits + ops;
+            assert_eq!(wallets, seed - 10 + paid);
+            assert_eq!(snapshot.remaining, 0);
+            assert_eq!(snapshot.total_minted - snapshot.remaining, wallets);
+        }
+    }
+
+    #[test]
+    fn sponsor_settlement_rolls_back_if_a_late_payout_fails() {
+        let (pool, key, _) = account_with_keys(70);
+        sponsor(&pool, Some(100));
+        let before = credit_state(&pool);
+        pool.lock()
+            .execute_batch(
+                "CREATE TEMP TRIGGER fail_payout BEFORE INSERT ON ledger
+                 WHEN NEW.type = 'OPS_FEE'
+                 BEGIN SELECT RAISE(ABORT, 'payout unavailable'); END;",
+            )
+            .unwrap();
+        let err = settle_request_account(
+            &pool,
+            "acc",
+            Some(&key),
+            Some("supplier"),
+            &["peer".into()],
+            100,
+            "r1",
+            "model-a",
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("payout unavailable"));
+        assert_eq!(credit_state(&pool), before);
     }
 
     /// The three views that audit the ledger still add up: every credit out
