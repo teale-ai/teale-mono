@@ -18,6 +18,7 @@ pub mod messages;
 pub mod metrics;
 pub mod models;
 pub mod network;
+pub mod node_bench;
 pub mod pins;
 pub mod privacy;
 pub mod providers_public;

@@ -701,6 +701,36 @@ const MIGRATIONS: &[&str] = &[
      WHERE pin_id = '49251acb-e669-4a1b-808f-994c96aacb07'
        AND name = 'teale-internal';
     "#,
+    // node_bench_records.sql — one row per request the operator's node-bench
+    // route dispatched, whatever its outcome (see node_bench_record.rs). No
+    // prompt or answer text, no error message, no bearer. Nothing prunes it.
+    r#"
+    CREATE TABLE IF NOT EXISTS node_bench_records (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        ts INTEGER NOT NULL,
+        run TEXT NOT NULL,
+        seq INTEGER,
+        node_id TEXT NOT NULL,
+        model_id TEXT NOT NULL,
+        relay_request_id TEXT NOT NULL,
+        backend_response_id TEXT,
+        outcome TEXT NOT NULL,
+        error_code TEXT,
+        backend_prompt_tokens INTEGER,
+        backend_completion_tokens INTEGER,
+        chunks INTEGER NOT NULL,
+        output_chunks INTEGER NOT NULL,
+        node_reported_tokens INTEGER,
+        output_bytes INTEGER NOT NULL,
+        max_tokens INTEGER NOT NULL,
+        first_chunk_ms INTEGER,
+        first_output_ms INTEGER,
+        total_ms INTEGER NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_node_bench_records_node_ts
+        ON node_bench_records(node_id, ts);
+    "#,
 ];
 
 pub fn open<P: AsRef<Path>>(path: P) -> anyhow::Result<DbPool> {
@@ -822,6 +852,38 @@ mod tests {
             })
             .unwrap();
         (journal, foreign_keys, version, remaining)
+    }
+
+    /// A database from before the node-bench records gains the table on its
+    /// next open, and keeps its rows.
+    #[test]
+    fn existing_database_gains_node_bench_records_on_open() {
+        let tmp = TempDb::new("node-bench");
+        let before = MIGRATIONS
+            .iter()
+            .position(|sql| sql.contains("TABLE IF NOT EXISTS node_bench_records"))
+            .unwrap();
+        {
+            let conn = Connection::open(&tmp.0).unwrap();
+            for sql in &MIGRATIONS[..before] {
+                conn.execute_batch(sql).unwrap();
+            }
+            conn.execute_batch(&format!(
+                "PRAGMA user_version = {before};
+                 INSERT INTO ledger (device_id, type, amount, timestamp) VALUES ('d', 'BONUS', 5, 1);"
+            ))
+            .unwrap();
+        }
+
+        let pool = open(&tmp.0).unwrap();
+        assert_eq!(snapshot(&pool).2, MIGRATIONS.len() as i64);
+        let conn = pool.lock();
+        let count = |table: &str| -> i64 {
+            conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
+                .unwrap()
+        };
+        assert_eq!(count("node_bench_records"), 0);
+        assert_eq!(count("ledger"), 1);
     }
 
     /// The production open path (file-backed, WAL, foreign keys on, migrations,

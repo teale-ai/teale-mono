@@ -14,7 +14,7 @@ use crate::ledger;
 use crate::solana;
 use crate::state::AppState;
 
-fn require_static(principal: &AuthPrincipal) -> Result<(), GatewayError> {
+pub(crate) fn require_static(principal: &AuthPrincipal) -> Result<(), GatewayError> {
     match &principal.kind {
         PrincipalKind::Static { .. } => Ok(()),
         _ => Err(GatewayError::Forbidden(
