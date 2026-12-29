@@ -87,7 +87,7 @@ jobs:
       - name: Set up the Qwen build Python
         id: qwen-python
         if: inputs.qwen == true && inputs.artifact_only == true
-        uses: actions/setup-python@v6
+        uses: actions/setup-python@v7
         with:
           python-version: '3.12'
           update-environment: false
