@@ -1,4 +1,4 @@
-//! `teale transcribe FILE [--json]` - the Linux requester for Teale's audio
+//! `teale transcribe FILE [--json]` - the Linux and macOS requester for Teale's audio
 //! transcription. Send a local Ogg Opus file to the existing gateway
 //! route, authorised by the box's protected audio-only grant. No daemon,
 //! wallet, config, other binary, or override of path, host or credential.
@@ -31,6 +31,7 @@ const PROXY_READ_TIMEOUT: Duration = Duration::from_secs(10);
 const TIMER_SLACK: Duration = Duration::from_secs(1);
 
 const CREDENTIAL_DIRS: [&str; 2] = ["etc", "boxboxbox"];
+const ACCOUNT_DIRS: [&str; 3] = ["Library", "Application Support", "Teale"];
 const CREDENTIAL_NAME: &str = "teale-audio-transcription.credential";
 
 const QWEN_MODEL: &str = "qwen3-asr-1.7b-8bit";
@@ -80,14 +81,54 @@ impl std::fmt::Debug for Grant {
     }
 }
 
-/// Where the grant lives and who must own it. Production: walk from `/`
-/// through `etc` and `boxboxbox`, directories owned by root, the file owned
-/// by the local `agent` user and group (the reference's contract).
+/// Where the grant lives on a box and who must own it. Production: walk
+/// from `/` through `etc` and `boxboxbox`, directories owned by root, the
+/// file owned by the local `agent` user and group (the reference's contract).
 struct CredentialPolicy {
     base: std::path::PathBuf,
     dir_owner: u32,
     agent_uid: u32,
     agent_gid: u32,
+}
+
+/// One walk to the grant, as data: the folder it starts at, the folders it
+/// takes below it, who may own a folder on the way, the group that may hold
+/// the last folder in the provisioning mode, and who must own the file and,
+/// where checked, its group. A box's policy is one walk, a Mac account another.
+#[derive(Clone)]
+struct CredentialWalk {
+    base: std::path::PathBuf,
+    dirs: Vec<Vec<u8>>,
+    dir_owners: Vec<u32>,
+    provisioning_group: Option<u32>,
+    owner: u32,
+    group: Option<u32>,
+}
+
+/// A policy the walk to the grant is built from.
+trait ToWalk {
+    fn to_walk(&self) -> CredentialWalk;
+}
+
+impl ToWalk for CredentialPolicy {
+    fn to_walk(&self) -> CredentialWalk {
+        CredentialWalk {
+            base: self.base.clone(),
+            dirs: CREDENTIAL_DIRS
+                .map(|name| name.as_bytes().to_vec())
+                .to_vec(),
+            dir_owners: vec![self.dir_owner],
+            provisioning_group: Some(self.agent_gid),
+            owner: self.agent_uid,
+            group: Some(self.agent_gid),
+        }
+    }
+}
+
+impl ToWalk for CredentialWalk {
+    fn to_walk(&self) -> CredentialWalk {
+        self.clone()
+    }
 }
 
 /// The fixed gateway route and the one client that may call it.
@@ -202,7 +243,7 @@ fn parse_args(args: &[OsString]) -> Result<(Vec<u8>, bool, Selection), Failure> 
 async fn exchange<R: Read>(
     path: &[u8],
     selection: Selection,
-    policy: CredentialPolicy,
+    policy: impl ToWalk + Send + 'static,
     endpoint: &Endpoint,
     reopen: impl FnOnce(&File) -> Result<R, Failure> + Send + 'static,
 ) -> Result<Record, Failure> {
@@ -218,10 +259,19 @@ async fn exchange<R: Read>(
 
 // ---------------------------------------------------------------- credential
 
-/// Production policy: the uid and gid of the single `agent` entry in
-/// /etc/passwd and /etc/group; the caller must be that user, real and
-/// effective (reference lines 58-78).
-fn production_policy() -> Result<CredentialPolicy, Failure> {
+/// Production policy: on a Mac the caller's own account, elsewhere the box's.
+fn production_policy() -> Result<CredentialWalk, Failure> {
+    if cfg!(target_os = "macos") {
+        account_policy()
+    } else {
+        box_policy().map(|policy| policy.to_walk())
+    }
+}
+
+/// A box: the uid and gid of the single `agent` entry in /etc/passwd and
+/// /etc/group; the caller must be that user, real and effective (reference
+/// lines 58-78).
+fn box_policy() -> Result<CredentialPolicy, Failure> {
     let passwd = std::fs::read("/etc/passwd").map_err(|_| Invalid)?;
     let group = std::fs::read("/etc/group").map_err(|_| Invalid)?;
     let agent_uid = local_agent_id(&passwd)?;
@@ -262,6 +312,70 @@ fn local_agent_id(database: &[u8]) -> Result<u32, Failure> {
     identity.ok_or(Invalid)
 }
 
+/// A Mac: the account of the real user, which must be the effective user
+/// too. Its home folder comes from the account record, never from $HOME.
+fn account_policy() -> Result<CredentialWalk, Failure> {
+    // SAFETY: getuid and geteuid have no preconditions.
+    let (uid, euid) = unsafe { (libc::getuid(), libc::geteuid()) };
+    account_walk(uid, euid, &account_home(uid)?)
+}
+
+/// The walk for a Mac account: from `/` through every part of the absolute
+/// `home`, then Library/Application Support/Teale. A folder on the way is
+/// owned by root or the caller, with no provisioning mode; the file is the
+/// caller's, its group not checked (mode 0400 gives a group nothing).
+fn account_walk(uid: u32, euid: u32, home: &[u8]) -> Result<CredentialWalk, Failure> {
+    if uid != euid || uid == 0 || !home.starts_with(b"/") {
+        return Err(Invalid);
+    }
+    let dirs = home
+        .split(|b| *b == b'/')
+        .filter(|part| !part.is_empty())
+        .chain(ACCOUNT_DIRS.iter().map(|name| name.as_bytes()))
+        .map(<[u8]>::to_vec)
+        .collect();
+    Ok(CredentialWalk {
+        base: std::path::PathBuf::from("/"),
+        dirs,
+        dir_owners: vec![0, uid],
+        provisioning_group: None,
+        owner: uid,
+        group: None,
+    })
+}
+
+/// The home folder in the system's account record for `uid` (getpwuid_r).
+/// No environment variable is read.
+fn account_home(uid: u32) -> Result<Vec<u8>, Failure> {
+    let mut buffer: Vec<libc::c_char> = vec![0; 1024];
+    loop {
+        // SAFETY: an all-zero passwd is valid (integers and null pointers).
+        let mut record: libc::passwd = unsafe { std::mem::zeroed() };
+        let mut found: *mut libc::passwd = std::ptr::null_mut();
+        // SAFETY: every pointer is valid for the call and the length is the
+        // buffer's own.
+        let status = unsafe {
+            libc::getpwuid_r(
+                uid,
+                &mut record,
+                buffer.as_mut_ptr(),
+                buffer.len(),
+                &mut found,
+            )
+        };
+        if status == libc::ERANGE && buffer.len() < 1024 * 1024 {
+            buffer.resize(buffer.len() * 2, 0);
+            continue;
+        }
+        if status != 0 || found.is_null() || record.pw_dir.is_null() {
+            return Err(Invalid);
+        }
+        // SAFETY: on success pw_dir is a NUL-terminated string in buffer.
+        let home = unsafe { std::ffi::CStr::from_ptr(record.pw_dir) };
+        return Ok(home.to_bytes().to_vec());
+    }
+}
+
 #[cfg(target_os = "linux")]
 const DIR_FLAGS: libc::c_int =
     libc::O_PATH | libc::O_NOFOLLOW | libc::O_DIRECTORY | libc::O_CLOEXEC;
@@ -299,27 +413,31 @@ fn own(fd: libc::c_int) -> Result<File, Failure> {
     Ok(File::from(unsafe { OwnedFd::from_raw_fd(fd) }))
 }
 
-/// A parent directory must be owned by the expected owner and not writable
-/// by group or others, except the provisioning mode 1771 with the agent
-/// group on the grant's own directory (reference lines 42-46).
-fn check_parent(dir: &File, owner: u32, provisioning_group: Option<u32>) -> Result<(), Failure> {
+/// A parent directory must be owned by one of the expected owners and not
+/// writable by group or others, except the provisioning mode 1771 with the
+/// agent group on the grant's own directory (reference lines 42-46).
+fn check_parent(
+    dir: &File,
+    owners: &[u32],
+    provisioning_group: Option<u32>,
+) -> Result<(), Failure> {
     let info = dir.metadata().map_err(|_| Invalid)?;
     let mode = info.mode() & 0o7777;
     let provisioning = provisioning_group == Some(info.gid()) && mode == 0o1771;
-    if !info.is_dir() || info.uid() != owner || (mode & 0o022 != 0 && !provisioning) {
+    if !info.is_dir() || !owners.contains(&info.uid()) || (mode & 0o022 != 0 && !provisioning) {
         return Err(Invalid);
     }
     Ok(())
 }
 
-/// The grant file: regular, mode 0400, owned by the agent user and group,
-/// one link, 43 or 44 bytes (reference lines 49-55).
-fn check_credential(file: &File, policy: &CredentialPolicy) -> Result<u64, Failure> {
+/// The grant file: regular, mode 0400, owned by the walk's owner and, where
+/// checked, its group, one link, 43 or 44 bytes (reference lines 49-55).
+fn check_credential(file: &File, walk: &CredentialWalk) -> Result<u64, Failure> {
     let info = file.metadata().map_err(|_| Invalid)?;
     if !info.file_type().is_file()
         || info.mode() & 0o7777 != 0o400
-        || info.uid() != policy.agent_uid
-        || info.gid() != policy.agent_gid
+        || info.uid() != walk.owner
+        || walk.group.is_some_and(|gid| info.gid() != gid)
         || info.nlink() != 1
         || !(43..=44).contains(&info.size())
     {
@@ -350,24 +468,27 @@ fn reopen(handle: &File) -> Result<File, Failure> {
     handle.try_clone().map_err(|_| Invalid)
 }
 
-fn read_grant(policy: &CredentialPolicy, selection: Selection) -> Result<Grant, Failure> {
-    let base = policy.base.as_os_str().as_bytes();
+fn read_grant(policy: &impl ToWalk, selection: Selection) -> Result<Grant, Failure> {
+    let walk = policy.to_walk();
+    let base = walk.base.as_os_str().as_bytes();
     let mut dir = open_path(base, DIR_FLAGS)?;
-    check_parent(&dir, policy.dir_owner, None)?;
-    for name in CREDENTIAL_DIRS {
-        dir = open_at(&dir, name.as_bytes(), DIR_FLAGS)?;
-        let provisioning = (name == "boxboxbox").then_some(policy.agent_gid);
-        check_parent(&dir, policy.dir_owner, provisioning)?;
+    check_parent(&dir, &walk.dir_owners, None)?;
+    for (index, name) in walk.dirs.iter().enumerate() {
+        dir = open_at(&dir, name, DIR_FLAGS)?;
+        let provisioning = walk
+            .provisioning_group
+            .filter(|_| index + 1 == walk.dirs.len());
+        check_parent(&dir, &walk.dir_owners, provisioning)?;
     }
     let name = match selection {
         Selection::Auto => CREDENTIAL_NAME,
         Selection::QwenMandarin => QWEN_CREDENTIAL,
     };
     let handle = open_at(&dir, name.as_bytes(), LEAF_FLAGS)?;
-    check_credential(&handle, policy)?;
+    check_credential(&handle, &walk)?;
     let mut source = reopen(&handle)?;
     let raw = read_at_most(&mut source, 45)?;
-    if raw.len() as u64 != check_credential(&source, policy)? {
+    if raw.len() as u64 != check_credential(&source, &walk)? {
         return Err(Invalid);
     }
     grant_from(&raw)

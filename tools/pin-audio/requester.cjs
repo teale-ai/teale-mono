@@ -7,7 +7,7 @@ const os = require('node:os');
 const path = require('node:path');
 const envelopes = require('./envelopes.cjs');
 const root = path.join(os.homedir(), '.teale-pin-requester');
-const argumentCount = {init:3, fingerprint:3, status:3, sync:3, join:4, prove:4, request:5, accept:5};
+const argumentCount = {init:3, fingerprint:3, place:3, status:3, sync:3, join:4, prove:4, request:5, accept:5};
 let stage = 'input';
 let change;
 
@@ -49,6 +49,59 @@ function localKeys(create, directory=root) {
   }
 }
 
+// On a Mac, puts the grant where `teale transcribe` reads it:
+// <home>/Library/Application Support/Teale/teale-audio-transcription.credential,
+// <home> being the account record's folder, as the command takes it. Local
+// only; it never replaces a file. A box's place belongs to the box.
+function place({platform=process.platform, home=os.userInfo().homedir, directory=root, uid=process.getuid()}={}) {
+  stage = 'credential place';
+  requireValid(platform === 'darwin' && typeof home === 'string' && path.isAbsolute(home) && home === os.homedir());
+  const grant = envelopes.read(path.join(directory, 'audio.next'), 0o400);
+  let temporary;
+  try {
+    requireValid(/^[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$/.test(grant.toString()));
+    const support = path.join(home, 'Library', 'Application Support');
+    requireValid(fs.lstatSync(path.dirname(support)).isDirectory() && fs.lstatSync(support).isDirectory());
+    const folder = path.join(support, 'Teale');
+    if (!fs.existsSync(folder) && !isLink(folder)) fs.mkdirSync(folder, {mode:0o700});
+    const info = fs.lstatSync(folder);
+    requireValid(info.isDirectory() && info.uid === uid && (info.mode & 0o022) === 0);
+    const target = path.join(folder, 'teale-audio-transcription.credential');
+    if (fs.existsSync(target) || isLink(target)) {
+      const there = envelopes.read(target, 0o400);
+      const same = there.equals(grant);
+      there.fill(0);
+      requireValid(same);
+      return 'Audio credential already in place. No network calls.';
+    }
+    temporary = path.join(folder, '.teale-audio-transcription.credential.' + crypto.randomBytes(8).toString('hex'));
+    const descriptor = fs.openSync(temporary, 'wx', 0o400);
+    try {
+      for (let done = 0; done < grant.length;) done += fs.writeSync(descriptor, grant, done, grant.length - done);
+      const written = fs.fstatSync(descriptor);
+      requireValid(written.size === grant.length && (written.mode & 0o7777) === 0o400);
+      fs.fsyncSync(descriptor);
+    } finally {
+      fs.closeSync(descriptor);
+    }
+    // A rename would replace a file that stands there; a link never does.
+    fs.linkSync(temporary, target);
+    return 'Audio credential placed for teale transcribe. No network calls.';
+  } finally {
+    grant.fill(0);
+    if (temporary) fs.rmSync(temporary, {force:true});
+  }
+}
+
+function isLink(file) {
+  try {
+    return fs.lstatSync(file).isSymbolicLink();
+  } catch (error) {
+    if (error.code === 'ENOENT') return false;
+    throw error;
+  }
+}
+
 async function gateway(route, token, body) {
   const headers = {'Content-Type':'application/json'};
   if (token) headers.Authorization = 'Bearer ' + token;
@@ -73,6 +126,10 @@ async function run() {
   }
   if (action === 'fingerprint') {
     console.log(envelopes.fingerprint(deviceID));
+    return;
+  }
+  if (action === 'place') {
+    console.log(place());
     return;
   }
   stage = 'operator contact';
@@ -178,7 +235,7 @@ async function run() {
   console.log('Membership in '+network+':',status);
 }
 
-module.exports={localKeys};
+module.exports={localKeys,place};
 if (require.main===module) run().catch(()=>{
   console.error('Stopped at '+stage);
   if (change) {

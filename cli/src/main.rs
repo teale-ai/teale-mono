@@ -73,7 +73,7 @@ enum Command {
     /// Run a stdio MCP server so agents can drive Teale natively.
     Mcp,
     /// Transcribe a local Ogg Opus file through the Teale gateway:
-    /// teale transcribe FILE [--json] [--model qwen3-asr-1.7b-8bit --language zh] (Linux requester).
+    /// teale transcribe FILE [--json] [--model qwen3-asr-1.7b-8bit --language zh] (Linux and macOS requester).
     Transcribe {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         words: Vec<std::ffi::OsString>,

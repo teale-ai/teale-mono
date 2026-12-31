@@ -1,0 +1,45 @@
+name: cli-macos
+
+# The teale-cli tests on a Mac. Without this, the crate's macOS code is first
+# compiled at a Mac app release (mac-app-release.yml). Its own workflow: rust's
+# result on main must not gain a Mac runner's ways to fail, and a change of the
+# CLI must not start the Mac app's build.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "cli/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".github/workflows/cli-macos.yml"
+  pull_request:
+    paths:
+      - "cli/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".github/workflows/cli-macos.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cli-macos-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          # Dependency build scripts run in this job; keep the token off disk.
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Test teale-cli (including transcribe)
+        run: |
+          cargo test --locked -p teale-cli
+          # A cfg or module change must not silently drop the transcribe tests.
+          cargo test --locked -p teale-cli -- --list > "$RUNNER_TEMP/tests.txt"
+          grep -q '^transcribe::tests::' "$RUNNER_TEMP/tests.txt"

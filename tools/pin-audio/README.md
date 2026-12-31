@@ -242,6 +242,32 @@ requests, invitations and roster receipts keep their formats.
    `~/.teale-pin-requester/audio.next` is now the box's audio credential;
    hand it to the box's audio client the way that client expects.
 
+## A Mac as a sender
+
+A Mac sends voice notes with the `teale transcribe` command inside the Teale
+Mac app. Its enrollment is the one above, step for step, run on the Mac under
+the account that will send. The Mac needs Node 22, Apple's `/usr/bin/python3`
+and Homebrew's libsodium, which `envelopes.cjs` looks for in `/opt/homebrew/lib`
+and `/usr/local/lib`.
+
+After step 9, `node requester.cjs place` copies the grant from
+`~/.teale-pin-requester/audio.next` to
+`~/Library/Application Support/Teale/teale-audio-transcription.credential`
+(mode 400), where the command reads it. It makes the `Teale` folder (mode 700)
+if it is missing and makes no network call. It runs only on a Mac, and only
+when `$HOME` is the account's own home folder. If a different file already
+stands there, it stops and changes nothing; replacing it is done by hand for
+now.
+
+The sender identity is the tool's own, in `~/.teale-pin-requester`. The Mac
+app's device identity is never enrolled as a sender: a sender that is also a
+supplier makes the gateway's list invalid, and the tools refuse it. A Mac that
+both supplies and sends keeps the two identities apart.
+
+On a Mac, `/tmp` and `/var` are links, and the command follows no link. Name a
+voice note by its real path: `/private/tmp/note.opus`, or a file under
+`/Users/...`.
+
 ## Roster guards
 
 `roster.cjs` and `roster-release.py` refuse to go on unless:
